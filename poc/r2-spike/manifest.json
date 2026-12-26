@@ -1,0 +1,9 @@
+{
+  "id": "r2-object-store-spike",
+  "name": "R2 Object Store Spike",
+  "version": "0.0.1",
+  "minAppVersion": "1.11.4",
+  "description": "Temporary benchmark for S3-compatible sync storage. Synthetic data only.",
+  "author": "Crystalicez",
+  "isDesktopOnly": false
+}
