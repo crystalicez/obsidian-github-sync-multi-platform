@@ -720,6 +720,9 @@ export class V4SyncSession {
       file.fileId = record.fileId
       localIds.add(file.fileId)
     }
+    if (options.operation === "normal" && remote && !isLayoutMigration && hasKnownBase) {
+      this.adoptSamePathIdentity(localFiles, identityBaseRecords, remoteRecords, new Set(runCopyIdentityByPath.values()))
+    }
     const syntheticConflictCopyIds = new Set<string>()
     for (const copy of this.input.runState?.conflictCopyStages?.values() ?? []) {
       if (!copy.includeInSync || localFiles.some(file => file.fileId === copy.fileId || file.path === copy.path)) continue
@@ -1879,6 +1882,34 @@ export class V4SyncSession {
       await checkStable()
     }
     return { payload: { mutations, completedMutationIds: [] }, pullCompletionIds }
+  }
+
+  /**
+   * A note created (or deleted and created again) at the same path on two devices gets two file IDs.
+   * When both sides changed that path, treat it as one file: equal content needs nothing, and different
+   * content goes through the normal conflict policy. A rename or case-only difference that meets another
+   * file is still rejected by the planner.
+   */
+  private adoptSamePathIdentity(
+    localFiles: V4LogicalFile[],
+    baseRecords: readonly V4IndexFileRecord[],
+    remoteRecords: readonly V4IndexFileRecord[],
+    reservedCopyIds: ReadonlySet<string>,
+  ): void {
+    const live = remoteRecords.filter(record => !record.deleted)
+    const baseById = new Map(baseRecords.map(record => [record.fileId, record]))
+    const remoteByPath = new Map(live.map(record => [record.path, record]))
+    const remoteIds = new Set(live.map(record => record.fileId))
+    const localIds = new Set(localFiles.map(file => file.fileId))
+    for (const file of localFiles) {
+      const remote = remoteByPath.get(file.path)
+      if (!remote || remote.fileId === file.fileId || reservedCopyIds.has(file.fileId)
+        || localIds.has(remote.fileId) || remoteIds.has(file.fileId)) continue
+      const changed = (side: { path: string; size: number }, hash: string, base: V4IndexFileRecord | undefined): boolean =>
+        !base || (base.path === side.path && (base.plaintextSha256 !== hash || base.size !== side.size))
+      if (changed(file, file.hash, baseById.get(file.fileId))
+        && changed(remote, remote.plaintextSha256, baseById.get(remote.fileId))) file.fileId = remote.fileId
+    }
   }
 
   private async prefetchPulls(pulls: readonly V4PullBinding[]): Promise<void> {

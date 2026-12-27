@@ -2402,10 +2402,11 @@ test("D494 peer recovery binds only the exact recovered conflict copy identity a
       open = false
       const result = await peer.runtime.manualSync() as { status: string }
       if (edited) {
-        assert.equal(result.status, "failed")
-        assert.match(peer.runtime.progressSnapshot.errorMessage ?? "", /path collision/u)
-        assert.deepEqual(peer.contents.get(copyPath), editedBytes)
-        assert.equal(github.ref?.sha, head)
+        assert.equal(result.status, "completed", peer.runtime.progressSnapshot.errorMessage)
+        assert.deepEqual(peer.contents.get(copyPath), editedBytes, "the user's edit stays in place")
+        for (const [, bytes] of expected) assert.ok([...peer.contents.values()].some(value => Buffer.compare(value, bytes) === 0), "every synced version is kept")
+        assert.equal((await source.runtime.manualSync() as { status: string }).status, "completed")
+        assert.deepEqual([...source.contents].sort(([a], [b]) => a.localeCompare(b)), [...peer.contents].sort(([a], [b]) => a.localeCompare(b)))
         continue
       }
       assert.equal(result.status, "completed", peer.runtime.progressSnapshot.errorMessage)
@@ -2452,6 +2453,7 @@ test("D502 a confirmed publication with lost response and unavailable readback r
       assert.notEqual(candidate, previous)
       assert.equal(updates, 1)
       unavailable = false
+      github.updateGitRef = async (sha, expected) => { updates++; await update(sha, expected) }
       const replacement = new TextEncoder().encode("edited after publication")
       if (edited) {
         source.contents.set(path, replacement)
@@ -2459,9 +2461,12 @@ test("D502 a confirmed publication with lost response and unavailable readback r
       }
       const recovered = await source.runtime.manualSync() as { status: string }
       if (edited) {
-        assert.equal(recovered.status, "failed")
-        assert.match(source.runtime.progressSnapshot.errorMessage ?? "", /path collision/u)
+        // The published version is unproven as a base, so both versions are kept.
+        assert.equal(recovered.status, "completed", source.runtime.progressSnapshot.errorMessage)
         assert.deepEqual(source.contents.get(path), replacement)
+        assert.ok([...source.contents.values()].some(value => Buffer.compare(value, note) === 0))
+        assert.equal((await peer.runtime.forcePull() as { status: string }).status, "completed")
+        assert.deepEqual([...peer.contents].sort(), [...source.contents].sort())
       } else {
         assert.equal(recovered.status, "completed", source.runtime.progressSnapshot.errorMessage)
         assert.deepEqual(source.contents.get(path), note)
@@ -2469,9 +2474,9 @@ test("D502 a confirmed publication with lost response and unavailable readback r
         assert.deepEqual(peer.contents.get(path), note)
         await source.runtime.manualSync()
         assert.equal(source.runtime.progressSnapshot.lifecycle, "no-change")
+        assert.equal(github.ref?.sha, candidate)
       }
-      assert.equal(updates, 1)
-      assert.equal(github.ref?.sha, candidate)
+      assert.equal(updates, edited ? 2 : 1)
     } finally {
       source.runtime.dispose()
       peer.runtime.dispose()
@@ -2544,13 +2549,19 @@ test("D511 advanced HEAD recovery reuses only unchanged published create with pr
         await source.runtime.manualSync()
         assert.equal(source.runtime.progressSnapshot.lifecycle, "no-change")
       } else {
-        assert.equal(result.status, "failed", variant)
-        assert.match(source.runtime.progressSnapshot.errorMessage ?? "", /path collision/u)
+        // Without proof of a shared base, equal content needs nothing and different content keeps both.
+        assert.equal(result.status, "completed", `${variant}: ${source.runtime.progressSnapshot.errorMessage}`)
         assert.deepEqual(source.contents.get(path), variant === "local-edited" ? replacement : note)
+        for (const bytes of variant === "unrelated-history" ? [note] : [note, replacement]) {
+          assert.ok([...source.contents.values()].some(value => Buffer.compare(value, bytes) === 0), variant)
+        }
       }
-      assert.equal(updates, beforeUpdates, variant)
-      assert.equal(github.commits.size, beforeCommits, variant)
-      assert.equal(github.ref?.sha, advanced, variant)
+      // Rewritten history gets one metadata-only commit; equal content still makes no copy.
+      if (variant === "unrelated-history") assert.deepEqual([...source.contents.keys()].sort(), ["base.md", "peer.md", path])
+      const added = variant === "unchanged" ? 0 : 1
+      assert.equal(updates, beforeUpdates + added, variant)
+      assert.equal(github.commits.size, beforeCommits + added, variant)
+      if (variant === "unchanged") assert.equal(github.ref?.sha, advanced, variant)
     } finally {
       source.runtime.dispose()
       peer.runtime.dispose()

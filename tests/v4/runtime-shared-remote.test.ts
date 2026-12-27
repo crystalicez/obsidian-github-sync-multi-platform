@@ -38,6 +38,88 @@ for (const mode of ["plaintext", "encrypted"] as const) {
     await b.mustSync()
     assert.deepEqual([a.text, b.text], [notes, notes])
   }, mode))
+
+  test(`two synced devices can create the same path (${mode})`, () => withGitHub(async (github, device) => {
+    const a = device("a")
+    const b = device("b")
+    a.write("base.md", "base")
+    await a.mustSync()
+    await b.mustSync()
+    a.write("same.md", "same")
+    b.write("same.md", "same")
+    await a.mustSync()
+    const commits = github.commits.size
+    await b.mustSync()
+    assert.equal(github.commits.size, commits, "identical notes need no commit")
+    assert.deepEqual(b.text, { "base.md": "base", "same.md": "same" })
+
+    a.write("daily.md", "from a")
+    b.write("daily.md", "from b")
+    await a.mustSync()
+    await b.mustSync()
+    await a.mustSync()
+    assert.deepEqual(a.text, b.text)
+    assert.equal(b.text["daily.md"], "from b", "the later device keeps its own note in place")
+    assert.deepEqual(Object.values(a.text).sort(), ["base", "from a", "from b", "same"])
+    // From now on it is one ordinary file.
+    a.write("daily.md", "edited")
+    await a.mustSync()
+    await b.mustSync()
+    assert.equal(b.text["daily.md"], "edited")
+  }, mode))
+}
+
+for (const [aRecreates, bRecreates] of [[true, true], [true, false], [false, true]] as const) {
+  test(`a note changed on both devices keeps both versions (${aRecreates ? "recreated" : "edited"} / ${bRecreates ? "recreated" : "edited"})`, () => withGitHub(async (_github, device) => {
+    const a = device("a")
+    const b = device("b")
+    a.write("note.md", "old")
+    await a.mustSync()
+    await b.mustSync()
+    if (aRecreates) a.remove("note.md")
+    a.write("note.md", "new a")
+    if (bRecreates) b.remove("note.md")
+    b.write("note.md", "new b")
+    await a.mustSync()
+    await b.mustSync()
+    await a.mustSync()
+    assert.deepEqual(a.text, b.text)
+    assert.deepEqual(Object.values(a.text).sort(), ["new a", "new b"])
+  }))
+}
+
+test("a note recreated on one device reaches a device that did not change it", () => withGitHub(async (_github, device) => {
+  const a = device("a")
+  const b = device("b")
+  a.write("note.md", "old")
+  await a.mustSync()
+  await b.mustSync()
+  a.remove("note.md")
+  a.write("note.md", "new")
+  await a.mustSync()
+  await b.mustSync()
+  assert.deepEqual(b.text, { "note.md": "new" })
+}))
+
+for (const [name, act, notes] of [
+  ["a case-only difference", (b: Device) => b.write("daily.md", "from b"), { "daily.md": "from b", "old.md": "old" }],
+  ["a synced note renamed onto a new remote note", (b: Device) => b.rename("old.md", "Daily.md"), { "Daily.md": "old" }],
+] as const) {
+  test(`${name} still stops without touching either note`, () => withGitHub(async (github, device) => {
+    const a = device("a")
+    const b = device("b")
+    a.write("old.md", "old")
+    await a.mustSync()
+    await b.mustSync()
+    a.write("Daily.md", "from a")
+    await a.mustSync()
+    const ref = github.ref
+    act(b)
+    assert.equal(await b.sync(), "failed")
+    assert.match(b.error, /path collision/u)
+    assert.deepEqual(b.text, notes)
+    assert.equal(github.ref, ref)
+  }))
 }
 
 for (const [name, tree] of [["emptied", {}], ["replaced by unrelated files", { "README.md": "hello" }]] as const) {
