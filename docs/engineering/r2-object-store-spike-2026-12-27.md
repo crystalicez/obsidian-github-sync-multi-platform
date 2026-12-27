@@ -47,9 +47,10 @@ Code: `src/lib/object-store/`, tests: `tests/object-store/`, benchmark: `poc/r2-
 ### Found while integrating, in code shared with GitHub
 
 - **Fixed:** an empty file inside an encrypted pack could not be read, so other devices could never finish syncing. It needs one encrypted sync of 64 or more changed files that includes an empty one. Written data was always correct; existing repositories become readable with this fix.
-- **Open, data risk:** if the GitHub branch disappears, the next normal sync treats that as "everything was deleted" and trashes the local files. Reproduced with the simulated GitHub client. The change threshold that would stop it is off by default.
-- **Open:** two synced devices that each create a note with the same path (a daily note, for example) stop with `V4 path collision` until one is renamed, even if the contents are equal.
-- **Open:** the recovery journal is rewritten completely after every received file. Receiving 1,000 notes wrote about 440 MB locally and took 14 s of processing in the test harness; the cost grows with the square of the file count.
+- **Fixed afterwards, data risk:** if the GitHub branch disappeared, the next normal sync treated that as "everything was deleted" and trashed the local files. A device that has synced before now stops without changing anything. GitHub answers 404 both for a deleted branch and for a token that lost access, so the user decides: restore access, or Force Push to create the branch again.
+- **Fixed afterwards (both providers):** a note created, or deleted and created again, at the same path on two devices is treated as one file. Equal contents need nothing; different contents follow the conflict policy, so both versions are kept by default. A rename or a case-only difference that meets another note still stops with `V4 path collision`.
+- **Fixed afterwards (both providers):** edits made while Obsidian was closed, or files written by an unfinished run, were invisible to a sync that only looked at queued events. That sync could fail repeatedly with `V4 local target changed` until a restart. Everything is now compared until one run in the session has completed.
+- **Fixed afterwards (both providers):** the recovery journal was rewritten completely after every received file, about 440 MB for 1,000 notes. Receipts are now saved per 50 files or 16 MiB. On desktop, an overwritten existing file still gets its own receipt, because its original is kept as a backup until then. After a crash, applied files without a receipt are recognised by content hash.
 
 ### Results through the real sync runtime
 
@@ -65,9 +66,9 @@ Supabase, Windows, Node, in-memory vault using the mobile file path, one run. No
 | 5 media files, 10 MiB | 3.0 s | 2.2 s | 11 |
 | Second device: receive them | 4.2 s | 2.9 s | 12 |
 
-The gap between total and network time on the second device's first sync is mostly the recovery journal described above.
+After batching the journal receipts, the same run (one run, other tests were running on the computer) gave: first sync 6.9 s, second device 6.7 s of which 5.5 s network, no-op 0.6 s, one edit 2.0 s, receive 1.3 s. In the test harness the journal of 1,000 received notes shrank from about 440 MB to 8.9 MB.
 
-Real Obsidian 1.14.4 on Windows, two disposable installs, simulated local server, 300 notes plus a 20 MiB file: first sync 3.0 s, second device 14.0 s, edit and delete 1.7 s, receive 1.1 s, no-op 0.4 s. This proves the Settings page, SecretStorage across a restart, `requestUrl` signing and desktop file handling; it is not a provider measurement.
+Real Obsidian 1.14.4 on Windows, two disposable installs, simulated local server, 300 notes plus a 20 MiB file: first sync 3.0 s, second device 14.0 s, edit and delete 1.7 s, receive 1.1 s, no-op 0.4 s. With batched receipts, alternating old and new code on a busy computer gave 55 and 34 s (old) against 14 and 24 s (new) for the second device; the spread is too large for a precise figure. This proves the Settings page, SecretStorage across a restart, `requestUrl` signing and desktop file handling; it is not a provider measurement.
 
 ```
 node poc/r2-spike/run.mjs --sync --target=s3
