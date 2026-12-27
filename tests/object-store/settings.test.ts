@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { Modal, modalButtons, resetModalTestState, setRequestUrlHandler } from "obsidian"
 import { syncConsoleLog } from "../../src/lib/debug"
-import { checkObjectStorage, createObjectStoreRemote } from "../../src/lib/object-store/settings"
+import { checkObjectStorage, createObjectStoreRemote, defaultStorageFolder, inspectObjectStorage } from "../../src/lib/object-store/settings"
 import { assertPluginSettingsSavable } from "../../src/lib/plugin-settings-validation"
 import { hasGitHubSyncConfig, missingGitHubSyncConfigFields } from "../../src/lib/sync-policy"
 import FastSync from "../../src/main"
@@ -42,6 +42,38 @@ function pluginWith(persisted?: unknown) {
   plugin.createV4Runtime = () => ({ subscribeProgress: () => () => {}, dispose() {}, settingsSaveStarted() {}, settingsSaveFinished() {} }) as never
   return { plugin, secrets, disk }
 }
+
+test("the storage check tells what the folder already holds", () => withRequestUrl(async server => {
+  const settings = settingsFor(server.endpoint)
+  assert.deepEqual((await inspectObjectStorage(settings)).vault, undefined)
+  const remote = createObjectStoreRemote(settings, { concurrency: 2, kdfIterations: 600_000 })
+  const entries = await Promise.all(["data/ab/1.enc", "data/ab/2.enc", "head"].map(async name => ({
+    path: `.obsidian-github-sync-v4/${name}`, mode: "100644" as const, type: "blob" as const, sha: await remote.createGitBlob(new TextEncoder().encode(name)),
+  })))
+  await remote.createGitRef(await remote.createGitCommit("sync", await remote.createGitTree(entries), []))
+  const before = Date.now()
+  const { message, usable, vault } = await inspectObjectStorage(settings)
+  assert.equal(usable, true)
+  assert.equal(vault?.files, 2)
+  assert.ok(Math.abs(vault!.lastSyncAt! - before) < 60_000)
+  assert.match(message, /opens the existing encrypted vault: 2 files, last synced .+both vaults will be combined/u)
+  const wrong = await inspectObjectStorage({ ...settings, s3EncryptionPassphrase: "wrong" })
+  assert.deepEqual([wrong.usable, wrong.vault], [false, undefined])
+  assert.match(wrong.message, /passphrase is incorrect/u)
+}))
+
+test("each vault gets a storage folder of its own", () => {
+  assert.equal(defaultStorageFolder("notes"), "obsidian-sync/notes")
+  const names = ["Work Notes", "work notes", "work-notes", "งาน", "บ้าน", "..", "", "a/b", "x".repeat(100)]
+  const folders = names.map(defaultStorageFolder)
+  assert.equal(new Set(folders).size, names.length)
+  for (const folder of folders) {
+    assert.match(folder, /^obsidian-sync\/[a-z0-9-]{1,49}$/u)
+    assert.deepEqual(missingGitHubSyncConfigFields({ ...settingsFor(), s3Prefix: folder }), [])
+  }
+  // The same vault on another device, whose file system may store the name in another Unicode form.
+  assert.equal(defaultStorageFolder("Caf\u00e9"), defaultStorageFolder("Cafe\u0301"))
+})
 
 test("existing installations stay on GitHub", async () => {
   const { storageProvider: _provider, s3Region: _region, ...older } = { ...DEFAULT_SETTINGS, githubOwner: "o", githubRepo: "r", githubTokenSecretId: "t", encryptionPassphraseSecretId: "p" }
