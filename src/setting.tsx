@@ -1,4 +1,4 @@
-import { App, PluginSettingTab, Notice, Setting, Platform } from "obsidian";
+import { App, type ButtonComponent, PluginSettingTab, Notice, Setting, Platform } from "obsidian";
 import { KofiImage } from "./lib/icons";
 import { GitHubClient } from "./lib/github-api";
 import { defaultStorageFolder, inspectObjectStorage } from "./lib/object-store/settings";
@@ -185,6 +185,9 @@ export class SettingTab extends PluginSettingTab {
   private storageCheckMessageEl: HTMLElement | null = null
   /** Second entry of the storage passphrase. Never stored. */
   private repeatedPassphrase = ""
+  /** The last one that was generated here, for as long as it has to be written down. */
+  private generatedPassphrase = ""
+  private passphraseShown = false
   private shown = false
   private unsavedModal: UnsavedSettingsModal | null = null
 
@@ -238,6 +241,20 @@ export class SettingTab extends PluginSettingTab {
     return check.usable ? problem : `${check.message} Until storage confirms that the passphrase opens an existing vault, the rules for a new one apply. ${problem}`
   }
 
+  private async copyPassphrase(): Promise<void> {
+    const passphrase = this.tempSettings?.s3EncryptionPassphrase
+    if (!passphrase) {
+      new Notice("GitHub Sync: Enter or generate a passphrase first.")
+      return
+    }
+    try {
+      await navigator.clipboard.writeText(passphrase)
+      new Notice("GitHub Sync: Passphrase copied. Store it in a password manager.")
+    } catch {
+      new Notice("GitHub Sync: The passphrase could not be copied. Select Show and write it down.")
+    }
+  }
+
   private displayObjectStorageSettings(set: HTMLElement): void {
     const field = (name: string, description: string, key: "s3Endpoint" | "s3Bucket" | "s3Region" | "s3Prefix" | "s3AccessKeyId" | "s3SecretAccessKey", placeholder: string): void => {
       new Setting(set).setName(name).setDesc(description).addText(text => {
@@ -256,27 +273,38 @@ export class SettingTab extends PluginSettingTab {
     field("Region", "Keep auto unless your provider requires a specific region.", "s3Region", "auto")
 
     const inputs: HTMLInputElement[] = []
-    const passphrase = new Setting(set)
-      .setName("Encryption passphrase")
-      .setDesc(`Object storage is always encrypted and has its own passphrase. Use the same one on every device. At least ${MIN_NEW_PASSPHRASE_LENGTH} characters for a new vault. It cannot be changed later, and without it the data cannot be recovered.`)
+    const passphrase = new Setting(set).setName("Encryption passphrase")
+    let showButton: ButtonComponent | undefined
+    const show = (shown: boolean): void => {
+      this.passphraseShown = shown
+      showButton?.setButtonText(shown ? "Hide" : "Show")
+      for (const input of inputs) input.type = shown ? "text" : "password"
+      const generated = !!this.generatedPassphrase && this.tempSettings!.s3EncryptionPassphrase === this.generatedPassphrase
+      passphrase.setDesc(generated
+        ? "This passphrase was generated for you. Copy it to a password manager or write it down now. You need it on every other device, and without it the data cannot be recovered."
+        : `Object storage is always encrypted and has its own passphrase. Use the same one on every device. At least ${MIN_NEW_PASSPHRASE_LENGTH} characters for a new vault. It cannot be changed later, and without it the data cannot be recovered.`)
+    }
+    passphrase
       .addText(text => {
-        text.inputEl.type = "password"
         inputs.push(text.inputEl)
         text.setValue(this.tempSettings!.s3EncryptionPassphrase).onChange(value => {
           this.tempSettings!.s3EncryptionPassphrase = value
+          show(this.passphraseShown)
           this.updateDirtyState()
         })
       })
+      .addButton(button => {
+        showButton = button.setButtonText("Show")
+        button.onClick(() => show(!this.passphraseShown))
+      })
+      .addButton(button => button.setButtonText("Copy").onClick(() => { void this.copyPassphrase() }))
     // A saved passphrase may be the only copy of the one that opens the vault.
     if (!this.plugin.settings.s3EncryptionPassphrase) {
       passphrase.addButton(button => button.setButtonText("Generate").onClick(() => {
-        const generated = generatePassphrase()
+        const generated = this.generatedPassphrase = generatePassphrase()
         this.tempSettings!.s3EncryptionPassphrase = this.repeatedPassphrase = generated
-        for (const input of inputs) {
-          input.type = "text"
-          input.value = generated
-        }
-        passphrase.setDesc(`Your new passphrase is ${generated}. Store it in a password manager or write it down now. You need it on every other device, and without it the data cannot be recovered.`)
+        for (const input of inputs) input.value = generated
+        show(true)
         this.updateDirtyState()
       }))
     }
@@ -284,10 +312,10 @@ export class SettingTab extends PluginSettingTab {
       .setName("Repeat passphrase")
       .setDesc("Needed only for a new vault. Leave it as it is to join an existing one.")
       .addText(text => {
-        text.inputEl.type = "password"
         inputs.push(text.inputEl)
         text.setValue(this.repeatedPassphrase).onChange(value => { this.repeatedPassphrase = value })
       })
+    show(this.passphraseShown)
     new Setting(set)
       .setName("Storage check")
       .setDesc("Tests access, safe concurrent writes and the passphrase, and tells whether the folder already holds a vault. Creates and removes two tiny test files.")
@@ -503,6 +531,9 @@ export class SettingTab extends PluginSettingTab {
       await this.plugin.saveSettings(nextSettings)
       saved = true
       this.plugin.updateStatusBar()
+      if (this.generatedPassphrase && nextSettings.s3EncryptionPassphrase === this.generatedPassphrase) {
+        new Notice("GitHub Sync: Store your new encryption passphrase now if you have not done so. You need it on every other device. Show and Copy are next to it in Settings.", 15_000)
+      }
       // Preserve edits made while an asynchronous save was in progress.
       if (this.tempSettings === draft && JSON.stringify(draft) === draftSnapshot) this.tempSettings = null
       return undefined
@@ -546,9 +577,13 @@ export class SettingTab extends PluginSettingTab {
     this.connectionCheckMessageEl = null
     this.connectionCheckButton = null
     this.plugin.clipboardReadTip = ""
+    this.passphraseShown = false
     if (this.settingsSavePending) return
     if (this.isDirty() && !this.plugin.unloaded) this.askAboutUnsavedSettings()
-    else this.tempSettings = null
+    else {
+      this.tempSettings = null
+      this.generatedPassphrase = ""
+    }
   }
 
   /**
@@ -764,7 +799,8 @@ export class SettingTab extends PluginSettingTab {
     this.unsavedModal?.dismiss()
     if (!this.tempSettings) {
       this.tempSettings = JSON.parse(JSON.stringify(this.plugin.settings)) as PluginSettings
-      this.repeatedPassphrase = this.tempSettings.s3EncryptionPassphrase
+      // One that was saved while GitHub was in use has not been checked yet.
+      this.repeatedPassphrase = this.tempSettings.storageProvider === "s3" ? this.tempSettings.s3EncryptionPassphrase : ""
     }
 
     this.bannerEl = set.createDiv({ cls: "github-sync-settings-banner" })
@@ -816,6 +852,9 @@ export class SettingTab extends PluginSettingTab {
           draft.storageProvider = value === "s3" ? "s3" : "github"
           if (value === "s3" && !draft.s3Bucket && draft.s3Prefix === DEFAULT_SETTINGS.s3Prefix) {
             draft.s3Prefix = defaultStorageFolder(this.app.vault.getName())
+          } else if (value !== "s3" && !draft.s3Bucket && draft.s3Prefix === defaultStorageFolder(this.app.vault.getName())) {
+            // Only looking at the other choice is not a change.
+            draft.s3Prefix = this.plugin.settings.s3Prefix
           }
           this.display()
         }))

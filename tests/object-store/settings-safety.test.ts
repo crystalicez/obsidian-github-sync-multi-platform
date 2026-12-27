@@ -84,6 +84,71 @@ test("a generated passphrase is shown, fills both fields and is not offered over
   assert.equal((openSettings({ storageProvider: "s3", s3EncryptionPassphrase: "saved" }).tab.containerEl as any).findByText("Generate"), undefined)
 })
 
+test("a generated passphrase can be read and copied until it is stored somewhere else", async () => {
+  const copied: string[] = []
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator")
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard: { writeText: async (text: string) => { copied.push(text) } } } })
+  try {
+    const settings = openSettings({ storageProvider: "s3", s3Endpoint: "https://x.example", s3Bucket: "vault", s3AccessKeyId: "a", s3SecretAccessKey: "b" })
+    const press = (text: string): void => (settings.tab.containerEl as any).findByText(text).onclick()
+    const input = () => fields.get("Encryption passphrase")!.inputEl
+    press("Generate")
+    const generated = input().value
+    // Another choice draws the whole page again.
+    settings.type("Sync storage", "github")
+    settings.type("Sync storage", "s3")
+    assert.deepEqual([input().type, input().value, fields.get("Repeat passphrase")!.inputEl.value], ["text", generated, generated])
+    assert.match(settings.text(), /generated for you.*password manager/u)
+    press("Hide")
+    assert.equal(input().type, "password")
+    press("Show")
+    assert.equal(input().type, "text")
+    press("Copy")
+    await waitForCondition(() => /copied/u.test(Notice.messages.at(-1) ?? ""), "the result of copying")
+    assert.deepEqual(copied, [generated])
+
+    setRequestUrlHandler(async () => ({ status: 404, headers: {}, arrayBuffer: new ArrayBuffer(0) }))
+    assert.match(await settings.save(), /Settings saved/u)
+    assert.ok(Notice.messages.some(message => /Store your new encryption passphrase now/u.test(message)))
+    assert.ok(!Notice.messages.some(message => message.includes(generated)), "a passphrase never appears in a notice")
+    assert.match(settings.text(), /generated for you/u, "it is still shown after saving")
+    settings.tab.hide()
+    settings.tab.display()
+    assert.equal(input().type, "password")
+    assert.doesNotMatch(settings.text(), /generated for you/u)
+  } finally {
+    setRequestUrlHandler(null)
+    if (original) Object.defineProperty(globalThis, "navigator", original)
+    else delete (globalThis as any).navigator
+  }
+})
+
+test("a passphrase that was saved while GitHub was in use still has to be repeated", () => withStorage(async (_server, connection) => {
+  const settings = openSettings({ ...connection, storageProvider: "github", githubOwner: "me", githubRepo: "notes" })
+  settings.type("Sync storage", "s3")
+  settings.type("Encryption passphrase", "a mistyped passphrse")
+  settings.type("Sync storage", "github")
+  assert.match(await settings.save(), /Settings saved/u)
+  settings.type("Sync storage", "s3")
+  assert.match(await settings.save(), /not saved.*both fields/u)
+  settings.type("Repeat passphrase", "a mistyped passphrse")
+  assert.match(await settings.save(), /Settings saved/u)
+}))
+
+test("looking at the other storage and back is not a change", () => {
+  const settings = openSettings({ githubOwner: "me", githubRepo: "notes" })
+  settings.type("Sync storage", "s3")
+  assert.equal(settings.tab.isDirty(), true)
+  settings.type("Sync storage", "github")
+  assert.equal(settings.tab.isDirty(), false)
+  settings.type("Sync storage", "s3")
+  settings.type("Bucket", "vault")
+  const folder = settings.tab.tempSettings!.s3Prefix
+  settings.type("Sync storage", "github")
+  settings.type("Sync storage", "s3")
+  assert.equal(settings.tab.tempSettings!.s3Prefix, folder, "a started setup keeps its own folder")
+})
+
 test("the storage check appears in place, names the stored vault and warns about combining", () => withStorage(async (_server, connection) => {
   const settings = openSettings({ ...connection, s3EncryptionPassphrase: "correct horse battery" })
   const page = settings.tab.containerEl as any
