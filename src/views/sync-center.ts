@@ -597,9 +597,14 @@ export class V4SyncCenterView extends ItemView {
       this.appendPreview(container, preview, generation, commit, change)
     } catch (error) {
       if (!this.isCurrent(generation)) return
-      this.renderError(container, error)
-      // Only showing it is limited.
-      if (error instanceof V4HistoryPreviewLimitError) this.appendSaveCopy(container.createDiv({ cls: "github-sync-center__actions" }), generation, commit, change)
+      if (!(error instanceof V4HistoryPreviewLimitError)) {
+        this.renderError(container, error)
+        return
+      }
+      container.empty()
+      container.createEl("h4", { text: change.path })
+      container.createEl("p", { text: "This version is too large to show here. The limit is 5 MiB. You can save it as a copy.", cls: "github-sync-center__muted" })
+      this.appendSaveCopy(container.createDiv({ cls: "github-sync-center__actions" }), generation, commit, change)
     }
   }
 
@@ -740,11 +745,6 @@ export class V4SyncCenterView extends ItemView {
         text: "Current file history is unavailable while the migration Index or local route cannot be verified. Keep the recovery files and both keys. Review Re-encryption Recovery before retrying; do not Force Sync to repair history.",
         cls: "github-sync-center__muted",
       })
-      return
-    }
-    if (error instanceof V4HistoryPreviewLimitError) {
-      container.empty()
-      container.createEl("p", { text: "This version is too large to show here. The limit is 5 MiB. You can save it as a copy.", cls: "github-sync-center__muted" })
       return
     }
     if (error instanceof V4HistoryNotInitializedError) {

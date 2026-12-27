@@ -18,7 +18,9 @@ This FAQ describes the current V4 implementation. Qualification status for very 
 
 不是。计划器按逻辑文件身份、路径和内容哈希判断变化；未变文件复用现有远端记录。内容保持不变的重命名可以复用已有加密对象/分片，不重新上传文件内容。
 
-但这不等于“文件内部增量/差分上传”。当一个大文件的内容发生变化时，当前 V4 会生成新的完整 `remoteVersion`；超过 50 MiB 的远端内容使用有序分片。当前协议没有 changed-part/delta sync，因此修改一个 5 GiB 加密文件可能产生接近一整个新 5 GiB 修订的数据增长。
+使用 **GitHub** 时，这不等于“文件内部增量/差分上传”。当一个大文件的内容发生变化时，当前 V4 会生成新的完整 `remoteVersion`；超过 50 MiB 的远端内容使用有序分片。当前协议没有 changed-part/delta sync，因此修改一个 5 GiB 加密文件可能产生接近一整个新 5 GiB 修订的数据增长。
+
+使用 **S3 兼容存储**时，大文件按内容切分，通常只上传发生变化的部分。
 
 ### Q3. 多设备同时修改同一文件时怎么处理？
 
@@ -27,7 +29,7 @@ V4 会检测真正的三方冲突，不再采用旧版 FAQ 中描述的“409 �
 - **Copy policy**：保留当前设备的本地版本在原路径，并把远端冲突版本保存为单独的冲突副本。这样不会静默覆盖用户正在当前设备上编辑的内容，同时仍保留另一条远端内容分支。
 - **Newer**：按元数据选择较新的版本；时间相同时退化为保留两份。
 - **Merge text**：只对支持的文本类型且三个已知版本都不超过 2 MiB 时尝试当前的保守三方合并；不能安全合并时保留两份。
-- **Always ask**：先让用户选择，再只读取所需的内容。
+- **Always ask**：显示两个版本的日期和大小并比较文本，然后由用户选择；同一答案可用于所有同类冲突。关闭对话框会停止同步，不会更改任何文件。
 
 网络过程中如果本地目标又被用户修改，最终写入前的 precondition 会阻止静默覆盖，并转入重新规划/恢复路径。
 
@@ -46,6 +48,18 @@ V4 远端格式在超过 50 MiB 时使用分片；当前兼容读取必须接受
 
 因此在真实一次性测量完成前，发布层面的 GitHub Free 5 GiB 状态仍是 `measurement-required`，尚不赋予发布分类；模型结论是 `technical-pass-operational-limited`，不能宣传为适合频繁修改的 5 GiB 工作负载。
 
+### Q6. 可以不用 GitHub 吗？
+
+可以。在 **Sync storage** 中选择 S3 兼容存储（预览），例如 Supabase Storage 或 Cloudflare R2。内容始终加密，使用独立的密码；没有密码就无法恢复数据。每个笔记库使用单独的文件夹，同一笔记库的所有设备使用相同的文件夹和密码。被替换的版本会一直保留，直到您在设置中选择 **Clean up storage**。GitHub 与 S3 是两份独立的副本，切换不会删除另一份。Q4 和 Q5 中的限制针对 GitHub。
+
+### Q7. 会同步 `.obsidian` 吗？
+
+不会。隐藏文件夹不会同步，包括 `.obsidian` 中的设置、主题、插件和书签。
+
+### Q8. 从 1.0.6 或更早版本升级需要注意什么？
+
+从 1.0.7 起插件 ID 已更改，因此不会自动更新，设置也不会迁移。请停用旧插件，安装新插件，重新填写设置并选择新的空分支。步骤见 README。
+
 ---
 
 ## English
@@ -60,7 +74,9 @@ Yes. Normal sync plans from three states: the last verified base, local state, a
 
 No. The planner compares logical file identity, path, and content hash. Unchanged records are reused, and a content-preserving encrypted rename can reuse the existing object/parts without uploading the content again.
 
-This is not block-level delta sync. When a large file's content changes, current V4 creates a new complete `remoteVersion`. Remote payloads over 50 MiB use ordered parts, but V4 does not currently upload only the changed internal parts of a modified file. A changed 5 GiB encrypted file can therefore add roughly one new full revision to history.
+With **GitHub** this is not block-level delta sync. When a large file's content changes, current V4 creates a new complete `remoteVersion`. Remote payloads over 50 MiB use ordered parts, but V4 does not currently upload only the changed internal parts of a modified file. A changed 5 GiB encrypted file can therefore add roughly one new full revision to history.
+
+With **S3-compatible storage** large files are divided by their content, so usually only the changed pieces are uploaded.
 
 ### Q3. How are simultaneous edits handled?
 
@@ -69,7 +85,7 @@ V4 detects a three-way conflict instead of using the old “retry 409 then overw
 - **Copy policy**: keep this device's local version at the canonical path and preserve the competing remote version as a separate conflict copy. This avoids silently replacing the content the user is actively editing while still preserving the remote lineage.
 - **Newer**: choose by metadata; a tie keeps both.
 - **Merge text**: attempt the existing conservative 3-way text merge only for supported text types when all three known versions are at most 2 MiB; otherwise keep both.
-- **Always ask**: ask first, then load only the body required by the selected action.
+- **Always ask**: shows the date and size of both versions, compares text files and lets you choose; one answer can apply to all similar conflicts. Closing the question stops the sync without changing a file.
 
 If the user changes a local target while network work is in flight, the final precondition check refuses to silently overwrite that edit and moves the run into recovery/replanning.
 
@@ -87,5 +103,17 @@ A virtual stream is not a physical-device 5 GiB pass. Public support claims come
 Technical completion and operational suitability are separate. With the current 48 MiB model, one 5 GiB revision is 107 data parts and about 114 modeled content/publication mutations, with a minimum 113-second one-second mutation-pacing floor before network, crypto, retries, or disk I/O. Repository growth is the stronger limitation: two full encrypted 5 GiB revisions already model slightly above GitHub's current 10 GB repository-size recommendation.
 
 Until one disposable-repository measurement is recorded, the release status is `measurement-required` and no release classification is assigned yet. The current model classification is `technical-pass-operational-limited`, not “healthy for frequent 5 GiB edits.”
+
+### Q6. Can I sync without GitHub?
+
+Yes. Choose S3-compatible storage (preview) under **Sync storage**, for example Supabase Storage or Cloudflare R2. It is always encrypted and has its own passphrase; without it the data cannot be recovered. Use one folder for each vault, and the same folder and passphrase on all devices of a vault. Replaced versions are kept until you select **Clean up storage** in Settings. GitHub and S3 are independent copies: switching does not delete the other one. The limits in Q4 and Q5 are about GitHub.
+
+### Q7. Does it sync `.obsidian`?
+
+No. Hidden folders are not synced, which includes `.obsidian` with its settings, themes, plugins and bookmarks.
+
+### Q8. How do I upgrade from 1.0.6 or older?
+
+The plugin ID changed in 1.0.7, so there is no automatic update and settings are not carried over. Disable the old plugin, install the new one, enter your settings again and choose a new empty branch. The README lists the steps.
 
 See `docs/engineering/v4-github-free-operational-model.md` and `docs/testing/v4-windows-android-validation.md` for the evidence rules.

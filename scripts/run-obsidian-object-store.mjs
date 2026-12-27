@@ -114,7 +114,7 @@ const configure = server => inApp(async (plugin, page, values) => {
     .find(text => /^(Storage (works|check failed|denied|rejected)|Bucket not found)/u.test(text)), "storage check")
   row("Sync storage").scrollIntoView()
   return result
-}, { Endpoint: server.endpoint, Bucket: "vault", Folder: server.prefix ?? "notes", "Access key ID": "test-id", "Secret access key": secret, "Encryption passphrase": passphrase })
+}, { Endpoint: server.endpoint, Bucket: "vault", Folder: server.prefix ?? "notes", "Access key ID": "test-id", "Secret access key": secret, "Encryption passphrase": passphrase, "Repeat passphrase": passphrase })
 /** Newer Obsidian versions show Settings in a window of its own. */
 async function screenshotSettings(file) {
   const list = await fetch(`http://127.0.0.1:${port}/json/list`).then(response => response.json())

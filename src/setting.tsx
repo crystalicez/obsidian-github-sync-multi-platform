@@ -183,7 +183,6 @@ export class SettingTab extends PluginSettingTab {
 
   private storageCheck = { message: "", problem: false }
   private storageCheckMessageEl: HTMLElement | null = null
-  private storageCheckButton: { setDisabled(disabled: boolean): unknown } | null = null
   /** Second entry of the storage passphrase. Never stored. */
   private repeatedPassphrase = ""
   private shown = false
@@ -192,7 +191,6 @@ export class SettingTab extends PluginSettingTab {
   /** Updates in place: drawing the page again would lose the scroll position and the focus. */
   private showStorageCheck(message: string, problem = false): void {
     this.storageCheck = { message, problem }
-    this.storageCheckButton?.setDisabled(this.connectionCheckBusy)
     this.storageCheckMessageEl?.setText(message)
     if (problem) this.storageCheckMessageEl?.addClass("is-problem")
     else this.storageCheckMessageEl?.removeClass("is-problem")
@@ -278,7 +276,7 @@ export class SettingTab extends PluginSettingTab {
           input.type = "text"
           input.value = generated
         }
-        passphrase.setDesc("Store this passphrase in a password manager or write it down now. You need it on every other device, and without it the data cannot be recovered.")
+        passphrase.setDesc(`Your new passphrase is ${generated}. Store it in a password manager or write it down now. You need it on every other device, and without it the data cannot be recovered.`)
         this.updateDirtyState()
       }))
     }
@@ -293,12 +291,9 @@ export class SettingTab extends PluginSettingTab {
     new Setting(set)
       .setName("Storage check")
       .setDesc("Tests access, safe concurrent writes and the passphrase, and tells whether the folder already holds a vault. Creates and removes two tiny test files.")
-      .addButton(button => {
-        this.storageCheckButton = button
-        button.setButtonText("Test storage")
-          .setDisabled(this.connectionCheckBusy)
-          .onClick(() => { void this.testObjectStorage() })
-      })
+      .addButton(button => button
+        .setButtonText("Test storage")
+        .onClick(() => { void this.testObjectStorage() }))
     this.storageCheckMessageEl = set.createEl("p", { cls: "github-sync-settings-check", attr: { role: "status" } })
     this.showStorageCheck(this.storageCheck.message || "Not checked. Run this before the first sync.", this.storageCheck.problem)
     new Setting(set)
@@ -547,7 +542,6 @@ export class SettingTab extends PluginSettingTab {
     this.connectionCheckResult = ""
     this.storageCheck = { message: "", problem: false }
     this.storageCheckMessageEl = null
-    this.storageCheckButton = null
     this.connectionCheckFields = null
     this.connectionCheckMessageEl = null
     this.connectionCheckButton = null

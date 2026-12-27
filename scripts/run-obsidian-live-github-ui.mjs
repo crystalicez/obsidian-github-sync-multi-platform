@@ -160,10 +160,10 @@ async function captureSyncedCenter({requireFileWork=false}={}){
     title:document.querySelector(".github-sync-center__header h3")?.textContent,
     lifecycle:app.plugins.plugins[${JSON.stringify(id)}].v4Runtime.progressSnapshot.lifecycle,
     metrics:app.plugins.plugins[${JSON.stringify(id)}].v4Runtime.progressSnapshot.diagnostics,
-    diagnosticRows:el.innerText.includes("Upload API")&&el.innerText.includes("GitHub API")&&el.innerText.includes("GitHub in flight")&&el.innerText.includes("Peak renderer RAM"),
+    diagnosticRows:["Uploaded","Requests","Requests in progress","Peak memory"].every(label=>el.textContent.includes(label)),
     syncAction:!![...el.querySelectorAll("button")].find(b=>b.textContent.trim()==="Sync now"),
-    leakedToken:el.innerText.includes(app.plugins.plugins["encrypted-github-sync-multi-platform"].settings.githubToken),
-    leakedPassphrase:!!app.plugins.plugins["encrypted-github-sync-multi-platform"].settings.encryptionPassphrase&&el.innerText.includes(app.plugins.plugins["encrypted-github-sync-multi-platform"].settings.encryptionPassphrase)};
+    leakedToken:el.textContent.includes(app.plugins.plugins["encrypted-github-sync-multi-platform"].settings.githubToken),
+    leakedPassphrase:!!app.plugins.plugins["encrypted-github-sync-multi-platform"].settings.encryptionPassphrase&&el.textContent.includes(app.plugins.plugins["encrypted-github-sync-multi-platform"].settings.encryptionPassphrase)};
  })()`);
  let dims=await measure();
  if(assertDiagnostics&&dims?.lifecycle==="success"&&(dims.metrics?.inFlightApiRequests!==0||dims.metrics?.oldestInFlightApiMs!==0)){

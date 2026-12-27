@@ -36,7 +36,7 @@ export function askConflict(app: App, input: { path: string; remoteName: string;
     contentEl.createEl("p", {
       text: !local ? `This file was deleted on this device and changed in ${remoteName}.`
         : !remote ? `This file was changed on this device and deleted in ${remoteName}.`
-          : `This file was changed on this device and in ${remoteName} since the last sync.`,
+          : `This file is different on this device and in ${remoteName}.`,
     })
 
     const versions = contentEl.createDiv({ cls: "github-sync-conflict__versions" })

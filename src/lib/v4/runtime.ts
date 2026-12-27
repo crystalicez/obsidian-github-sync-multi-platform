@@ -2911,7 +2911,7 @@ export class V4PluginRuntime {
         this.networkStorageNoticeShown = true
         new Notice(`GitHub Sync: UNC network vault detected. ${V4_NETWORK_VAULT_WARNING}`, 10000)
       }
-      if (!github) throw new Error("GitHub connection is not configured.")
+      if (!github) throw new Error(`${this.plugin.settings.storageProvider === "s3" ? "Storage" : "GitHub"} connection is not configured.`)
       ;(github as unknown as { setV4AbortSignal?(signal?: AbortSignal): void }).setV4AbortSignal?.(signal)
       throwIfV4Aborted(signal)
       let lastError: unknown
@@ -3233,10 +3233,10 @@ export class V4PluginRuntime {
   private askUserToReviewPublishedMerge(error: V4PublishedLocalApplyError, safeMessage: string): void {
     const modal = new Modal(this.plugin.app)
     modal.titleEl.setText("GitHub Sync: Published Merge needs manual review")
-    modal.contentEl.createEl("p", { text: "GitHub accepted the new commit, but this device could not finish applying the merged note locally. The Local Index may still reference the older commit." })
+    modal.contentEl.createEl("p", { text: `The merged note is stored in ${remoteName(this.plugin.settings)}, but this device could not finish writing it locally. The local index may still refer to the older version.` })
     modal.contentEl.createEl("p", { text: `Affected note: ${error.targetPath}` })
     modal.contentEl.createEl("p", { text: `Published commit: ${error.publishedCommitSha}` })
-    modal.contentEl.createEl("p", { text: "Preserve the current Vault and remote branch. Back up the Vault, inspect all recently merged notes (some may already be written), compare the published commit, and resolve differences manually before retrying. Do not Force Push or Force Pull to dismiss this warning." })
+    modal.contentEl.createEl("p", { text: "Leave the vault and the stored data as they are. Back up the vault, inspect all recently merged notes (some may already be written), compare them with the published version in Sync Center, and resolve differences manually before retrying. Do not Force Push or Force Pull to dismiss this warning." })
     const buttons = modal.contentEl.createDiv()
     buttons.createEl("button", { text: "Keep files unchanged" }).onclick = () => modal.close()
     buttons.createEl("button", { text: "Copy recovery details" }).onclick = () => {

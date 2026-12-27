@@ -74,7 +74,8 @@
 
 .github-sync-settings-banner {
   position: sticky;
-  top: 0;
+  /* Browsers keep the padding of the scrolled page above a sticky element. */
+  top: calc(var(--size-4-8) * -1);
   z-index: var(--layer-cover);
 }
 
@@ -105,6 +106,8 @@
 }
 
 .github-sync-settings-check {
+  margin-block: var(--size-4-2) var(--size-4-4);
+  font-size: var(--font-ui-small);
   overflow-wrap: anywhere;
 }
 
@@ -260,6 +263,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--size-4-2);
+  margin-bottom: var(--size-4-2);
 }
 
 .github-sync-center__header {
@@ -405,7 +409,6 @@
 
 .github-sync-center__progress-direction {
   flex-wrap: wrap;
-  justify-content: space-between;
   min-width: 0;
 }
 
