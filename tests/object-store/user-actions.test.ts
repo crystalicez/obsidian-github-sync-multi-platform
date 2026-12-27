@@ -163,3 +163,39 @@ test("any old version in object storage can be saved as a new file", () => withS
   const empty = (await service.getCommitChanges(items[1]!)).find(change => change.path === "empty.canvas")!
   assert.equal(a.vault.bytes.get(await a.runtime.saveHistoryVersion(service, items[1]!, empty))!.byteLength, 0)
 }))
+
+test("the first sync asks before it combines two vaults", () => withServer(async (server, device) => {
+  const a = device("a", { asksToJoin: true })
+  a.write("work.md", "work")
+  resetModalTestState()
+  Modal.lastCreated = undefined
+  await a.mustSync()
+  assert.equal(lastModal(), undefined, "an empty folder needs no question")
+
+  const b = device("b", { asksToJoin: true })
+  b.write("home.md", "home")
+  const stored = new Map(server.objects)
+  const declined = b.sync()
+  await until(() => lastModal() !== undefined)
+  assert.match(lastModal().contentEl.flattenText(), /folder “repo” already holds a vault with 1 file, last synced .+ This vault has 1 file /u)
+  modalButtons.findLast(button => button.text === "Cancel")!.click()
+  assert.equal(await declined, "cancelled")
+  assert.deepEqual([...b.vault.files.keys()], ["home.md"])
+  assert.deepEqual([...server.objects.keys()], [...stored.keys()])
+
+  Modal.lastCreated = undefined
+  const accepted = b.sync()
+  await until(() => lastModal() !== undefined)
+  modalButtons.findLast(button => button.text === "Combine and sync")!.click()
+  assert.equal(await accepted, "completed")
+  assert.deepEqual([...b.vault.files.keys()].sort(), ["home.md", "work.md"])
+
+  // Neither the next sync nor a new device without files is asked.
+  Modal.lastCreated = undefined
+  b.write("more.md", "more")
+  await b.mustSync()
+  const c = device("c", { asksToJoin: true })
+  await c.mustSync()
+  assert.equal(c.vault.files.size, 3)
+  assert.equal(lastModal(), undefined)
+}))

@@ -96,10 +96,10 @@ test("the settings page shows only the chosen provider's fields", () => {
   tab.display()
   const text = (): string => tab.containerEl.flattenText()
   assert.match(text(), /Endpoint.*Bucket.*Folder.*Secret access key.*Encryption passphrase.*Test storage.*Keep old versions.*Review cleanup/su)
-  assert.doesNotMatch(text(), /Repository owner|GitHub Connection Settings|Re-encrypt/u)
+  assert.doesNotMatch(text(), /GitHub owner|GitHub connection|Re-encrypt/u)
   tab.tempSettings!.storageProvider = "github"
   tab.display()
-  assert.match(text(), /GitHub Connection Settings/u)
+  assert.match(text(), /GitHub connection/u)
   assert.doesNotMatch(text(), /Test storage/u)
 })
 

@@ -64,6 +64,7 @@ import { protectedV4InstalledSettings, resolveV4InstalledActiveIndexRoot, V4_INS
 import { discoverV4InstalledSettingsIntent, V4_INSTALLED_CUTOVER_INTENT_PATH } from "./reencryption-installed-settings-cutover"
 import { discoverV4InstalledSecretIdentity, installedSecretReceiptRoot } from "./reencryption-installed-secret"
 import { askConflict } from "../../views/conflict-dialog"
+import { askToJoinVault } from "../../views/join-dialog"
 import { remoteName } from "../../views/format"
 import { V4_RUNTIME_INDEX_ROOT } from "./reencryption-index-root"
 import { inspectV4ReencryptionColdStartIndexRoute, type V4ReencryptionColdStartRouteReport } from "./reencryption-runtime-index-route"
@@ -2518,6 +2519,17 @@ export class V4PluginRuntime {
     return { config, source: "speculative-empty" }
   }
 
+  /** Object storage only: two vaults end up in one folder when both keep the same name for it. */
+  private async confirmJoin(github: V4RemoteClient, folder: string, inScope: (path: string) => boolean, signal: AbortSignal): Promise<void> {
+    if (!github.describeVault) return
+    const localFiles = this.plugin.app.vault.getFiles().filter(file => inScope(file.path)).length
+    if (localFiles === 0) return
+    const stored = await github.describeVault()
+    if (!stored?.files) return
+    const { files: storedFiles, ...details } = stored
+    if (!await askToJoinVault(this.plugin.app, { folder, storedFiles, localFiles, signal, ...details })) throw new V4CancelledError("Joining the stored vault was not confirmed.")
+  }
+
   private async loadIndex(config: V4RemoteConfig, deviceId = this.plugin.settings.vault, root = V4_INDEX_ROOT): Promise<V4LocalIndex> {
     const loaded = this.matchingIndex(await loadV4LocalIndex(this.adapter, root), config, deviceId)
     if (loaded) return loaded
@@ -2906,6 +2918,7 @@ export class V4PluginRuntime {
       let progressAttempt = 0
       /** Answers the user gave for all conflicts of a kind, valid for this run only. */
       const conflictAnswers = new Map<string, V4ConflictResolution>()
+      let joinConfirmed = false
       const runState: V4SyncRunState = { runId: toBase64Url(randomBytes(12)), conflictCopies: new Map(), conflictCopyStages: new Map() }
       for (let casAttempt = 1; casAttempt <= 3; casAttempt++) {
         // Conflict resolution and ignore scope may change after a losing CAS
@@ -2954,6 +2967,10 @@ export class V4PluginRuntime {
           // Without this, a recreated or replaced storage repository would look like mass deletion.
           if (index.remoteCommitSha && github.ownsCommit && !await github.ownsCommit(index.remoteCommitSha)) {
             index = this.emptyIndex(config, settings.vault)
+          }
+          if (request.operation === "normal" && !index.remoteCommitSha && !joinConfirmed) {
+            await this.confirmJoin(github, settings.s3Prefix, attemptScope, signal)
+            joinConfirmed = true
           }
           const previousShardStates = opened.stored && opened.index === index ? {} : v4LocalIndexShardStates(index)
           const recoveryNamespace = (await sha256Hex(utf8ToBytes(config.repoId))).slice(0, 32)

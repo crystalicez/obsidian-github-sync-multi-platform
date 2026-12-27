@@ -61,7 +61,7 @@ export default class FastSync extends Plugin {
   /** Synchronously checked by the Re-encryption arming gate before disk I/O. */
   isSettingsSaveInProgress(): boolean { return this.settingsSaveInProgress }
   get settingsSaveGeneration(): number { return this.settingsSaveAttemptGeneration }
-  private unloaded = false
+  unloaded = false
   private recoveryReadOnlyCommandInProgress = false
   private stagedRecoveryModal: Modal | null = null
   private recoveryReadOnlyEpoch = 0

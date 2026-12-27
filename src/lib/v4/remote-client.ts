@@ -20,4 +20,6 @@ export interface V4RemoteClient extends V4SessionGithub, V4HistoryGithub {
   v4Passphrase?(): Promise<string>
   /** False when the commit cannot be a sync base because it belongs to another or a recreated repository. */
   ownsCommit?(sha: string): Promise<boolean>
+  /** What is stored, before this device joins it. */
+  describeVault?(): Promise<{ files: number; lastSyncAt?: number } | null>
 }

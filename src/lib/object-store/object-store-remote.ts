@@ -4,6 +4,7 @@ import type { GitHubCreateTreeEntry, GitHubGitCommit, GitHubGitRef } from "../gi
 import { boundedMap } from "../v4/bounded-map"
 import { throwIfV4Aborted } from "../v4/cancellation"
 import type { V4ContentSource } from "../v4/content-source"
+import { V4_ROOT } from "../v4/protocol-types"
 import type { V4RemoteClient } from "../v4/remote-client"
 import type { V4TransportMetrics, V4TransportMetricsSnapshot } from "../v4/transport-metrics"
 import { applyCleanup, planCleanup, type CleanupPlan } from "./retention"
@@ -27,6 +28,9 @@ const FRESH_MS = 30_000
 /** Commits that only move data around have no journal and do not belong in the visible history. */
 const REPACK_MESSAGE = "obsidian-sync-storage:repack"
 
+/** One entry per file of the vault; everything else is metadata. */
+const DATA_FOLDER = `${V4_ROOT}/data/`
+
 type Files = ReadonlyMap<string, SnapshotRecord>
 
 interface Connection {
@@ -42,6 +46,12 @@ interface PendingCommit {
   deletes: string[]
   message: string
   writer: SnapshotWriter
+}
+
+export interface StoredVault {
+  files: number
+  /** By the clock of the device that synced. */
+  lastSyncAt?: number
 }
 
 export interface ObjectStoreRemoteOptions {
@@ -99,6 +109,18 @@ export class ObjectStoreRemote implements V4RemoteClient {
   async ownsCommit(sha: string): Promise<boolean> {
     const connection = await this.connect()
     return !!connection && await this.getGitRefOrNull() !== null && this.generationOf(connection, sha) !== null
+  }
+
+  /** What the storage folder holds, before this device joins it. Null when it holds no vault. */
+  async describeVault(): Promise<StoredVault | null> {
+    const connection = await this.connect()
+    if (!connection) return null
+    await this.getGitRefOrNull()
+    const { records, newestHead } = connection.repository
+    return {
+      files: [...records.keys()].filter(path => path.startsWith(DATA_FOLDER)).length,
+      ...(newestHead?.createdAt === undefined ? {} : { lastSyncAt: newestHead.createdAt }),
+    }
   }
 
   async getGitRefOrNull(): Promise<GitHubGitRef | null> {
