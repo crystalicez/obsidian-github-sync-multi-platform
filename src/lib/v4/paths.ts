@@ -28,9 +28,21 @@ export function normalizeV4VaultPath(path: string): string {
   return normalized;
 }
 
+/** Importing takes most of the time of one HMAC, and one sync needs several of them for every file. */
+const importedKeys = new WeakMap<Uint8Array, Promise<CryptoKey>>();
+
+function importHmacKey(keyBytes: Uint8Array): Promise<CryptoKey> {
+  let key = importedKeys.get(keyBytes);
+  if (!key) {
+    key = crypto.subtle.importKey("raw", keyBytes as any, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    importedKeys.set(keyBytes, key);
+    key.catch(() => importedKeys.delete(keyBytes));
+  }
+  return key;
+}
+
 async function hmac(keyBytes: Uint8Array, value: string): Promise<Uint8Array> {
-  const key = await crypto.subtle.importKey("raw", keyBytes as any, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  return new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8ToBytes(value) as any));
+  return new Uint8Array(await crypto.subtle.sign("HMAC", await importHmacKey(keyBytes), utf8ToBytes(value) as any));
 }
 
 export async function pathIdForV4Path(pathKey: Uint8Array, path: string): Promise<string> {
