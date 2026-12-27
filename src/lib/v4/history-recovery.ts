@@ -1,7 +1,7 @@
 import type { Vault } from "obsidian"
 import { DEFAULT_V4_WHOLE_BUFFER_CEILING_BYTES } from "./content-source"
 import type { V4HistoryChange, V4HistoryCommit, V4HistoryService } from "./history-service"
-import { abortV4StageAfterFailure, type V4StagedSink } from "./staging-store"
+import { abortV4StageAfterFailure, V4InsufficientStagingSpaceError, type V4StagedSink } from "./staging-store"
 import type { V4SessionVault } from "./sync-session"
 
 type RecoveryVault = Pick<Vault, "getAbstractFileByPath" | "create">
@@ -69,6 +69,20 @@ export class V4HistoryFileTooLargeError extends Error {
     super("This version is too large for this device. Save it on a computer.")
     this.name = "V4HistoryFileTooLargeError"
   }
+}
+
+/** The reason a version was not saved, when it is known to be something else than the connection. */
+export function v4HistorySaveProblem(error: unknown): string | undefined {
+  if (error instanceof V4HistoryFileTooLargeError) return error.message
+  if (!(error instanceof Error)) return undefined
+  if (error instanceof V4InsufficientStagingSpaceError || error.name === "QuotaExceededError" || (error as { code?: unknown }).code === "ENOSPC") {
+    return "There is not enough free space on this device. Your files were not changed. Free some space and try again."
+  }
+  // Web Crypto reports changed encrypted content only by this name.
+  if (error.name === "OperationError" || /\b(?:is missing|hash mismatch|size mismatch)\b/u.test(error.message)) {
+    return "This version is damaged or no longer complete in storage, so it cannot be saved. Your files were not changed. Try another version."
+  }
+  return undefined
 }
 
 /**

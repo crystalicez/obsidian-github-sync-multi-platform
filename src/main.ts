@@ -249,7 +249,7 @@ export default class FastSync extends Plugin {
       id: "stop-sync",
       name: "GitHub Sync: Stop current sync",
       checkCallback: checking => {
-        if (!this.v4Runtime?.isSyncing) return false
+        if (!this.v4Runtime?.isSyncing || this.v4Runtime.progressSnapshot.finishing) return false
         if (!checking) this.v4Runtime.cancelSync()
         return true
       },

@@ -2885,6 +2885,7 @@ export class V4PluginRuntime {
     const runPatch = {
       operation: request.operation,
       trigger: request.trigger,
+      finishing: undefined,
       attempt: 1,
       currentPath: undefined,
       currentDirection: undefined,

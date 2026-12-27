@@ -1,7 +1,7 @@
-import { ItemView, Notice, WorkspaceLeaf, type EventRef } from "obsidian"
+import { ItemView, Notice, TFile, WorkspaceLeaf, type EventRef } from "obsidian"
 import type FastSync from "../main"
 import { missingGitHubSyncConfigFields } from "../lib/sync-policy"
-import { createV4HistoricalMarkdownCopy, V4HistoryFileTooLargeError } from "../lib/v4/history-recovery"
+import { createV4HistoricalMarkdownCopy, v4HistorySaveProblem } from "../lib/v4/history-recovery"
 import { V4_SYNC_PAUSED_GUIDANCE, V4_SYNC_STOPPED_GUIDANCE } from "../lib/v4/status"
 import { V4ReencryptionSyncFencedError } from "../lib/v4/reencryption-sync-fence"
 import { V4HistoryNotInitializedError, V4HistoryPreviewLimitError, type V4HistoryChange, type V4HistoryCommit, type V4HistoryService, type V4VersionPreview } from "../lib/v4/history-service"
@@ -65,7 +65,7 @@ export class V4SyncCenterView extends ItemView {
   private selectedRow: HTMLElement | undefined
   private newerNote: HTMLElement | undefined
   private syncButton: HTMLButtonElement | undefined
-  private syncButtonStops: boolean | undefined
+  private syncButtonText: string | undefined
   private observedSyncLifecycle: V4SyncProgressSnapshot["lifecycle"] | undefined
 
   constructor(leaf: WorkspaceLeaf, private readonly plugin: FastSync) { super(leaf) }
@@ -191,9 +191,9 @@ export class V4SyncCenterView extends ItemView {
     actions.createEl("button", { text: "Current file" }).onclick = () => void this.renderFileMode()
     this.clearProgressElements()
     const sync = this.syncButton = actions.createEl("button", { text: "Sync now", cls: "mod-cta" })
-    this.syncButtonStops = false
+    this.syncButtonText = "Sync now"
     sync.onclick = () => {
-      if (!this.syncButtonStops) this.plugin.runManualSyncFromUi()
+      if (this.syncButtonText === "Sync now") this.plugin.runManualSyncFromUi()
       else if (this.plugin.v4Runtime.cancelSync()) {
         sync.disabled = true
         sync.setText("Stopping…")
@@ -248,11 +248,13 @@ export class V4SyncCenterView extends ItemView {
       this.progressLifecycle = snapshot.lifecycle
     }
 
-    const stops = snapshot.lifecycle === "active" && snapshot.phase !== "debouncing"
-    if (this.syncButton && stops !== this.syncButtonStops) {
-      this.syncButtonStops = stops
-      this.syncButton.disabled = false
-      this.syncButton.setText(stops ? "Stop sync" : "Sync now")
+    const action = snapshot.lifecycle !== "active" || snapshot.phase === "debouncing" ? "Sync now"
+      : !snapshot.finishing ? "Stop sync"
+        : `Finishing ${snapshot.operation === "forcePush" ? "force push" : snapshot.operation === "forcePull" ? "force pull" : "sync"}`
+    if (this.syncButton && action !== this.syncButtonText) {
+      this.syncButtonText = action
+      this.syncButton.disabled = !!snapshot.finishing && action !== "Sync now"
+      this.syncButton.setText(action)
     }
 
     const heading = this.progressHeading(snapshot)
@@ -370,7 +372,7 @@ export class V4SyncCenterView extends ItemView {
     this.progressTimingsSignature = undefined
     this.progressDiagnosticsSignature = undefined
     this.syncButton = undefined
-    this.syncButtonStops = undefined
+    this.syncButtonText = undefined
     this.newerNote = undefined
     this.selectedRow = undefined
     this.layout = undefined
@@ -512,6 +514,7 @@ export class V4SyncCenterView extends ItemView {
     this.openDetail(row)
     this.releaseObjectUrl()
     detail.empty()
+    detail.removeClass("is-file-open")
     const { title } = describeCommit(commit)
     detail.createEl("h4", { text: title })
     detail.createEl("p", { text: "Loading changes…", cls: "github-sync-center__muted" })
@@ -523,9 +526,16 @@ export class V4SyncCenterView extends ItemView {
       detail.empty()
       detail.createEl("h4", { text: title })
       detail.createEl("p", { text: `${changes.length} changed file${changes.length === 1 ? "" : "s"}`, cls: "github-sync-center__muted" })
-      const list = detail.createDiv()
-      const preview = detail.createDiv({ cls: "github-sync-center__preview" })
+      // One at a time: below a long list the preview would be out of sight.
+      const list = detail.createDiv({ cls: "github-sync-center__changes" })
+      const file = detail.createDiv({ cls: "github-sync-center__file" })
+      const back = file.createEl("button", { text: "Back to changes" })
+      const preview = file.createDiv({ cls: "github-sync-center__preview" })
       let shown: HTMLElement | undefined
+      back.onclick = () => {
+        detail.removeClass("is-file-open")
+        shown?.focus()
+      }
       for (const change of changes) {
         const row = list.createEl("button", { cls: "github-sync-center__change" })
         row.createEl("span", { text: CHANGE_LABELS[change.kind], cls: "github-sync-center__badge" })
@@ -534,7 +544,9 @@ export class V4SyncCenterView extends ItemView {
           shown?.removeClass("is-selected")
           row.addClass("is-selected")
           shown = row
-          void this.renderPreview(commit, change, preview).then(() => preview.scrollIntoView?.({ block: "nearest" }))
+          detail.addClass("is-file-open")
+          back.focus()
+          void this.renderPreview(commit, change, preview)
         }
       }
     } catch (error) { if (this.isCurrent(generation)) this.renderError(detail, error) }
@@ -608,6 +620,13 @@ export class V4SyncCenterView extends ItemView {
     }
   }
 
+  /** A link to a file that was moved or deleted meanwhile would create an empty note. */
+  private async openSavedFile(path: string): Promise<void> {
+    const file = this.app.vault.getAbstractFileByPath(path)
+    if (!(file instanceof TFile)) throw new Error("The saved file is not there any more.")
+    await this.app.workspace.getLeaf("tab").openFile(file)
+  }
+
   /** Saving continues when the user looks at something else, so its result is also a notice. */
   private appendSaveCopy(actions: HTMLElement, generation: V4ViewRenderGeneration, commit: V4HistoryCommit, change: V4HistoryChange): void {
     if (!change.after && !change.before) return
@@ -631,14 +650,15 @@ export class V4SyncCenterView extends ItemView {
           status.setText(`Saved as ${path}`)
           new Notice(`Sync Center: Saved as ${path}. The current file was not changed.`)
           actions.createEl("button", { text: "Open copy" }).onclick = () => {
-            void this.app.workspace.openLinkText(path, "", true).catch(() => new Notice(`Sync Center: Could not open ${path}. It is in the main folder of your vault.`))
+            void this.openSavedFile(path).catch(() => new Notice(`Sync Center: Could not open ${path}. Look for it in the main folder of your vault.`))
           }
         } catch (error) {
+          if (this.plugin.unloaded) return
           save.disabled = false
           // Other errors can contain text from the server.
           const message = controller.signal.aborted ? "Cancelled. Nothing was saved."
-            : error instanceof V4HistoryFileTooLargeError ? error.message
-              : `Could not save this version. Your files were not changed. Check the connection to ${remoteName(this.plugin.settings)} and try again.`
+            : v4HistorySaveProblem(error)
+              ?? `Could not save this version. Your files were not changed. Check the connection to ${remoteName(this.plugin.settings)} and try again.`
           status.setText(message)
           if (!controller.signal.aborted) new Notice(`Sync Center: ${message}`)
         } finally { cancel.remove() }
@@ -687,7 +707,7 @@ export class V4SyncCenterView extends ItemView {
                   open.disabled = true
                   void (async () => {
                     try {
-                      await this.app.workspace.openLinkText(path, "", true)
+                      await this.openSavedFile(path)
                     } catch {
                       if (this.isCurrent(generation)) {
                         opening = false

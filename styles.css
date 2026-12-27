@@ -174,6 +174,13 @@
   border-left-color: var(--color-blue);
 }
 
+/* Each side scrolls on its own, so that a long one never hides the other. */
+.github-sync-conflict__local pre,
+.github-sync-conflict__remote pre {
+  max-height: max(5em, 11vh);
+  overflow: auto;
+}
+
 .github-sync-conflict__side,
 .github-sync-conflict__context,
 .github-sync-conflict__hint {
@@ -363,8 +370,14 @@
   height: auto;
 }
 
-.github-sync-center__back {
+.github-sync-center__back,
+.github-sync-center__file,
+.github-sync-center__detail .is-file-open .github-sync-center__changes {
   display: none;
+}
+
+.github-sync-center__detail .is-file-open .github-sync-center__file {
+  display: block;
 }
 
 .github-sync-center__progress {

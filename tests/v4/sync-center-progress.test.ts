@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { Notice, WorkspaceLeaf } from "obsidian";
+import { Notice, TFile, WorkspaceLeaf } from "obsidian";
 import { createIdleV4Progress, V4ProgressStore, type V4SyncProgressSnapshot } from "../../src/lib/v4/progress";
 import { formatLocalTime } from "../../src/views/format";
 import { V4SyncCenterView } from "../../src/views/sync-center";
@@ -416,13 +416,11 @@ test("D459 restored Markdown offers an explicit Open recovered note action after
   const source = new FakeProgressSource();
   const plugin = createSyncCenterPluginFixture(source, () => undefined) as any;
   const writes: string[] = [];
-  const opened: Array<{ path: string; sourcePath: string; newLeaf: boolean }> = [];
-  plugin.app.workspace.openLinkText = async (path: string, sourcePath: string, newLeaf: boolean) => {
-    opened.push({ path, sourcePath, newLeaf });
-  };
+  const opened: string[] = [];
+  plugin.app.workspace.getLeaf = (where: string) => ({ openFile: async (file: TFile) => { opened.push(`${where}:${file.path}`); } });
   plugin.app.vault = {
     on: () => ({}), offref: () => undefined,
-    getAbstractFileByPath: () => null,
+    getAbstractFileByPath: (path: string) => writes.includes(path) ? new (TFile as any)(path) : null,
     async create(path: string, content: string) {
       assert.equal(content, "# Historical working copy");
       writes.push(path);
@@ -461,9 +459,7 @@ test("D459 restored Markdown offers an explicit Open recovered note action after
     assert.ok(open);
     open.onclick?.();
     await waitForCondition(() => opened.length === 1, "explicit open succeeds");
-    assert.deepEqual(opened, [
-      { path: "Recovered-project-abc12345.md", sourcePath: "", newLeaf: true },
-    ]);
+    assert.deepEqual(opened, ["tab:Recovered-project-abc12345.md"]);
     assert.equal(writes.length, 1, "opening recovered note must not write again");
     assert.equal(open.disabled, true, "opening twice must not create duplicate tabs");
     open.onclick?.();
@@ -485,15 +481,15 @@ test("D459 failed navigation keeps recovered file and hides private errors", asy
   let attempts = 0;
   plugin.app.vault = {
     on: () => ({}), offref: () => undefined,
-    getAbstractFileByPath: () => null,
+    getAbstractFileByPath: (path: string) => attempts > 0 ? new (TFile as any)(path) : null,
     async create(path: string) { attempts++; return { path }; },
   };
   let shouldFailOpening = true;
   let openCalls = 0;
-  plugin.app.workspace.openLinkText = async () => {
+  plugin.app.workspace.getLeaf = () => ({ openFile: async () => {
     openCalls++;
     if (shouldFailOpening) throw new Error("private note content and token must never enter a Notice");
-  };
+  } });
   const commit = { sha: "abc12345", message: "old", authoredAt: "2026-11-01", source: "plugin" as const };
   const change = { kind: "modify" as const, path: "Notes/project.md", fileId: "file-id", source: "plugin" as const };
   plugin.v4Runtime.createHistoryService = async () => ({
@@ -1910,10 +1906,32 @@ test("a running sync can be stopped from Sync Center", async () => {
     button.onclick?.();
     assert.equal(stops, 1);
     assert.deepEqual([button.text, button.disabled], ["Stopping…", true]);
-    source.publish({ ...uploadingFixture, lifecycle: "stopped" });
+    for (const [operation, text] of [["forcePull", "Finishing force pull"], ["forcePush", "Finishing force push"], ["normal", "Finishing sync"]] as const) {
+      source.publish({ ...uploadingFixture, operation, finishing: true });
+      assert.deepEqual([button.text, button.disabled], [text, true]);
+    }
+    source.publish({ ...uploadingFixture, lifecycle: "stopped", finishing: true });
     assert.deepEqual([button.text, button.disabled], ["Sync now", false]);
     assert.match(view.contentEl.flattenText(), /You stopped this sync. Your files are safe/u);
     assert.doesNotMatch(view.contentEl.flattenText(), /Failed|Error/u);
+  } finally { await view.onClose(); }
+});
+
+test("an opened version replaces the list of changes and leads back to it", async () => {
+  const { view } = historyFixture(new FakeProgressSource(), {
+    async getCommitChanges() { return Array.from({ length: 1_500 }, (_, index) => ({ ...imageChange, path: `Files/${index}.png` })); },
+  });
+  await view.onOpen();
+  try {
+    view.contentEl.findByClass("github-sync-center__row")!.onclick?.();
+    await waitForCondition(() => view.contentEl.findByText("Files/1499.png") !== undefined, "changes of the commit");
+    const row = (view.contentEl.findByClass("github-sync-center__changes") as any).children[1_499];
+    row.onclick();
+    assert.ok(view.contentEl.findByClass("is-file-open"));
+    await waitForCondition(() => /No preview for this file type/u.test(view.contentEl.findByClass("github-sync-center__preview")!.flattenText()), "the version");
+    view.contentEl.findByText("Back to changes")!.onclick?.();
+    assert.equal(view.contentEl.findByClass("is-file-open"), undefined);
+    assert.equal(row.focused, true, "the place in the list is kept");
   } finally { await view.onClose(); }
 });
 
@@ -1932,8 +1950,12 @@ test("a version of any type can be saved as a copy, with progress and cancel", a
       });
     },
   });
-  const opened: string[] = [];
-  plugin.app.workspace.openLinkText = async (path: string) => { opened.push(path); };
+  const opened: unknown[] = [];
+  const copy = new (TFile as any)("Recovered-map-abc12345.png");
+  let stored = [copy];
+  plugin.app.vault = { on: () => ({}), offref: () => undefined, getAbstractFileByPath: (path: string) => stored.find(file => file.path === path) ?? null };
+  plugin.app.workspace.getLeaf = () => ({ openFile: async (file: unknown) => { opened.push(file); } });
+  plugin.app.workspace.openLinkText = async () => assert.fail("a link would create a missing file");
   await view.onOpen();
   try {
     view.contentEl.findByText("Current file")!.onclick?.();
@@ -1952,7 +1974,11 @@ test("a version of any type can be saved as a copy, with progress and cancel", a
     save.onclick?.();
     await waitForCondition(() => view.contentEl.findByText("Open copy") !== undefined, "saved");
     view.contentEl.findByText("Open copy")!.onclick?.();
-    assert.deepEqual(opened, ["Recovered-map-abc12345.png"]);
+    assert.deepEqual(opened, [copy]);
+    stored = [];
+    view.contentEl.findByText("Open copy")!.onclick?.();
+    await waitForCondition(() => /Could not open Recovered-map/u.test(Notice.messages.at(-1)!), "a deleted copy is not created again");
+    assert.equal(opened.length, 1);
     assert.equal(saves.length, 2);
   } finally { await view.onClose(); }
 });

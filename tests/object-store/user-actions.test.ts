@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { Modal, Notice, resetModalTestState, modalButtons } from "../stubs/obsidian"
+import { v4HistorySaveProblem } from "../../src/lib/v4/history-recovery"
 import type { HttpTransport } from "../../src/lib/object-store/s3-store"
 import type { Device } from "./runtime-device"
 import { withServer } from "./runtime-device"
@@ -86,6 +87,30 @@ test("a conflict question tells both versions apart and can be answered for all 
   assert.deepEqual(b.text, { "a.md": "one\ntwo from a\nthree\n", "b.md": "one\ntwo from a\nthree\n", "c.md": "one\ntwo from a\nthree\n" })
 }))
 
+test("a long difference still shows both versions and says that it is shortened", () => withServer(async (_server, device) => {
+  const { a, b } = await diverged(device, ["long.md"])
+  const lines = (name: string): string => Array.from({ length: 1_000 }, (_, index) => `${name} line ${index}`).join("\n")
+  a.write("long.md", lines("storage"))
+  await a.mustSync()
+  b.write("long.md", lines("device"))
+  const before = lastModal()
+  const running = b.sync()
+  await until(() => lastModal() !== before && lastModal().contentEl.findByClass("github-sync-conflict__remote"))
+  const modal = lastModal()
+  assert.match(modal.contentEl.findByClass("github-sync-conflict__local").flattenText(), /^This device device line 0\n/u)
+  assert.match(modal.contentEl.findByClass("github-sync-conflict__remote").flattenText(), /^Storage storage line 0\n/u)
+  assert.match(modal.contentEl.flattenText(), /Shortened\. This device: 600 more changed lines\. Shortened\. Storage: 600 more changed lines\./u)
+  modal.close()
+  await running
+  b.write("long.md", "x".repeat(200_000))
+  const next = b.sync()
+  await until(() => lastModal() !== modal && lastModal().contentEl.findByClass("github-sync-conflict__remote"))
+  assert.match(lastModal().contentEl.flattenText(), /Shortened\. This device: 1 more changed line\./u)
+  assert.ok(lastModal().contentEl.flattenText().length < 100_000, "one endless line does not fill the dialog")
+  lastModal().close()
+  await next
+}))
+
 test("closing a conflict question stops the sync, changes no file and asks again next time", () => withServer(async (_server, device) => {
   const { b } = await diverged(device, ["a.md"])
   Notice.messages.length = 0
@@ -162,6 +187,43 @@ test("any old version in object storage can be saved as a new file", () => withS
 
   const empty = (await service.getCommitChanges(items[1]!)).find(change => change.path === "empty.canvas")!
   assert.equal(a.vault.bytes.get(await a.runtime.saveHistoryVersion(service, items[1]!, empty))!.byteLength, 0)
+}))
+
+test("a version that cannot be saved because of storage or disk space says so", () => withServer(async (server, device) => {
+  const a = device("a")
+  // Small files are kept in memory together with their neighbors.
+  a.write("photo.bin", "first".repeat(200_000))
+  await a.mustSync()
+  a.write("photo.bin", "second")
+  await a.mustSync()
+  let offline = false
+  const b = device("b", { transport: async request => {
+    if (offline) throw new Error("net::ERR_INTERNET_DISCONNECTED")
+    return fetchTransport(request)
+  } })
+  await b.mustSync()
+  const open = async (): Promise<() => Promise<string | undefined>> => {
+    b.restart()
+    const service = await b.runtime.createHistoryService()
+    const { items } = await service.listCommits()
+    const [change] = await service.getCommitChanges(items[1]!)
+    return () => b.runtime.saveHistoryVersion(service, items[1]!, change!).then(() => "saved", v4HistorySaveProblem)
+  }
+  let problem = await open()
+
+  const createBinary = b.vault.createBinary
+  b.vault.createBinary = async () => { throw Object.assign(new Error("write failed"), { code: "ENOSPC" }) }
+  assert.match((await problem())!, /not enough free space/u)
+  b.vault.createBinary = createBinary
+  problem = await open()
+
+  const packs = [...server.objects].filter(([key]) => key.includes("/objects/"))
+  for (const [, object] of packs) object.bytes = object.bytes.map((byte, index) => index > 20 ? byte ^ 1 : byte)
+  assert.match((await problem())!, /damaged/u)
+  for (const [key] of packs) server.objects.delete(key)
+  assert.match((await problem())!, /no longer complete/u)
+  offline = true
+  assert.equal(await problem(), undefined, "a lost connection is not damage")
 }))
 
 test("the first sync asks before it combines two vaults", () => withServer(async (server, device) => {

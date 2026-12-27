@@ -9,7 +9,9 @@ import { formatStorageSize } from "./storage-cleanup"
 export interface ConflictAnswer { resolution: V4ConflictResolution; forAll: boolean }
 
 const CONTEXT_LINES = 2
+/** For each side and for the text around the differences. */
 const MAX_SHOWN_LINES = 400
+const MAX_SHOWN_CHARACTERS = 40_000
 
 /** Asks which version to keep. Closing the question or stopping the sync rejects with a cancellation. */
 export function askConflict(app: App, input: { path: string; remoteName: string; details: V4ConflictDetails; similar: number; signal: AbortSignal }): Promise<ConflictAnswer> {
@@ -109,12 +111,20 @@ function renderComparison(container: HTMLElement, sections: V4ReviewSection[] | 
     container.setText(sections === null ? "These versions are not readable as text, so they cannot be compared here." : "The text is the same. Only line endings differ.")
     return
   }
-  let left = MAX_SHOWN_LINES
-  let hidden = 0
+  const remoteTitle = remoteName === "GitHub" ? remoteName : "Storage"
+  const notes = container.createDiv({ cls: "github-sync-conflict__hint" })
+  const used = new Map<string, { lines: number; characters: number; hidden: number }>()
   const show = (lines: readonly string[], cls: string, label?: string): void => {
-    const shown = lines.slice(0, left)
-    left -= shown.length
-    hidden += lines.length - shown.length
+    const budget = used.get(cls) ?? { lines: 0, characters: 0, hidden: 0 }
+    used.set(cls, budget)
+    const shown: string[] = []
+    for (const line of lines) {
+      const left = budget.lines < MAX_SHOWN_LINES ? MAX_SHOWN_CHARACTERS - budget.characters : 0
+      if (left > 0) shown.push(line.slice(0, left))
+      if (left < line.length || left <= 0) budget.hidden++
+      budget.lines++
+      budget.characters += line.length + 1
+    }
     if (shown.length === 0) return
     const block = container.createDiv({ cls })
     if (label) block.createDiv({ text: label, cls: "github-sync-conflict__side" })
@@ -123,7 +133,7 @@ function renderComparison(container: HTMLElement, sections: V4ReviewSection[] | 
   sections.forEach((section, index) => {
     if (section.kind === "difference") {
       show(section.localLines, "github-sync-conflict__local", "This device")
-      show(section.remoteLines, "github-sync-conflict__remote", remoteName === "GitHub" ? remoteName : "Storage")
+      show(section.remoteLines, "github-sync-conflict__remote", remoteTitle)
       return
     }
     // Only the lines around a difference help to recognize the place.
@@ -133,5 +143,8 @@ function renderComparison(container: HTMLElement, sections: V4ReviewSection[] | 
     if (lines.length <= after + before + 1) show(lines, "github-sync-conflict__context")
     else show([...lines.slice(0, after), "…", ...lines.slice(lines.length - before)], "github-sync-conflict__context")
   })
-  if (hidden > 0) container.createDiv({ text: `${hidden.toLocaleString()} more different lines are not shown.`, cls: "github-sync-conflict__hint" })
+  for (const [cls, label] of [["github-sync-conflict__local", "This device"], ["github-sync-conflict__remote", remoteTitle]] as const) {
+    const hidden = used.get(cls)?.hidden ?? 0
+    if (hidden > 0) notes.createDiv({ text: `Shortened. ${label}: ${hidden.toLocaleString()} more changed ${hidden === 1 ? "line" : "lines"}.` })
+  }
 }
