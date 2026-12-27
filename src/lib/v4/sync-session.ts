@@ -158,6 +158,14 @@ export class V4RecoveryReplanRequiredError extends Error {
   }
 }
 
+/** GitHub answers 404 both for a deleted branch and for a token that lost access, so nothing is assumed. */
+export class V4SyncedRemoteMissingError extends Error {
+  constructor() {
+    super("The remote this device last synced with was not found. No files were changed. Check that the repository and branch still exist and that your token can access them, then select Sync now. If you removed the remote on purpose, use Force Push to create it again from this vault.")
+    this.name = "V4SyncedRemoteMissingError"
+  }
+}
+
 export class V4PublishedLocalApplyError extends Error {
   constructor(public readonly publishedCommitSha: string, public readonly targetPath: string, cause: unknown) {
     super(`GitHub ref update succeeded at ${publishedCommitSha}, but local Merge apply failed for ${targetPath}. Review the local note and remote branch before retrying; do not Force Push or Force Pull without manual recovery.`, { cause })
@@ -432,6 +440,9 @@ export class V4SyncSession {
     this.report({ phase: "checking-remote", currentPath: undefined, currentDirection: undefined })
     const ref = await this.input.github.getGitRefOrNull()
     if (this.input.activeDestinationOnly && !ref) throw new V4ReencryptionSyncFencedError()
+    // An absent remote is only empty for a device that never synced with it. Otherwise planning against
+    // nothing would delete every local file.
+    if (!ref && baseCommitSha && options.operation === "normal") throw new V4SyncedRemoteMissingError()
     const remoteConfig = await loadV4RemoteConfig({ github: this.input.github, desiredConfig: this.input.config }, ref?.sha, options.operation)
     if (this.input.activeDestinationOnly && (!remoteConfig || !sameV4ActiveDestinationConfig(remoteConfig, this.input.config))) throw new V4ReencryptionSyncFencedError()
     const localCacheComplete = isV4LocalIndexCacheComplete(this.input.index)

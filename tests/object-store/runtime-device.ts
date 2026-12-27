@@ -64,6 +64,9 @@ export interface DeviceOptions {
   transport?: HttpTransport
   /** Replaces the simulated server. */
   createStore?: () => S3ObjectStore
+  /** Syncs with this GitHub client instead of object storage. */
+  github?: object
+  encryptionMode?: "plaintext" | "encrypted"
 }
 
 /** One device: the real plugin runtime over a real S3 client, with only Obsidian itself faked. */
@@ -94,14 +97,14 @@ export class Device {
     const ignored = new Set<string>()
     this.plugin = {
       settings: {
-        syncEnabled: true, syncOnLocalChange: true, storageProvider: "s3", s3Bucket: "vault", s3Prefix: "repo",
-        githubOwner: "", githubRepo: "", githubBranch: "main", encryptionMode: "encrypted", encryptionPassphrase: passphrase, newVaultKdfIterations: 600_000,
+        syncEnabled: true, syncOnLocalChange: true, storageProvider: this.options.github ? "github" : "s3", s3Bucket: "vault", s3Prefix: "repo", s3Endpoint: this.server.endpoint, s3AccessKeyId: "test", s3SecretAccessKey: "test",
+        githubOwner: "o", githubRepo: "r", githubBranch: "main", githubToken: "test", encryptionMode: this.options.encryptionMode ?? "encrypted", encryptionPassphrase: passphrase, newVaultKdfIterations: 600_000,
         ignorePathRegex: "", syncObsidianConfig: false, syncBookmarks: false, syncPlugins: false, conflictPolicy: this.options.conflictPolicy ?? "copy",
         abortChangePercent: 0, vault: this.name, consoleLoggingEnabled: false,
       },
       manifest: { id: "object-store-test" },
       app: { vault, fileManager: { trashFile: async (file: TFile) => vault.delete(file.path) } },
-      githubClient: this.remote, isWatchEnabled: true, isSyncInProgress: false,
+      githubClient: this.options.github ?? this.remote, isWatchEnabled: true, isSyncInProgress: false, ignoredFiles: ignored,
       addIgnoredFile: (path: string) => { ignored.add(path) }, removeIgnoredFile: (path: string) => { ignored.delete(path) }, enableWatch() {}, disableWatch() {},
     }
     this.runtime = new V4PluginRuntime(this.plugin as never)
