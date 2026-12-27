@@ -52,7 +52,7 @@ To use S3-compatible storage instead of GitHub (preview):
 3.  Select **Test storage**, then **Save changes**, then **Sync now**.
 4.  On other devices use the same endpoint, bucket, folder and passphrase, but a different Device ID.
 
-Old versions are kept and not cleaned up yet, so storage use keeps growing. The two storage choices are independent copies; switching does not delete the other one. Keep a backup.
+Every sync keeps the versions it replaces, so storage use grows. **Clean up storage** in Settings shows what can be removed and removes versions older than **Keep old versions (days)** after you confirm. The two storage choices are independent copies; switching does not delete the other one. Keep a backup.
 
 For GitHub:
 

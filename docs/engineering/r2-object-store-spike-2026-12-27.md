@@ -1,6 +1,6 @@
 # S3 object-store spike (Supabase, R2) — 2026-12-27
 
-**Status:** selectable in the plugin as **S3-compatible storage**, next to GitHub, on this branch only. The sync runtime passed on real Supabase Storage (Windows, Node) and in two real Obsidian installs against a simulated server. It has **not yet run on a physical phone, against R2, or in Obsidian against a real provider**. History is never cleaned up yet, so stored data only grows.
+**Status:** selectable in the plugin as **S3-compatible storage**, next to GitHub, on this branch only. The sync runtime passed on real Supabase Storage (Windows, Node) and in two real Obsidian desktop installs, both against a simulated server and against real Supabase. It has **not yet run on a physical phone or against R2**. The user can review and start a storage cleanup from Settings.
 
 ## Why
 
@@ -25,7 +25,10 @@ No object is ever overwritten. The only atomic primitive is **create-if-absent**
 - **Lost response:** the client re-reads the heads. Recent commit IDs show whether the write was applied. This replaces the Git ancestry reconciler for this provider.
 - **Tampering:** the generation is authenticated, so an old head cannot be replayed as a new one. Recent commit IDs also expose a fork created after a published head was deleted.
 - **Index:** one base segment plus at most 32 deltas, then compaction. A small edit is three writes.
-- **Packs:** at most 8 MiB. Every chunk (4 MiB maximum) is encrypted separately, so one note is a range request and large files need no special format.
+- **Packs:** at most 8 MiB. Every chunk (4 MiB maximum) is encrypted separately, so one note is a range request.
+- **Chunks are cut by content** (`chunker.ts`, 256 KiB to 4 MiB, about 1.2 MiB on average) and identified by the SHA-256 of their plaintext, which exists only inside the encrypted index. A chunk that the newest snapshot or a recent upload of this device already has is not sent again, so a small edit in a large file, a copy or a move costs little. A receiving device takes unchanged chunks from its own older copy of the file after checking their hash. The cutting table is derived from the repository key, so chunk sizes do not reveal known files.
+- **Which stored chunks may be reused** is limited so that cleanup can never remove them first: chunks of a snapshot that was confirmed as newest within 6 hours, or uploaded by this device within 6 hours. The second rule also lets an interrupted upload continue in the same session.
+- **Format version 2** introduced this. Version 1 existed only in tests and is refused.
 - **Passphrase change:** creates a new config and deletes the old one. It does not protect data if the old config or data key was already copied; that still needs full re-encryption.
 - **Provider gate:** `assertAtomicCreate` must pass before a repository is created. It checks a sequential overwrite and five concurrent creates.
 
@@ -40,7 +43,9 @@ Code: `src/lib/object-store/`, tests: `tests/object-store/`, benchmark: `poc/r2-
 - **Emptied or recreated storage** makes the runtime start from an empty base, so local notes are uploaded again instead of being deleted.
 - **Storage restored from an older backup** stops normal sync with an explanation until the user chooses a force operation. The last commit is in the local index, so this also works after a restart.
 - **Merge base already cleaned up:** the conflict is kept as a copy.
-- **Encryption is always on.** The V4 layer inside uses a random key derived from the repository's data key, so changing the passphrase later does not re-encrypt content. Content is encrypted twice; the cost is negligible.
+- **Encryption is always on.** The V4 layer inside uses a random key derived from the repository's data key, so changing the passphrase later does not re-encrypt content.
+- **File content** goes to the storage layer as plaintext through `putContent` / `readContent`, streamed for files above 4 MiB, and is encrypted there. Only V4's own small metadata is encrypted twice. GitHub keeps its packs and parts; `remoteEncryptsContent` tells the codec which kind it reads.
+- **Requests:** within one run a remote state confirmed less than 30 seconds ago is not asked for again. Publishing still checks it atomically. An unchanged vault costs 1 request, one edited note 4 and receiving it 4 (before: 3, 10 and 7).
 - **Secrets:** the secret access key lives only in Obsidian SecretStorage.
 - **Settings:** `storageProvider` defaults to `github`; existing installations do not change. Re-encryption stays GitHub-only.
 
@@ -92,8 +97,32 @@ pnpm build && node scripts/run-obsidian-object-store.mjs
 - **Clock:** object age is measured with the server's clock through a temporary object, never the device clock.
 - **Order:** expired heads are deleted before objects, so no remaining head refers to deleted data. An interrupted run is safe and the next one finishes it. History below a gap is treated as expired.
 - **Fails closed:** any unreadable retained index aborts the plan. Unknown names under `objects/` are never deleted.
+- **Repacking:** a pack cannot be deleted while any chunk in it is needed. Packs of which at least half is dead, counting all kept history, are rewritten: the chunks of the newest snapshot move to new packs, still encrypted but checked first, and a new generation with identical files is published. The old packs become removable once the history that needs them expires, so this frees space only at a later cleanup. At most 512 MiB per run. If another device publishes first, repacking is skipped. These generations are hidden from the history view.
+- **User interface:** Settings → *Keep old versions (days)* (default 30) and *Clean up storage*, which shows sizes and what becomes unrestorable before anything is deleted. Nothing is cleaned up automatically.
 
 Eight rules (the three time limits, server clock, deletion order, history gap, and two parts of live-object marking) were each removed in a temporary copy, and at least one test failed every time. Failing closed and ignoring unknown names have direct tests but were not checked that way. On real Supabase only the preview was exercised, because nothing there is 24 hours old; deletion after the grace period is proven against the simulated server.
+
+## Real Obsidian on Windows with real Supabase — 2026-12-27
+
+Two disposable installs (Obsidian showed version 1.16.2 after the last run), 300 notes, a 20 MiB image and a 50 MiB file. Obsidian talked to a local proxy that re-signs requests, so it never held the owner's keys; the proxy adds a little time. One run each, no failed requests, contents identical, test folder emptied.
+
+| Step | Before this work | One-pass path checks | Chunks and fewer requests |
+|---|---:|---:|---:|
+| First sync | 36.4 s (no 50 MiB file) | 10.1 s | 7.2 s |
+| Second device: first sync | 55.6 s (no 50 MiB file) | 25.3 s | 11.7 s |
+| One edited and one deleted note | 4.1 s | 5.2 s | 1.7 s |
+| Small change inside the 50 MiB file | – | 7.5 s, 52 MB sent | 2.6 s, 2.1 MB sent |
+| Receive all of that | 2.2 s (no large file) | 12.1 s | 5.3 s |
+| No-op | 0.6 s | 0.9 s | 0.6 s |
+
+- **Path checks:** before writing a file, every folder on its path is checked for links that leave the vault. That took over a hundred separate file calls per file, and each awaited call costs milliseconds in Obsidian's window. The same checks now run in one synchronous pass (both providers).
+- **Hashing:** desktop uses Node's native SHA-256 for streamed files instead of the portable JavaScript one (both providers). With a 400 MiB file on the simulated server, receiving a small change took 7.3 s instead of 25.6 s; the slower run shared the computer with other tests.
+
+Storage engine alone on Supabase (one run): 500 bytes inserted into a 20 MiB file sent 1.1 MiB in 0.6 s, and rewriting all packs compactly passed. Deleting data after the 24-hour grace period is still proven only against the simulated server. There the real dialog in Obsidian was also confirmed with the server clock moved 40 days ahead: two old syncs were removed, small packs were rewritten, and both vaults still had identical contents afterwards.
+
+```
+node scripts/run-obsidian-object-store.mjs --provider --large=50
+```
 
 ## Real Supabase results — 2026-12-27
 
@@ -163,15 +192,13 @@ Continue only if all of these hold on the real provider:
 3. Pushing one edited note takes at most 2 s, on both Windows and Android.
 4. No failed checks or incomplete cleanup.
 
-**Status:** met on Supabase from Windows at the storage layer. Through the full sync runtime the first push is within the limit, and one edited note took 2.2 s in a single run, slightly over the 2 s target. Android is still open.
+**Status:** met on Supabase from Windows at the storage layer. Through the full sync runtime the first push is within the limit, and one edit took 1.7 s in real Obsidian. Android is postponed by the owner.
 
 ## Not done
 
-- Repacking: a pack stays whole while any chunk in it is live. The plan reports the dead part as `fragmentedBytes`; chunks could later be moved without decrypting them.
 - Caching segments locally for cleanup. A plan reads every index segment of the retained history (one small request per commit), so months of busy history take minutes.
-- Wiring cleanup into the plugin, with settings and a preview. Until then history is kept forever. Restoring a deleted snapshot must upload the content again instead of referring to an old pack.
+- Automatic cleanup, and restoring images or other non-Markdown files from history.
 - A passphrase change in the settings UI; `changeRepositoryPassphrase` exists but nothing calls it.
-- Fewer round trips for a small edit (10 requests now).
-- Streaming of very large files; files are currently held in memory while sealed or read.
+- Continuing an interrupted upload after Obsidian was restarted; within one session it continues.
 - Withholding new heads cannot be detected by one device alone.
 - Provider qualification beyond the automated probe, and independent cryptographic review.

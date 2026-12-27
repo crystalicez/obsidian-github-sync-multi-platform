@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import * as nodeCrypto from "node:crypto";
 import test from "node:test";
 
 import { sha256Hex } from "../../src/lib/bytes";
-import { createV4IncrementalSha256, createV4ObservedIncrementalSha256, sha256V4ChunksHex } from "../../src/lib/v4/incremental-hash";
+import { createNativeIncrementalSha256, createPortableIncrementalSha256, createV4IncrementalSha256, createV4ObservedIncrementalSha256, sha256V4ChunksHex } from "../../src/lib/v4/incremental-hash";
 
 function deterministicBytes(size: number): Uint8Array {
   const bytes = new Uint8Array(size);
@@ -56,4 +57,19 @@ test("incremental SHA helper hashes async chunk streams without concatenating", 
     }
   }
   assert.equal(await sha256V4ChunksHex(chunks()), await sha256Hex(bytes));
+});
+
+test("the native desktop hash and the portable one behave the same", async () => {
+  const bytes = deterministicBytes(300_001);
+  for (const hash of [createPortableIncrementalSha256(), createNativeIncrementalSha256(nodeCrypto)]) {
+    hash.update(new Uint8Array());
+    for (let offset = 0; offset < bytes.byteLength; offset += 70_001) hash.update(bytes.subarray(offset, offset + 70_001));
+    assert.throws(() => hash.update("text" as never), TypeError);
+    const first = hash.digest();
+    assert.equal(hash.digestHex(), await sha256Hex(bytes));
+    assert.ok(first instanceof Uint8Array && first.byteLength === 32);
+    first.fill(0);
+    assert.equal(hash.digestHex(), await sha256Hex(bytes));
+    assert.throws(() => hash.update(bytes), /already finalized/);
+  }
 });

@@ -82,6 +82,22 @@ test("text merge uses the shared base, and falls back to a copy once that base h
   }, () => time)
 })
 
+test("a file that changes while it is being uploaded is never published half-read", () => withServer(async (_server, device) => {
+  const a = device("a")
+  const b = device("b")
+  a.write("note.md", "old text")
+  const { readBinary } = a.vault
+  let reads = 0
+  // The size and time stay the same, so only the content can reveal the change.
+  a.vault.readBinary = async file => reads++ === 1 ? new TextEncoder().encode("new text").buffer as ArrayBuffer : readBinary.call(a.vault, file)
+  await a.sync()
+  assert.ok(reads > 1)
+  a.vault.readBinary = readBinary
+  await a.mustSync()
+  await b.mustSync()
+  assert.deepEqual(b.text, { "note.md": "old text" })
+}))
+
 test("devices syncing at the same moment lose nothing", () => withServer(async (_server, device) => {
   const devices = ["a", "b", "c"].map(name => device(name))
   devices[0]!.write("shared.md", "base")

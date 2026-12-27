@@ -130,6 +130,24 @@ export function runBenchmark(input: BenchmarkInput): Promise<BenchmarkStep[]> {
     const plan = await measure("Preview history cleanup", storeA, () => planCleanup(storeA, a, { historyDays: 1 }))
     expect(plan.objectKeys.length === 0 && plan.expiredGenerations.length === 0 && plan.oldestRetainedGeneration === 1, "cleanup keeps recent data")
     expect(plan.waitingBytes === 0 && plan.storedBytes > 0, "cleanup recognizes every live object")
+    if (input.media === 0) return
+
+    const large = randomContent(input.mediaBytes * 10)
+    const edited = new Uint8Array(large.length + 500)
+    edited.set(large.subarray(0, large.length / 2))
+    edited.set(randomContent(500), large.length / 2)
+    edited.set(large.subarray(large.length / 2), large.length / 2 + 500)
+    const file = (bytes: Uint8Array) => ({ path: "Large.pdf", size: bytes.length, mtime: 1, read: async () => bytes })
+    await measure("Push one large file", storeA, () => a.commit({ puts: [file(large)] }))
+    await measure("Push a small change inside it", storeA, () => a.commit({ puts: [file(edited)] }))
+    const objects = new Set([...a.records.values()].flatMap(record => record.chunks.map(chunk => chunk.object)))
+    await measure("Store all files again compactly", storeA, async () => { await a.repack(objects, "0".repeat(32), "benchmark") })
+    await measure("Second device: receive the large file after that", storeB, async () => {
+      await b.refresh()
+      const parts: Uint8Array[] = []
+      for await (const part of b.readContent(b.records.get("Large.pdf")!)) parts.push(part)
+      expect(Buffer.concat(parts).equals(Buffer.from(edited)), "large file content")
+    })
   })
 }
 

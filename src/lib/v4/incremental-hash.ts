@@ -166,8 +166,45 @@ class V4IncrementalSha256 implements V4IncrementalHash {
   }
 }
 
+/** Works everywhere, including Obsidian mobile. */
+export function createPortableIncrementalSha256(): V4IncrementalHash { return new V4IncrementalSha256() }
+
+type NodeCrypto = typeof import("node:crypto")
+let nodeCrypto: NodeCrypto | null | undefined
+
+/** Obsidian desktop has Node's native hash, which is several times faster on large files. */
+function desktopCrypto(): NodeCrypto | null {
+  if (nodeCrypto === undefined) {
+    nodeCrypto = null
+    try {
+      if (typeof exports === "object" && typeof require === "function") {
+        const candidate = require("node:crypto") as Partial<NodeCrypto> | undefined
+        if (typeof candidate?.createHash === "function") nodeCrypto = candidate as NodeCrypto
+      }
+    } catch { /* Mobile has no Node modules. */ }
+  }
+  return nodeCrypto
+}
+
+/** The same contract as the portable version: results can be read repeatedly, updates end with the first one. */
+export function createNativeIncrementalSha256(crypto: NodeCrypto): V4IncrementalHash {
+  const hash = crypto.createHash("sha256")
+  let result: Uint8Array | undefined
+  const digest = (): Uint8Array => (result ??= new Uint8Array(hash.digest())).slice()
+  return {
+    update(bytes) {
+      if (result) throw new Error("V4 incremental SHA-256 is already finalized.")
+      if (!(bytes instanceof Uint8Array)) throw new TypeError("SHA-256 update requires Uint8Array.")
+      hash.update(bytes)
+    },
+    digest,
+    digestHex: () => toHex(digest()),
+  }
+}
+
 export function createV4IncrementalSha256(): V4IncrementalHash {
-  return new V4IncrementalSha256()
+  const crypto = desktopCrypto()
+  return crypto ? createNativeIncrementalSha256(crypto) : createPortableIncrementalSha256()
 }
 
 /** Time only actual synchronous SHA-256 update/finalization, excluding source I/O. */

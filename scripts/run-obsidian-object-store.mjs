@@ -3,10 +3,10 @@
 // this computer. Proves the native Settings page, SecretStorage, requestUrl and desktop file handling.
 // With --provider, the storage named in .env.r2-spike is used through a local proxy that holds its keys.
 // Run `pnpm build` first.
-// Usage: node scripts/run-obsidian-object-store.mjs [--provider] [--notes=300] [--large=50] [--screenshot=<file.png>]
+// Usage: node scripts/run-obsidian-object-store.mjs [--provider] [--notes=300] [--large=50] [--screenshot=<file.png>] [--cleanup-screenshot=<file.png>]
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
-import { randomBytes } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -89,7 +89,7 @@ async function device(runRoot, name) {
 async function contents(vault) {
   const files = (await readdir(vault, { recursive: true, withFileTypes: true })).filter(entry => entry.isFile())
     .map(entry => path.join(entry.parentPath, entry.name)).filter(file => !path.relative(vault, file).startsWith(".")).sort()
-  return new Map(await Promise.all(files.map(async file => [path.relative(vault, file).replaceAll("\\", "/"), (await readFile(file)).toString("base64")])))
+  return new Map(await Promise.all(files.map(async file => [path.relative(vault, file).replaceAll("\\", "/"), createHash("sha256").update(await readFile(file)).digest("hex")])))
 }
 
 /** Fills in the real Settings page, runs the storage check and saves. */
@@ -133,6 +133,23 @@ const save = () => inApp(async (plugin, page) => {
   await page.until(() => plugin.settings.storageProvider === "s3" && !plugin.settingTab.isDirty(), "settings save")
   app.setting.close()
 })
+/** Opens the real cleanup dialog from the Settings page and returns what it says. */
+const openCleanup = () => inApp(async (plugin, page) => {
+  app.setting.open()
+  app.setting.openTabById("encrypted-github-sync-multi-platform")
+  const button = await page.until(() => [...plugin.settingTab.containerEl.querySelectorAll("button")].find(item => item.textContent.trim() === "Review cleanup"), "cleanup button")
+  button.scrollIntoView()
+  button.click()
+  // Settings and the dialog may each be in a window of their own.
+  window.cleanupDialog = () => [...new Set([document, button.ownerDocument, window.activeDocument])].flatMap(item => [...item.querySelectorAll(".modal")])
+    .find(item => item.querySelector(".modal-title")?.textContent === "Clean up storage")
+  return page.until(() => { const text = window.cleanupDialog()?.querySelector(".modal-content").textContent; return /Storage in use|Cleanup stopped/u.test(text) && text }, "cleanup preview")
+})
+const confirmCleanup = () => inApp(async (_plugin, page) => {
+  const dialog = window.cleanupDialog()
+  ;[...dialog.querySelectorAll("button")].find(item => item.textContent === "Clean up").click()
+  return page.until(() => { const text = dialog.querySelector(".modal-content").textContent; return /^(Done|Cleanup stopped)/u.test(text) && text }, "cleanup result")
+})
 const sync = async () => {
   const result = await inApp(async plugin => {
     await new Promise(resolve => app.workspace.onLayoutReady(resolve))
@@ -145,7 +162,7 @@ const sync = async () => {
   return result.ms
 }
 
-let runRoot, server, passed = false
+let runRoot, server, passed = false, serverAhead = 0
 try {
   const base = path.join(root, ".tmp", "obsidian-object-store")
   await mkdir(base, { recursive: true })
@@ -154,7 +171,7 @@ try {
   const outfile = path.join(runRoot, "server.mjs")
   await build({ entryPoints: [path.join(root, provider ? "poc/r2-spike/signing-proxy.ts" : "tests/object-store/fake-s3.ts")], outfile, bundle: true, platform: "node", format: "esm" })
   const module = await import(pathToFileURL(outfile).href)
-  server = provider ? await module.startSigningProxy(module.targetFromEnv()) : await module.startFakeS3({ basePath: "/storage/v1/s3" })
+  server = provider ? await module.startSigningProxy(module.targetFromEnv()) : await module.startFakeS3({ basePath: "/storage/v1/s3", now: () => Date.now() + serverAhead })
 
   const a = await device(runRoot, "a"), b = await device(runRoot, "b")
   await mkdir(path.join(a.vault, "Bulk"))
@@ -196,6 +213,24 @@ try {
   timing.noopMs = await sync()
   assert.deepEqual(await contents(a.vault), await contents(b.vault))
   assert.equal(await readFile(path.join(a.vault, "Bulk", "Note 0.md"), "utf8"), "edited on b")
+  if (provider) {
+    // Everything was stored minutes ago, so there is nothing to remove yet.
+    assert.match(await openCleanup(), /Storage in use: .+Nothing to clean up/u)
+  } else {
+    serverAhead = 40 * 24 * 60 * 60 * 1000
+    const before = [...server.objects.keys()]
+    timing.cleanupPreview = await openCleanup()
+    assert.match(timing.cleanupPreview, /Freed now: .+Removes \d+ syncs from history, replaced more than 30 days ago/u)
+    assert.ok(before.every(key => server.objects.has(key)), "the preview must not delete anything")
+    if (option("cleanup-screenshot")) await screenshotSettings(option("cleanup-screenshot"))
+    timing.cleanupResult = await confirmCleanup()
+    assert.match(timing.cleanupResult, /^Done\. Freed/u)
+    assert.ok(before.some(key => !server.objects.has(key)))
+    await stop()
+    await launch(b)
+    await sync()
+    assert.deepEqual(await contents(b.vault), await contents(a.vault))
+  }
   passed = true
   console.log(JSON.stringify({ obsidianObjectStore: "PASS", storage: provider ? "provider" : "simulated", notes, largeMiB, ...timing, failedRequests: server.log.filter(entry => entry.status >= 400 && entry.status !== 404 && entry.status !== 412).length }))
 } catch (error) {
