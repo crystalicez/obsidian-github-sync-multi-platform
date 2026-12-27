@@ -1,0 +1,42 @@
+# Whole-plugin audit: redundant work and architecture — 2026-12-27
+
+Two independent reviewers read the code at `63642c2`: one for repeated work at run time, one for structure. No code was changed. "Checked" says how each claim was confirmed afterwards; everything else is the reviewers' measurement or estimate.
+
+## Fix first
+
+| # | Problem | Evidence | Checked | Effort |
+|---|---|---|---|---|
+| 1 | Received files are read and hashed again on every full scan (startup, manual no-op, scheduled sync). The index stores the uploader's mtime (`sync-session.ts` `replaceIndex`), and the local file gets another one. | Real Obsidian, 1,003 received files: every no-op read all 1,003; the uploader read 1. | Real Obsidian | S–M |
+| 2 | Every commit adds a history journal file that nothing deletes. A receiving device refuses a truncated recursive tree (`assertV4CompleteRecursiveGitTree`), and Force Push/Pull use the same check. | GitHub documents 100,000 entries / 7 MB. Estimated limit: roughly 12,000–13,000 syncs. On S3, 202 of 202 journals survived a cleanup in a simulation. | Code, GitHub docs | M |
+| 3 | One local index and one passphrase slot serve both providers. Switching away and back resurrects deleted notes and makes conflict copies; saving another passphrase erases the old one. | Reproduced between two S3 folders in a simulation. | Code | S + M |
+| 4 | Encrypted GitHub receive decrypts and parses a whole pack once per file in it (`storage-codec.ts` `read`). | 1,000 notes of 8 KB: 13.5 s encrypted, 0.7 s plaintext. | Code | S |
+| 5 | Each vault event recounts the whole pending queue (`coordinator.pendingCount`). | UI thread: 1,000 events 0.7 s, 4,000 events 11.1 s. | Code | S |
+
+Journal deletion must name only paths known to exist: GitHub rejects deleting a missing one. Existing backlogs need trimming too.
+
+## Needs the owner's decision: re-encryption
+
+109 of the source files and 26,297 of about 46,000 lines are `reencryption-*`. Nothing in `src` starts a migration; the callers are tests and two disposable-vault scripts. Users only see a preview wizard and four recovery commands. No released tag contains any of it. The reviewer measured 427 KB of the 862 KB bundle, and 396 KB in total with it removed except for the sync fence check. `docs/release-gates/reencryption-wizard.json` forbids a release without it, an explicit earlier owner decision. S3 does not need it to change a passphrase, though a new passphrase does not protect data whose key was already copied.
+
+If removed: tag the current commit first, keep a check that stops sync when fence or route files exist, and change the release policy together with it.
+
+## Later
+
+- **GitHub first upload:** one blob request per file, one second apart: 1,255 requests, at least 21 minutes, for 1,000 plaintext notes. `Create a tree` accepts inline `content`; its size limit is not documented.
+- **Recovery journal** still grows quadratically: about 300 MB written while receiving 6,000 files.
+- **Current-file history** on S3: 1,266 requests for 71 commits, repeated after each sync while the panel is open, even one without changes.
+- **Large received file on desktop** is read about nine times when it replaces an old one (read from code). The most delicate item; needs crash tests.
+- **Every sync** reloads the whole index and re-imports the HMAC key per record: 1.0–1.5 s CPU at 5,000 files.
+- **GitHub** re-reads the ref and config within a run and uploads an unchanged config.
+- **GitHub rules inside the shared engine:** `V4SyncSession.sync()` is about 1,030 lines. Move ancestry checks and packing into a GitHub part without changing them.
+- **GitHub wording** is shown to S3 users, and the 5-second delay after an edit is not configurable.
+- **`HANDOFF-NEXT-SESSION.md`** is 1.7 MB, too large to read at every session start.
+
+## Ruled out
+
+- Received files starting a second automatic sync: not reproduced in one real Obsidian run (one run, nothing pending 12 seconds later).
+- GitHub packs being downloaded once per file: the encrypted bytes are cached.
+
+## Keep as is
+
+S3 storage format, chunking and cleanup limits; the shared planner, conflict handling and recovery journal; `platform-io.ts`; path, open-editor and force-confirmation checks. Do not rewrite the engine around a new snapshot interface.
