@@ -1,14 +1,10 @@
 /** Bounded-memory line diff using patience anchors and small local DP gaps. */
-export type V4ReviewChoice = "local" | "remote" | "both" | "discard";
 export type V4ReviewSection =
   | { kind: "common"; lines: string[] }
   | { kind: "difference"; localLines: string[]; remoteLines: string[] };
-export type V4ReviewLineDecision = "keep" | "omit";
-export type V4ReviewLineSide = "local" | "remote";
 
 /** Per-side binary-memory safety budget, independent of number of lines. */
 export const V4_REVIEW_MAX_BYTES = 16 * 1024 * 1024;
-export const V4_REVIEW_MAX_RESULT_BYTES = 2 * V4_REVIEW_MAX_BYTES;
 const GAP_CELLS = 160_000;
 
 const V4_REVIEW_ESTIMATED_WORKING_SET_BYTES = 96 * 1024 * 1024;
@@ -17,7 +13,7 @@ const V4_REVIEW_ESTIMATED_BYTES_PER_LINE = 64;
 /**
  * Bound text/line-array bookkeeping before calling split("\\n").
  * A 16 MiB note consisting only of newlines otherwise creates millions of
- * string slots and line controls' metadata, potentially exhausting Obsidian.
+ * string slots, potentially exhausting Obsidian.
  * This is a working-set estimate, not a legacy fixed line-count cutoff.
  */
 export function canPrepareV4ConflictReviewPair(local: string, remote: string): boolean {
@@ -33,10 +29,6 @@ export function canPrepareV4ConflictReviewPair(local: string, remote: string): b
   return slots <= maxSlots;
 }
 
-
-export function v4ReviewLineKey(sectionIndex: number, side: V4ReviewLineSide, lineIndex: number): string {
-  return `${sectionIndex}:${side}:${lineIndex}`;
-}
 export function decodeV4ReviewText(bytes: Uint8Array): string | null {
   if (bytes.byteLength > V4_REVIEW_MAX_BYTES) return null;
   try {
@@ -139,19 +131,11 @@ function* reviewSteps(local: string, remote: string): Generator<void, V4ReviewSe
   return result;
 }
 
-/** Deterministic synchronous entrypoint for planners/tests and small reviews. */
-export function buildV4ConflictReview(local: string, remote: string): V4ReviewSection[] {
-  const steps = reviewSteps(local, remote);
-  let state = steps.next();
-  while (!state.done) state = steps.next();
-  return state.value;
-}
-
 /**
  * Cooperatively yield to Obsidian's UI between bounded units of diff work.
  * Never publish a partial plan; cancellation stops before a result is used.
  */
-export async function buildV4ConflictReviewAsync(
+export async function buildV4ConflictReview(
   local: string, remote: string, signal?: AbortSignal,
 ): Promise<V4ReviewSection[]> {
   const steps = reviewSteps(local, remote);
@@ -163,42 +147,4 @@ export async function buildV4ConflictReviewAsync(
   }
   if (signal?.aborted) throw new Error("Conflict review cancelled");
   return state.value;
-}
-
-export function mergeV4ReviewedLines(
-  sections: readonly V4ReviewSection[], choices: ReadonlyMap<string, V4ReviewLineDecision>,
-  defaults: ReadonlyMap<number, V4ReviewChoice> = new Map(),
-): string | null {
-  const lines: string[] = [];
-  for (let index = 0; index < sections.length; index++) {
-    const section = sections[index]!;
-    if (section.kind === "common") { for (const line of section.lines) lines.push(line); continue; }
-    for (const side of ["local", "remote"] as const) {
-      const source = side === "local" ? section.localLines : section.remoteLines;
-      const fallback = defaults.get(index);
-      for (let i = 0; i < source.length; i++) {
-        const decision = choices.get(v4ReviewLineKey(index, side, i))
-          ?? (fallback === undefined ? undefined
-            : fallback === "both" || fallback === side ? "keep" : "omit");
-        if (!decision) return null;
-        if (decision === "keep") lines.push(source[i]!);
-      }
-    }
-  }
-  return lines.join("\n");
-}
-
-export function mergeV4ReviewedSections(sections: readonly V4ReviewSection[], choices: ReadonlyMap<number, V4ReviewChoice>): string | null {
-  const lines: string[] = [];
-  let differenceIndex = 0;
-  for (const section of sections) {
-    if (section.kind === "common") { for (const line of section.lines) lines.push(line); }
-    else {
-      const choice = choices.get(differenceIndex++);
-      if (!choice) return null;
-      if (choice === "local" || choice === "both") for (const line of section.localLines) lines.push(line);
-      if (choice === "remote" || choice === "both") for (const line of section.remoteLines) lines.push(line);
-    }
-  }
-  return lines.join("\n");
 }

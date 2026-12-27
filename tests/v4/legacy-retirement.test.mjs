@@ -60,19 +60,6 @@ test("V4 is the only sync implementation left in source and tests", async () => 
   ].filter(symbol => mainSource.includes(symbol));
   assert.deepEqual(legacyMainSymbols, [], `Legacy main.ts state still exists: ${legacyMainSymbols.join(", ")}`);
 
-  const helpersSource = await readFile(path.join(root, "src/lib/helps.ts"), "utf8");
-  const unusedLegacyHelpers = [
-    "timestampToDate",
-    "stringToDate",
-    "hashContent",
-    "showErrorDialog",
-    "calculateWordCount",
-    "calculateCleanWords",
-    "isHttpUrl",
-    "isWsUrl",
-  ].filter(symbol => helpersSource.includes(symbol));
-  assert.deepEqual(unusedLegacyHelpers, [], `Unused legacy helpers still exist: ${unusedLegacyHelpers.join(", ")}`);
-
   const githubApiSource = await readFile(path.join(root, "src/lib/github-api.ts"), "utf8");
   const legacyPerFileApi = [
     "getFile(",

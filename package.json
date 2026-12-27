@@ -6,7 +6,6 @@
   "author": "Crystalicez",
   "scripts": {
     "dev": "node esbuild.config.mjs",
-    "devcss": "sass --watch src/styles.scss styles.css && tsc -noEmit && node esbuild.config.mjs production",
     "build": "tsc -noEmit && node esbuild.config.mjs production",
     "typecheck:max-strict": "tsc --noEmit --project tsconfig.maximum-strict.json",
     "typecheck:github-e2e": "tsc --noEmit --project tsconfig.github-e2e-strict.json",
