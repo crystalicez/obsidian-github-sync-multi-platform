@@ -1,0 +1,411 @@
+import { randomBytes, toHex } from "../bytes"
+import type { GitHubCommitSummary, GitHubRepositoryIdentity, GitHubTree } from "../github-api"
+import type { GitHubCreateTreeEntry, GitHubGitCommit, GitHubGitRef } from "../github-git-types"
+import { boundedMap } from "../v4/bounded-map"
+import { throwIfV4Aborted } from "../v4/cancellation"
+import type { V4RemoteClient } from "../v4/remote-client"
+import type { V4TransportMetrics, V4TransportMetricsSnapshot } from "../v4/transport-metrics"
+import { createRepositoryKeys, ObjectRepositoryMissingError, openRepositoryKeys, type RepositoryKeys } from "./envelope"
+import { assertAtomicCreate } from "./probe"
+import {
+  SnapshotGenerationMissingError, SnapshotRepository, type SnapshotContent, type SnapshotHead, type SnapshotRecord, type SnapshotWriter,
+} from "./snapshot-repository"
+import type { ObjectStore } from "./types"
+
+const REF_NAME = "refs/heads/object-store"
+const MAX_SNAPSHOTS = 3
+const MAX_HEADS = 256
+/** Metadata and small notes are read together and kept; anything larger is fetched on demand. */
+const SMALL_BYTES = 256 * 1024
+const CACHE_BYTES = 16 * 1024 * 1024
+const NEIGHBOR_SPAN_BYTES = 1024 * 1024
+const NEIGHBOR_GAP_BYTES = 64 * 1024
+
+type Files = ReadonlyMap<string, SnapshotRecord>
+
+interface Connection {
+  repository: SnapshotRepository
+  keys: RepositoryKeys
+  /** Marks this repository's commit IDs, so state from another repository is never mistaken for a base. */
+  tag: string
+}
+
+interface PendingCommit {
+  parent: string | null
+  puts: Array<{ path: string; content: SnapshotContent }>
+  deletes: string[]
+  message: string
+  writer: SnapshotWriter
+}
+
+export interface ObjectStoreRemoteOptions {
+  passphrase: string
+  metrics: V4TransportMetrics
+  concurrency?: number
+  now?: () => number
+  kdfIterations?: number
+}
+
+const versionOf = (blobSha: string): string => blobSha.slice(0, 32)
+const blobShaOf = (content: SnapshotContent): string => `${content.version}00000000`
+
+/**
+ * Presents a SnapshotRepository through the Git contract the V4 sync session already uses.
+ *
+ * Blobs are only buffered into packs, trees and commits exist only in memory, and moving the ref
+ * publishes everything as one new generation. A commit ID contains the repository tag and its
+ * generation, so any commit is found with one request and tree IDs can equal commit IDs.
+ */
+export class ObjectStoreRemote implements V4RemoteClient {
+  readonly branchName = ""
+  private connection: Promise<Connection | null> | undefined
+  private signal: AbortSignal | undefined
+  private queue: Promise<unknown> = Promise.resolve()
+  private writer: SnapshotWriter | undefined
+  private readonly staged = new Map<string, SnapshotContent>()
+  private readonly pending = new Map<string, PendingCommit>()
+  private readonly heads = new Map<string, SnapshotHead>()
+  private readonly snapshots = new Map<string, Files>()
+  private readonly objects = new WeakMap<Files, Map<string, SnapshotRecord[]>>()
+  private readonly cache = new Map<string, Uint8Array>()
+  private cachedBytes = 0
+
+  constructor(private readonly store: ObjectStore, private readonly options: ObjectStoreRemoteOptions) {}
+
+  get transportMetricsSnapshot(): V4TransportMetricsSnapshot { return this.options.metrics.snapshot }
+
+  /** Called around every sync run; unpublished uploads never carry over to the next run. */
+  setV4AbortSignal(signal?: AbortSignal): void {
+    this.signal = signal
+    this.writer = undefined
+    this.staged.clear()
+    this.pending.clear()
+  }
+
+  async getRepositoryIdentity(): Promise<GitHubRepositoryIdentity> {
+    throw new Error("This operation is available only for GitHub repositories.")
+  }
+
+  async v4Passphrase(): Promise<string> { return toHex((await this.connectOrCreate()).keys.syncKey) }
+
+  async ownsCommit(sha: string): Promise<boolean> {
+    const connection = await this.connect()
+    return !!connection && await this.getGitRefOrNull() !== null && this.generationOf(connection, sha) !== null
+  }
+
+  async getGitRefOrNull(): Promise<GitHubGitRef | null> {
+    const connection = await this.connect()
+    if (!connection) return null
+    const { repository } = connection
+    await this.exclusive(async () => {
+      const previous = repository.commitId
+      const files = repository.records
+      // The replaced snapshot is usually the merge base of the sync that follows.
+      if (await repository.refresh() && previous) this.remember(this.snapshots, previous, files, MAX_SNAPSHOTS)
+    })
+    return repository.commitId ? { ref: REF_NAME, sha: repository.commitId, type: "commit" } : null
+  }
+
+  async getFileBytes(path: string, ref?: string): Promise<{ bytes: Uint8Array; sha: string } | null> {
+    throwIfV4Aborted(this.signal)
+    const connection = await this.connect()
+    const files = connection && await this.filesAt(connection, ref ?? connection.repository.commitId ?? "")
+    const record = files?.get(path)
+    return connection && files && record ? { bytes: await this.read(connection, files, record), sha: blobShaOf(record) } : null
+  }
+
+  async prefetchFiles(paths: readonly string[], commitSha: string): Promise<void> {
+    throwIfV4Aborted(this.signal)
+    const connection = await this.connect()
+    const files = connection && await this.filesAt(connection, commitSha)
+    if (!connection || !files) return
+    let budget = CACHE_BYTES / 2
+    const wanted = paths.filter(path => {
+      const record = files.get(path)
+      if (!record || record.size > SMALL_BYTES || this.cache.has(record.version) || record.size > budget) return false
+      budget -= record.size
+      return true
+    })
+    await connection.repository.readFiles(wanted, (record, bytes) => this.cacheBytes(record.version, bytes), files)
+  }
+
+  async getBlob(sha: string): Promise<Uint8Array> {
+    const connection = await this.connect()
+    if (connection) for (const files of [connection.repository.records, ...this.snapshots.values()]) {
+      for (const record of files.values()) if (record.version === versionOf(sha)) return this.read(connection, files, record)
+    }
+    throw new Error("Object store content is not available.")
+  }
+
+  async getTreeAt(treeSha: string): Promise<GitHubTree> {
+    const connection = await this.connect()
+    const files = connection && await this.filesAt(connection, treeSha)
+    if (!files) throw this.missing()
+    return {
+      sha: treeSha, url: "", truncated: false,
+      tree: [...files.values()].map(record => ({ path: record.path, mode: "100644", type: "blob", sha: blobShaOf(record), size: record.size, url: "" })),
+    }
+  }
+
+  async getGitCommit(sha: string): Promise<GitHubGitCommit> {
+    const pending = this.pending.get(sha)
+    if (pending) return { sha, treeSha: sha, parentShas: pending.parent ? [pending.parent] : [], message: pending.message }
+    const connection = await this.connect()
+    const head = connection && await this.headOf(connection, sha)
+    if (!head) throw this.missing()
+    return { sha, treeSha: sha, parentShas: head.recent.slice(1, 2), message: head.message ?? "" }
+  }
+
+  async listCommits(options: { page?: number; perPage?: number } = {}): Promise<GitHubCommitSummary[]> {
+    const perPage = options.perPage ?? 50
+    const connection = await this.connect()
+    if (!connection || !await this.getGitRefOrNull()) return []
+    const newest = connection.repository.generation - ((options.page ?? 1) - 1) * perPage
+    const generations = Array.from({ length: Math.max(0, Math.min(perPage, newest)) }, (_, index) => newest - index)
+    const heads = await boundedMap(generations, this.options.concurrency ?? 6, generation => this.headAt(connection, generation))
+    // Everything below the first gap has been cleaned up or is about to be.
+    const end = heads.indexOf(null)
+    return (end < 0 ? heads : heads.slice(0, end)).map(head => ({
+      sha: head!.commitId, message: head!.message ?? "", authorName: "", parentShas: head!.recent.slice(1, 2),
+      authoredAt: head!.createdAt === undefined ? "" : new Date(head!.createdAt).toISOString(),
+    }))
+  }
+
+  /**
+   * Every head is encrypted and authenticated with the repository key and names its predecessors, so
+   * only the position of the base has to be checked. A base that is older than the kept history is fine.
+   */
+  async verifyAuthenticatedAdvance(baseSha: string | undefined, tipSha: string): Promise<void> {
+    if (!baseSha) return
+    const connection = await this.connect()
+    const base = connection && this.generationOf(connection, baseSha)
+    const tip = connection && this.generationOf(connection, tipSha)
+    if (!connection || !base || !tip) throw new Error("This device was last synced with a different storage repository.")
+    const head = base < tip ? await this.headAt(connection, base) : null
+    if (base >= tip || (head && head.commitId !== baseSha)) {
+      throw new Error("Remote storage does not continue from this device's last sync; it may have been restored from a backup. Review it, then use Force Pull or Force Push.")
+    }
+  }
+
+  async createGitBlob(bytes: Uint8Array): Promise<string> {
+    throwIfV4Aborted(this.signal)
+    const { repository } = await this.connectOrCreate()
+    this.writer ??= repository.openWriter()
+    const content = await this.writer.add(bytes)
+    if (bytes.byteLength <= SMALL_BYTES) this.cacheBytes(content.version, bytes.slice())
+    const sha = blobShaOf(content)
+    this.staged.set(sha, content)
+    return sha
+  }
+
+  async createGitTree(entries: GitHubCreateTreeEntry[], baseTree?: string): Promise<string> {
+    throwIfV4Aborted(this.signal)
+    const connection = await this.connectOrCreate()
+    const parent = baseTree ?? null
+    const files: Files | null = parent ? await this.filesAt(connection, parent) : new Map()
+    if (!files) throw this.missing()
+    const existing = new Map([...files.values()].map(record => [blobShaOf(record), record]))
+    const puts: PendingCommit["puts"] = []
+    const deletes: string[] = []
+    for (const entry of entries) {
+      if (entry.sha === null) {
+        if (files.has(entry.path)) deletes.push(entry.path)
+        continue
+      }
+      const content = entry.sha === undefined ? undefined : this.staged.get(entry.sha) ?? existing.get(entry.sha)
+      if (entry.type !== "blob" || !content) throw new Error("Object store tree refers to unknown content.")
+      puts.push({ path: entry.path, content })
+    }
+    const generation = (parent ? this.generationOf(connection, parent)! : 0) + 1
+    const id = `${connection.tag}${generation.toString(16).padStart(12, "0")}${toHex(randomBytes(8))}`
+    this.pending.set(id, { parent, puts, deletes, message: "", writer: this.writer ?? connection.repository.openWriter() })
+    // Later blobs belong to another commit: this writer is finished when the commit is published.
+    this.writer = undefined
+    return id
+  }
+
+  async createGitCommit(message: string, tree: string, parents: string[]): Promise<string> {
+    const pending = this.pending.get(tree)
+    if (!pending || parents.length > 1 || (parents[0] ?? null) !== pending.parent) throw new Error("Object store commit does not match its tree.")
+    pending.message = message
+    return tree
+  }
+
+  async createGitRef(sha: string): Promise<void> { await this.publish(sha, null) }
+
+  async updateGitRef(sha: string, expectedSha?: string): Promise<void> { await this.publish(sha, expectedSha) }
+
+  private async publish(sha: string, expected: string | null | undefined): Promise<void> {
+    const pending = this.pending.get(sha)
+    if (!pending || (expected !== undefined && expected !== pending.parent)) throw new Error("Object store commit is not ready to publish.")
+    const { repository } = await this.connectOrCreate()
+    this.pending.delete(sha)
+    await this.exclusive(async () => {
+      const previous = repository.commitId
+      const files = repository.records
+      await repository.publish(repository.prepareStored({ commitId: sha, ...pending }, pending.writer))
+      if (previous) this.remember(this.snapshots, previous, files, MAX_SNAPSHOTS)
+    })
+  }
+
+  private connect(): Promise<Connection | null> {
+    return this.connection ??= this.open().then(connection => {
+      if (!connection) this.connection = undefined
+      return connection
+    }, (error: unknown) => {
+      this.connection = undefined
+      throw error
+    })
+  }
+
+  private async open(): Promise<Connection | null> {
+    try {
+      return this.connected(await openRepositoryKeys(this.store, this.options.passphrase))
+    } catch (error) {
+      if (error instanceof ObjectRepositoryMissingError) return null
+      throw error
+    }
+  }
+
+  private async connectOrCreate(): Promise<Connection> {
+    const existing = await this.connect()
+    if (existing) return existing
+    await assertAtomicCreate(this.store)
+    try {
+      const created = this.connected(await createRepositoryKeys(this.store, this.options.passphrase, this.options.kdfIterations))
+      this.connection = Promise.resolve(created)
+      return created
+    } catch (error) {
+      // Another device may have won, or our own response was lost.
+      const winner = await this.connect()
+      if (!winner) throw error
+      return winner
+    }
+  }
+
+  private connected(keys: RepositoryKeys): Connection {
+    const { concurrency, now } = this.options
+    const repository = new SnapshotRepository(this.store, keys, { ...(concurrency === undefined ? {} : { concurrency }), ...(now === undefined ? {} : { now }) })
+    return { repository, keys, tag: keys.repoId.slice(0, 12) }
+  }
+
+  /** Null when the ID was not issued by this repository. */
+  private generationOf(connection: Connection, sha: string): number | null {
+    const match = /^([0-9a-f]{12})([0-9a-f]{12})[0-9a-f]{16}$/u.exec(sha)
+    const generation = match?.[1] === connection.tag ? Number.parseInt(match[2]!, 16) : 0
+    return Number.isSafeInteger(generation) && generation > 0 ? generation : null
+  }
+
+  private async headOf(connection: Connection, sha: string): Promise<SnapshotHead | null> {
+    const generation = this.generationOf(connection, sha)
+    const head = this.heads.get(sha) ?? (generation ? await this.headAt(connection, generation) : null)
+    return head?.commitId === sha ? head : null
+  }
+
+  private async headAt(connection: Connection, generation: number): Promise<SnapshotHead | null> {
+    for (const head of this.heads.values()) if (head.generation === generation) return head
+    try {
+      const head = await connection.repository.loadHead(generation)
+      this.remember(this.heads, head.commitId, head, MAX_HEADS)
+      return head
+    } catch (error) {
+      if (error instanceof SnapshotGenerationMissingError) return null
+      throw error
+    }
+  }
+
+  private async filesAt(connection: Connection, sha: string): Promise<Files | null> {
+    const { repository } = connection
+    if (sha && sha === repository.commitId) return repository.records
+    const known = this.snapshots.get(sha)
+    if (known) return known
+    const head = await this.headOf(connection, sha)
+    if (!head) return null
+    const files = await repository.loadSnapshot(head.generation)
+    this.remember(this.snapshots, sha, files, MAX_SNAPSHOTS)
+    return files
+  }
+
+  private async read(connection: Connection, files: Files, record: SnapshotRecord): Promise<Uint8Array> {
+    const cached = this.cache.get(record.version)
+    if (cached) {
+      this.cache.delete(record.version)
+      this.cache.set(record.version, cached)
+      return cached
+    }
+    let result: Uint8Array | undefined
+    await connection.repository.readFiles(this.withNeighbors(files, record), (found, bytes) => {
+      if (found.path === record.path) result = bytes
+      if (found.size <= SMALL_BYTES) this.cacheBytes(found.version, bytes)
+    }, files)
+    if (!result) throw new Error("Object store content is not available.")
+    return result
+  }
+
+  /** Small files next to the wanted one arrive in the same request. */
+  private withNeighbors(files: Files, record: SnapshotRecord): string[] {
+    const chunk = record.chunks[0]
+    if (!chunk || record.chunks.length > 1 || record.size > SMALL_BYTES) return [record.path]
+    let index = this.objects.get(files)
+    if (!index) {
+      index = new Map()
+      for (const item of files.values()) {
+        const first = item.chunks[0]
+        if (!first || item.chunks.length > 1 || item.size > SMALL_BYTES) continue
+        const list = index.get(first.object) ?? []
+        list.push(item)
+        index.set(first.object, list)
+      }
+      for (const list of index.values()) list.sort((a, b) => a.chunks[0]!.offset - b.chunks[0]!.offset)
+      this.objects.set(files, index)
+    }
+    const list = index.get(chunk.object)!
+    const position = list.indexOf(record)
+    let start = chunk.offset
+    let end = chunk.offset + chunk.length
+    const paths = [record.path]
+    for (const step of [1, -1]) {
+      for (let at = position + step; at >= 0 && at < list.length; at += step) {
+        const next = list[at]!.chunks[0]!
+        const from = Math.min(start, next.offset)
+        const to = Math.max(end, next.offset + next.length)
+        if (to - from > NEIGHBOR_SPAN_BYTES || to - from - (end - start) - next.length > NEIGHBOR_GAP_BYTES) break
+        start = from
+        end = to
+        paths.push(list[at]!.path)
+      }
+    }
+    return paths
+  }
+
+  private cacheBytes(version: string, bytes: Uint8Array): void {
+    if (this.cache.has(version)) return
+    this.cache.set(version, bytes)
+    this.cachedBytes += bytes.byteLength
+    for (const [oldest, value] of this.cache) {
+      if (this.cachedBytes <= CACHE_BYTES) break
+      this.cache.delete(oldest)
+      this.cachedBytes -= value.byteLength
+    }
+  }
+
+  private remember<T>(map: Map<string, T>, key: string, value: T, limit: number): void {
+    map.delete(key)
+    map.set(key, value)
+    for (const oldest of map.keys()) {
+      if (map.size <= limit) break
+      map.delete(oldest)
+    }
+  }
+
+  /** Refreshing and publishing both move the repository's head, so they never overlap. */
+  private exclusive<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.queue.then(task)
+    this.queue = result.catch(() => undefined)
+    return result
+  }
+
+  private missing(): Error & { status?: number } {
+    return Object.assign(new Error("Remote history is no longer available."), { status: 404 })
+  }
+}

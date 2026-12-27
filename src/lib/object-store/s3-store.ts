@@ -55,7 +55,8 @@ const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"])
 const RETRYABLE = new Set([429, 500, 502, 503, 504])
 
 function parseEndpoint(value: string): URL {
-  const url = new URL(value)
+  let url: URL
+  try { url = new URL(value) } catch { throw new Error("Object store endpoint is not a valid URL.") }
   if (url.protocol !== "https:" && !(url.protocol === "http:" && LOCAL_HOSTS.has(url.hostname))) {
     throw new Error("Object store endpoint must use HTTPS.")
   }
@@ -64,6 +65,15 @@ function parseEndpoint(value: string): URL {
   }
   url.pathname = url.pathname.replace(/\/+$/u, "")
   return url
+}
+
+/** Throws a message that names the wrong field and never repeats its value. */
+export function assertS3Location(config: Pick<S3StoreConfig, "endpoint" | "bucket" | "prefix">): { endpoint: URL; prefix: string } {
+  const endpoint = parseEndpoint(config.endpoint)
+  if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/u.test(config.bucket)) throw new Error("Invalid object store bucket name.")
+  const prefix = config.prefix.replace(/^\/+|\/+$/gu, "")
+  if (!prefix || prefix.split("/").some(part => !part || part === "." || part === "..")) throw new Error("Invalid object store prefix.")
+  return { endpoint, prefix }
 }
 
 function decodeXml(value: string): string {
@@ -88,12 +98,10 @@ export class S3ObjectStore implements ObjectStore {
   private readonly now: () => number
 
   constructor(private readonly config: S3StoreConfig, private readonly transport: HttpTransport, options: S3StoreOptions = {}) {
-    this.endpoint = parseEndpoint(config.endpoint)
-    if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/u.test(config.bucket)) throw new Error("Invalid object store bucket name.")
+    const { endpoint, prefix } = assertS3Location(config)
+    this.endpoint = endpoint
     if (!config.region) throw new Error("Object store region is required.")
     if (!config.credentials.accessKeyId || !config.credentials.secretAccessKey) throw new Error("Object store credentials are required.")
-    const prefix = config.prefix.replace(/^\/+|\/+$/gu, "")
-    if (!prefix || prefix.split("/").some(part => !part || part === "." || part === "..")) throw new Error("Invalid object store prefix.")
     this.root = `${prefix}/`
     this.maxAttempts = options.maxAttempts ?? 4
     this.sleep = options.sleep ?? (milliseconds => new Promise(resolve => globalThis.setTimeout(resolve, milliseconds)))

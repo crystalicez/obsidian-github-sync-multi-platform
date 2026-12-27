@@ -1,3 +1,4 @@
+import { assertS3Location } from "./object-store/s3-store";
 import { assertSafeGitHubBranch, assertSafeGitHubOwner, assertSafeGitHubRepository } from "./github-config";
 
 export interface SyncPolicySettings {
@@ -6,6 +7,12 @@ export interface SyncPolicySettings {
   githubOwner?: string;
   githubRepo?: string;
   githubBranch?: string;
+  storageProvider?: "github" | "s3";
+  s3Endpoint?: string;
+  s3Bucket?: string;
+  s3Prefix?: string;
+  s3AccessKeyId?: string;
+  s3SecretAccessKey?: string;
   vault?: string;
   encryptionMode?: "plaintext" | "encrypted";
   encryptionPassphrase?: string;
@@ -25,6 +32,17 @@ function hasValidGitHubRoutingField(value: string | undefined, validate: (field:
 /** Fixed field labels only; never include credentials in a first-use Notice. */
 export function missingGitHubSyncConfigFields(settings: SyncPolicySettings): string[] {
   const missing: string[] = []
+  if (settings.storageProvider === "s3") {
+    try {
+      assertS3Location({ endpoint: settings.s3Endpoint?.trim() ?? "", bucket: settings.s3Bucket?.trim() ?? "", prefix: settings.s3Prefix?.trim() ?? "" })
+    } catch { missing.push("storage endpoint, bucket and folder") }
+    if (!settings.s3AccessKeyId?.trim()) missing.push("access key ID")
+    if (!settings.s3SecretAccessKey?.trim()) missing.push("secret access key")
+    if (settings.vault !== undefined && !settings.vault.trim()) missing.push("Device ID")
+    // Object storage is always encrypted, whatever an imported setting says.
+    if (settings.encryptionMode !== "encrypted" || !settings.encryptionPassphrase) missing.push("encryption passphrase")
+    return missing
+  }
   if (!hasValidGitHubRoutingField(settings.githubOwner, assertSafeGitHubOwner)) missing.push("GitHub owner")
   if (!hasValidGitHubRoutingField(settings.githubRepo, assertSafeGitHubRepository)) missing.push("GitHub repository")
   if (settings.githubBranch !== undefined

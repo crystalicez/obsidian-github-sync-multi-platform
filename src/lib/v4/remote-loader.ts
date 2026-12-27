@@ -24,6 +24,7 @@ import {
 
 export interface V4RemoteLoaderGithub {
   getFileBytes(path: string, ref?: string): Promise<{ bytes: Uint8Array; sha: string } | null>
+  prefetchFiles?(paths: readonly string[], commitSha: string): Promise<void>
 }
 
 export interface V4RemoteState {
@@ -74,6 +75,11 @@ export async function loadV4RemoteState(
   if (!headFile) throw new Error("V4 remote head is missing.")
   const head = await decodeV4RemoteHead(headFile.bytes, config, input.keyring)
   const records: V4IndexFileRecord[] = []
+  if (input.github.prefetchFiles && commitSha) {
+    await input.github.prefetchFiles(Object.entries(head.shardHashes)
+      .filter(([bucket, hash]) => !isV4LocalIndexShardConsistent(input.index, bucket, hash))
+      .map(([bucket]) => v4RemoteShardPath(bucket, config.mode)), commitSha)
+  }
   for (const bucket of Object.keys(head.shardHashes)) {
     const shardHash = head.shardHashes[bucket]
     if (shardHash === undefined) throw new Error("Missing V4 shard hash.")

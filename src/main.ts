@@ -5,6 +5,8 @@ import { GitHubClient } from "./lib/github-api";
 import { assertPluginSettingsRepairableOnLoad, assertPluginSettingsSavable } from "./lib/plugin-settings-validation";
 import { V4RateLimitCooldownStore } from "./lib/v4/rate-limit-cooldown";
 import { selectV4GitHubSchedulerSleep } from "./lib/v4/desktop-transport-timer";
+import { createObjectStoreRemote } from "./lib/object-store/settings";
+import type { V4RemoteClient } from "./lib/v4/remote-client";
 import { hasGitHubSyncConfig, missingGitHubSyncConfigFields, normalizeScheduledSyncIntervalSeconds, shouldRunScheduledSync, shouldRunStartupSync } from "./lib/sync-policy";
 import { hydrateV4SecretsReadOnly, migrateV4Secrets, sanitizeV4SettingsForPersistence, storeV4Secrets } from "./lib/v4/secrets";
 import { assertV4ReencryptionSyncFenceClear } from "./lib/v4/reencryption-sync-fence";
@@ -22,7 +24,7 @@ import { V4ReencryptionWizardModal } from "./views/reencryption-wizard";
 export default class FastSync extends Plugin {
   settingTab!: SettingTab
   settings!: PluginSettings
-  githubClient!: GitHubClient
+  githubClient!: V4RemoteClient
   v4Runtime!: V4PluginRuntime
 
   isSyncInProgress: boolean = false
@@ -113,6 +115,11 @@ export default class FastSync extends Plugin {
     await this.loadSettings()
     if (this.secretStorageReadUnavailable) {
       new Notice("GitHub Sync: Obsidian SecretStorage is unavailable. Sync cannot run or save Settings; restore secure storage and restart Obsidian.", 12000)
+    } else if (this.settings.storageProvider === "s3") {
+      if ((this.settings.s3SecretAccessKeySecretId && !this.settings.s3SecretAccessKey)
+        || (this.settings.encryptionPassphraseSecretId && !this.settings.encryptionPassphrase)) {
+        new Notice("GitHub Sync: Saved storage credentials are unavailable after restart. Re-enter them in Settings before Sync.")
+      }
     } else if (this.settings.githubOwner && this.settings.githubRepo) {
       if (this.settings.githubTokenSecretId && !this.settings.githubToken) {
         new Notice("GitHub Sync: Saved GitHub token is unavailable after restart. Re-enter the token in Settings before Sync.")
@@ -128,7 +135,7 @@ export default class FastSync extends Plugin {
           || field === "GitHub branch")
       new Notice(`GitHub Sync: Saved GitHub routing needs repair (${fields.join(", ")}). Correct it in Settings and Save changes; Sync stays disabled.`, 12000)
     }
-    if (!this.settings.githubBranch.trim()) {
+    if (this.settings.storageProvider !== "s3" && !this.settings.githubBranch.trim()) {
       new Notice("GitHub Sync: Saved GitHub branch is empty. Enter the branch name in Settings and Save changes before syncing.")
     }
     if (!this.settings.vault.trim()) {
@@ -384,7 +391,12 @@ export default class FastSync extends Plugin {
 
   initGitHubClient() {
     // Never create a client for incomplete saved Settings or silently target main.
-    if (hasGitHubSyncConfig(this.settings) && this.settings.githubBranch?.trim()
+    if (this.settings.storageProvider === "s3") {
+      this.githubClient = hasGitHubSyncConfig(this.settings)
+        // Each transfer may hold one 8 MiB pack, so phones run fewer at once.
+        ? createObjectStoreRemote(this.settings, { concurrency: Platform.isDesktopApp === true ? 6 : 3, kdfIterations: this.settings.newVaultKdfIterations })
+        : undefined as unknown as V4RemoteClient
+    } else if (hasGitHubSyncConfig(this.settings) && this.settings.githubBranch?.trim()
       && this.settings.vault?.trim()) {
       this.githubClient = new GitHubClient({
         token: this.settings.githubToken,
@@ -395,7 +407,7 @@ export default class FastSync extends Plugin {
         cooldownStore: this.cooldownStore,
         sleep: selectV4GitHubSchedulerSleep(Platform.isDesktopApp === true),
       });
-    } else this.githubClient = undefined as unknown as GitHubClient
+    } else this.githubClient = undefined as unknown as V4RemoteClient
   }
 
   /** Inspect actual persisted migration readiness without granting activation. */
@@ -648,7 +660,7 @@ export default class FastSync extends Plugin {
       if (!storageUnavailable) throw error
       // Keep persisted IDs and legacy values unchanged. Never use unverified
       // credentials or allow a Settings save to scrub them during this session.
-      this.settings = { ...merged, githubToken: "", encryptionPassphrase: "",
+      this.settings = { ...merged, githubToken: "", encryptionPassphrase: "", s3SecretAccessKey: "",
         githubTokenSecretId: merged.githubTokenSecretId || "",
         encryptionPassphraseSecretId: merged.encryptionPassphraseSecretId || "" } as PluginSettings
       this.secretsMigrated = false
@@ -720,7 +732,13 @@ export default class FastSync extends Plugin {
     if (!prepared.encryptionPassphraseSecretId || prepared.encryptionPassphrase !== previous.encryptionPassphrase) {
       prepared.encryptionPassphraseSecretId = this.createSecretId("encryption-passphrase")
     }
+    if ((prepared.s3SecretAccessKey ?? "") !== (previous.s3SecretAccessKey ?? "")
+      || (prepared.s3SecretAccessKey && !prepared.s3SecretAccessKeySecretId)) {
+      prepared.s3SecretAccessKeySecretId = prepared.s3SecretAccessKey ? this.createSecretId("storage-secret") : ""
+    }
     assertPluginSettingsSavable(prepared)
+    const newStorageId = prepared.s3SecretAccessKeySecretId !== previous.s3SecretAccessKeySecretId
+      ? prepared.s3SecretAccessKeySecretId ?? "" : ""
     const newTokenId = prepared.githubTokenSecretId !== previous.githubTokenSecretId
       ? prepared.githubTokenSecretId : ""
     const newPassphraseId = prepared.encryptionPassphraseSecretId !== previous.encryptionPassphraseSecretId
@@ -737,18 +755,20 @@ export default class FastSync extends Plugin {
       // Allocate immutable IDs for replacements so failed writes cannot
       // corrupt credentials still referenced by the durable previous record.
       try {
-        if (newTokenId || newPassphraseId) {
+        if (newTokenId || newPassphraseId || newStorageId) {
           storeV4Secrets({
             githubTokenSecretId: newTokenId,
             githubToken: prepared.githubToken,
             encryptionPassphraseSecretId: newPassphraseId,
             encryptionPassphrase: prepared.encryptionPassphrase,
+            s3SecretAccessKeySecretId: newStorageId,
+            s3SecretAccessKey: prepared.s3SecretAccessKey,
           }, storage)
         }
       } catch (error) {
         // No settings-file write was attempted: only these newly allocated IDs
         // can have changed, so a best-effort scrub is safe.
-        for (const id of [newTokenId, newPassphraseId].filter(Boolean)) {
+        for (const id of [newTokenId, newPassphraseId, newStorageId].filter(Boolean)) {
           try { storage.setSecret(id, "") } catch { /* Preserve first error. */ }
         }
         throw error
@@ -793,6 +813,13 @@ export default class FastSync extends Plugin {
       ]) {
         if (!oldId || !newId || oldId === newId) continue
         try { storage.setSecret(oldId, "") }
+        catch {
+          if (!this.unloaded) new Notice("GitHub Sync: Settings saved, but an old credential could not be cleared from secure storage.")
+        }
+      }
+      const oldStorageId = previous.s3SecretAccessKeySecretId
+      if (oldStorageId && oldStorageId !== prepared.s3SecretAccessKeySecretId) {
+        try { storage.setSecret(oldStorageId, "") }
         catch {
           if (!this.unloaded) new Notice("GitHub Sync: Settings saved, but an old credential could not be cleared from secure storage.")
         }
@@ -848,6 +875,10 @@ export default class FastSync extends Plugin {
   }
 
   openReencryptionWizard(): void {
+    if (this.settings.storageProvider === "s3") {
+      new Notice("GitHub Sync: Re-encryption is available only for GitHub branches.")
+      return
+    }
     if (this.settingTab.isDirty()) {
       new Notice("Save or discard pending settings edits before previewing Re-encryption.")
       return
@@ -985,8 +1016,9 @@ export default class FastSync extends Plugin {
         resolved = true
         finish()
       }
-      const repo = `${confirmedSettings.githubOwner}/${confirmedSettings.githubRepo}`
-      const branch = confirmedSettings.githubBranch
+      const objectStorage = confirmedSettings.storageProvider === "s3"
+      const repo = objectStorage ? confirmedSettings.s3Bucket : `${confirmedSettings.githubOwner}/${confirmedSettings.githubRepo}`
+      const branch = objectStorage ? confirmedSettings.s3Prefix : confirmedSettings.githubBranch
       const localFileCount = confirmedLocalFiles.length
 
       const title = operation === "forcePush" ? "Force push local vault to remote?" : "Force pull remote vault to local?";
@@ -996,8 +1028,8 @@ export default class FastSync extends Plugin {
 
       modal.titleEl.setText(title)
       modal.contentEl.createEl("p", { text: message })
-      modal.contentEl.createEl("p", { text: `Repository: ${repo}` })
-      modal.contentEl.createEl("p", { text: `Branch: ${branch}` })
+      modal.contentEl.createEl("p", { text: `${objectStorage ? "Bucket" : "Repository"}: ${repo}` })
+      modal.contentEl.createEl("p", { text: `${objectStorage ? "Folder" : "Branch"}: ${branch}` })
       modal.contentEl.createEl("p", { text: `Local vault files: ${localFileCount}` })
       modal.contentEl.createEl("p", { text: "Drag the confirmation control fully to the right, then click the unlocked action button." })
 

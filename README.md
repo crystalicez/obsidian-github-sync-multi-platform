@@ -20,7 +20,8 @@ Unlike traditional Git-based plugins, this tool interacts directly with the GitH
 
 -   **Mobile support without Git binaries**: Normal-size vault content works through the Obsidian API. Large mobile files are capability-gated when a bounded local read/commit path is unavailable; the plugin does not fall back to a multi-gigabyte whole-buffer read.
 -   **Real-time Auto-Sync**: Intelligent event listening triggers synchronization on file modification with a 5-second debounce to optimize API usage.
--   **Serverless Architecture**: No middle-man server required. Your data goes directly to your private GitHub repository.
+-   **Serverless Architecture**: No middle-man server required. Your data goes directly to your private GitHub repository or S3-compatible bucket.
+-   **S3-compatible storage (preview)**: Choose Supabase Storage, Cloudflare R2 or another S3-compatible service instead of GitHub. Always encrypted, and better suited to encrypted and binary files.
 -   **Atomic two-way sync**: Pulls first, plans with a three-way index, and publishes all required remote updates in one Git commit.
 -   **All vault file types**: Syncs notes, media, archives, Canvas files, and other files. The V4 remote format splits payloads over 50 MiB into verified parts; desktop uses bounded local I/O, while large mobile upload remains capability-gated pending a proven bounded read path.
 -   **Optional encryption**: Hides every directory name, filename, extension, and file content behind stable opaque objects; plaintext mode stores normal paths and bytes.
@@ -43,6 +44,17 @@ Unlike traditional Git-based plugins, this tool interacts directly with the GitH
 *(Alternatively, download the latest release and place `main.js`, `manifest.json`, and `styles.css` into `.obsidian/plugins/encrypted-github-sync-multi-platform/`)*
 
 ## ⚙️ Configuration
+
+To use S3-compatible storage instead of GitHub (preview):
+
+1.  Create a **private, empty bucket** and an access key, limited to that bucket if the provider allows it. (Supabase S3 keys can reach every bucket in the project.)
+2.  In Settings choose **Sync storage → S3-compatible storage** and enter the endpoint, bucket, access key and an encryption passphrase. Leave **Region** at `auto`. Without the passphrase the data cannot be recovered.
+3.  Select **Test storage**, then **Save changes**, then **Sync now**.
+4.  On other devices use the same endpoint, bucket, folder and passphrase, but a different Device ID.
+
+Old versions are kept and not cleaned up yet, so storage use keeps growing. The two storage choices are independent copies; switching does not delete the other one. Keep a backup.
+
+For GitHub:
 
 1.  **GitHub Token**: Generate a [Personal Access Token (PAT)](https://github.com/settings/tokens) with `repo` scope.
 2.  **Repo Settings**:

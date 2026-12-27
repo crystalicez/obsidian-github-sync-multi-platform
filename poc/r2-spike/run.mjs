@@ -1,4 +1,4 @@
-// node poc/r2-spike/run.mjs [--target=s3] [--latency-ms=100] [--notes=1000] [--media=10]
+// node poc/r2-spike/run.mjs [--sync] [--target=s3] [--latency-ms=100] [--notes=1000] [--media=10]
 // node poc/r2-spike/run.mjs --build-plugin
 import { build } from "esbuild"
 import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises"
@@ -18,7 +18,8 @@ if (process.argv.includes("--build-plugin")) {
   const out = await mkdtemp(path.join(tmp, "r2-spike-"))
   try {
     const outfile = path.join(out, "cli.mjs")
-    await build({ entryPoints: [path.join(here, "cli.ts")], outfile, bundle: true, format: "esm", platform: "node", target: "node22", logLevel: "warning" })
+    await build({ entryPoints: [path.join(here, "cli.ts")], outfile, bundle: true, format: "esm", platform: "node", target: "node22", logLevel: "warning",
+      alias: { obsidian: path.resolve(here, "../../tests/stubs/obsidian.ts") } })
     await import(pathToFileURL(outfile).href)
   } catch (error) {
     // Do not print the error object: transport errors can carry request metadata.

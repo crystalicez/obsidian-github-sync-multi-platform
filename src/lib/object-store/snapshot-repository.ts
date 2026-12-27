@@ -17,6 +17,9 @@ const MAX_PUBLISH_ATTEMPTS = 6
 const CRYPTO_CONCURRENCY = 16
 const MAX_BATCH_FILES = 64
 const ID = /^[0-9a-f]{32}$/u
+/** Commit IDs may be chosen by the caller, for example as Git-sized identifiers. */
+const COMMIT_ID = /^(?:[0-9a-f]{32}|[0-9a-f]{40})$/u
+const MAX_MESSAGE_CHARS = 512
 const HOUR = 60 * 60 * 1000
 /**
  * Cleanup never removes an object or a superseded head younger than this. The two limits below are
@@ -35,13 +38,17 @@ export interface ChunkRef {
   length: number
 }
 
-export interface SnapshotRecord {
-  path: string
+/** Encrypted content that is not bound to a path. */
+export interface SnapshotContent {
   sha256: string
   size: number
-  mtime: number
   version: string
   chunks: ChunkRef[]
+}
+
+export interface SnapshotRecord extends SnapshotContent {
+  path: string
+  mtime: number
 }
 
 export interface SnapshotPut {
@@ -71,6 +78,9 @@ export interface SnapshotHead {
   deltas: string[]
   /** Newest first; `recent[n]` is the commit n generations back. */
   recent: string[]
+  message?: string
+  /** Device clock, for display only. */
+  createdAt?: number
 }
 
 export interface PreparedCommit {
@@ -79,6 +89,17 @@ export interface PreparedCommit {
   baseVersions: ReadonlyMap<string, string | undefined>
   uploads: Promise<void>
   startedAt: number
+  /** When set, the commit must directly follow this one; nothing is rebased. */
+  parent?: string | null
+  message?: string
+}
+
+export interface StoredCommit {
+  commitId: string
+  parent: string | null
+  puts: ReadonlyArray<{ path: string; content: SnapshotContent }>
+  deletes: readonly string[]
+  message: string
 }
 
 export interface SnapshotRepositoryOptions {
@@ -91,6 +112,22 @@ export class SnapshotPathConflictError extends Error {
   constructor(readonly paths: readonly string[]) {
     super(`${paths.length} path(s) changed on another device.`)
     this.name = "SnapshotPathConflictError"
+  }
+}
+
+/** The commit's required parent is no longer the newest snapshot. Nothing was published. */
+export class SnapshotHeadChangedError extends Error {
+  constructor() {
+    super("Another device published first.")
+    this.name = "SnapshotHeadChangedError"
+  }
+}
+
+/** The generation never existed or its history has expired. */
+export class SnapshotGenerationMissingError extends Error {
+  constructor() {
+    super("Remote snapshot head disappeared.")
+    this.name = "SnapshotGenerationMissingError"
   }
 }
 
@@ -137,6 +174,7 @@ export class SnapshotRepository {
 
   get records(): ReadonlyMap<string, SnapshotRecord> { return this.files }
   get generation(): number { return this.head?.generation ?? 0 }
+  get commitId(): string | null { return this.head?.commitId ?? null }
 
   /** Returns false when nothing newer exists; that costs a single request. */
   async refresh(): Promise<boolean> {
@@ -179,7 +217,7 @@ export class SnapshotRepository {
 
   async loadHead(generation: number): Promise<SnapshotHead> {
     const result = await this.store.get(numberedKey(HEAD_FOLDER, generation))
-    if (result.status !== "found") throw new Error("Remote snapshot head disappeared.")
+    if (result.status !== "found") throw new SnapshotGenerationMissingError()
     return this.decodeHead(result.bytes, generation)
   }
 
@@ -201,42 +239,48 @@ export class SnapshotRepository {
 
   /** Encrypts and starts uploading content. Nothing becomes visible until `publish`. */
   async prepare(changes: SnapshotChanges): Promise<PreparedCommit> {
-    const startedAt = this.now()
     const puts = changes.puts ?? []
     const deletes = (changes.deletes ?? []).map(normalizeV4VaultPath)
     const paths = [...puts.map(put => normalizeV4VaultPath(put.path)), ...deletes]
     if (new Set(paths).size !== paths.length) throw new Error("A path may appear only once in a commit.")
     const baseVersions = new Map(paths.map(path => [path, this.files.get(path)?.version]))
-    const uploads = new UploadPool(this.store, this.concurrency)
+    const writer = this.openWriter()
     const records: SnapshotRecord[] = []
-    let pack = newPack()
-    const flush = async (): Promise<void> => {
-      if (pack.size === 0) return
-      const full = pack
-      pack = newPack()
-      await uploads.add(objectKey(full.id), concat(full.parts, full.size))
-    }
     try {
       for (const batch of batches(puts)) {
-        const sealed = await boundedMap(batch, CRYPTO_CONCURRENCY, put => this.seal(put))
-        for (const { record, chunks } of sealed) {
-          for (const chunk of chunks) {
-            if (pack.size + chunk.byteLength > PACK_BYTES) await flush()
-            record.chunks.push({ object: pack.id, offset: pack.size, length: chunk.byteLength })
-            pack.parts.push(chunk)
-            pack.size += chunk.byteLength
-          }
-          records.push(record)
-        }
+        records.push(...await boundedMap(batch, CRYPTO_CONCURRENCY, async put => ({
+          path: normalizeV4VaultPath(put.path), mtime: put.mtime, ...await writer.add(await put.read()),
+        })))
       }
-      await flush()
     } catch (error) {
-      await uploads.done().catch(() => undefined)
+      await writer.finish().catch(() => undefined)
       throw error
     }
-    const done = uploads.done()
-    done.catch(() => undefined) // Reported by publish().
-    return { commitId: newId(), segment: { version: FORMAT_VERSION, puts: records, deletes }, baseVersions, uploads: done, startedAt }
+    return { commitId: newId(), segment: { version: FORMAT_VERSION, puts: records, deletes }, baseVersions, uploads: started(writer.finish()), startedAt: writer.startedAt }
+  }
+
+  /** Accepts content before its path is known. Uploads start as soon as a pack is full. */
+  openWriter(): SnapshotWriter {
+    return new SnapshotWriter(this.store, this.concurrency, this.now(), (bytes, version, index) =>
+      encryptV4Payload(this.keys.contentKey, bytes, this.chunkContext(version, index)))
+  }
+
+  /**
+   * A commit that must directly follow `parent`. Content must come from `writer` or from the parent
+   * snapshot itself; anything older could already have been cleaned up.
+   */
+  prepareStored(commit: StoredCommit, writer: SnapshotWriter): PreparedCommit {
+    const puts = commit.puts.map(({ path, content }): SnapshotRecord => ({
+      path: normalizeV4VaultPath(path), mtime: 0, sha256: content.sha256, size: content.size, version: content.version, chunks: content.chunks,
+    }))
+    const deletes = commit.deletes.map(normalizeV4VaultPath)
+    const paths = [...puts.map(put => put.path), ...deletes]
+    if (new Set(paths).size !== paths.length) throw new Error("A path may appear only once in a commit.")
+    if (!COMMIT_ID.test(commit.commitId) || commit.message.length > MAX_MESSAGE_CHARS) throw new Error("Invalid snapshot commit.")
+    return {
+      commitId: commit.commitId, segment: { version: FORMAT_VERSION, puts, deletes }, baseVersions: new Map(),
+      uploads: started(writer.finish()), startedAt: writer.startedAt, parent: commit.parent, message: commit.message,
+    }
   }
 
   /**
@@ -244,7 +288,7 @@ export class SnapshotRepository {
    * content again; overlapping changes throw SnapshotPathConflictError with nothing published.
    */
   async publish(commit: PreparedCommit): Promise<void> {
-    if (commit.baseVersions.size === 0) return
+    if (commit.baseVersions.size === 0 && commit.parent === undefined) return
     let delta: string | undefined
     for (let attempt = 1; attempt <= MAX_PUBLISH_ATTEMPTS; attempt++) {
       // Without a recent confirmation the next generation may have existed and been cleaned up;
@@ -254,6 +298,10 @@ export class SnapshotRepository {
       if (conflicts.length > 0) {
         await commit.uploads
         throw new SnapshotPathConflictError(conflicts)
+      }
+      if (commit.parent !== undefined && commit.parent !== this.commitId) {
+        await commit.uploads
+        throw new SnapshotHeadChangedError()
       }
       const files = new Map(this.files)
       applySegment(files, commit.segment)
@@ -273,6 +321,7 @@ export class SnapshotRepository {
         base: compact ? segment : this.head?.base ?? null,
         deltas: compact ? [] : [...(this.head?.deltas ?? []), segment],
         recent: [commit.commitId, ...(this.head?.recent ?? [])].slice(0, MAX_RECENT_COMMITS),
+        ...(commit.message === undefined ? {} : { message: commit.message, createdAt: this.now() }),
       }
       const bytes = await encryptV4Payload(this.keys.indexKey, utf8ToBytes(JSON.stringify(next)), this.headContext(next.generation))
       if (!this.within(commit.startedAt, MAX_PREPARED_AGE_MS)) throw new Error("Prepared changes are too old to publish; prepare them again.")
@@ -327,7 +376,7 @@ export class SnapshotRepository {
       if (result.status !== "found") throw new Error("Snapshot content object is missing.")
       await boundedMap(wanted, CRYPTO_CONCURRENCY, async ({ file, index, chunk }) => {
         const sealed = result.bytes.subarray(chunk.offset - start, chunk.offset - start + chunk.length)
-        file.parts[index] = await decryptV4Payload(this.keys.contentKey, sealed, this.chunkContext(file.record, index))
+        file.parts[index] = await decryptV4Payload(this.keys.contentKey, sealed, this.chunkContext(file.record.version, index))
         if (--file.remaining === 0) await finish(file)
       })
     })
@@ -339,20 +388,8 @@ export class SnapshotRepository {
     return elapsed >= 0 && elapsed < limit
   }
 
-  private async seal(put: SnapshotPut): Promise<{ record: SnapshotRecord; chunks: Uint8Array[] }> {
-    const bytes = await put.read()
-    const record: SnapshotRecord = {
-      path: normalizeV4VaultPath(put.path), sha256: await sha256Hex(bytes), size: bytes.byteLength, mtime: put.mtime, version: newId(), chunks: [],
-    }
-    const chunks: Uint8Array[] = []
-    for (let offset = 0; offset < bytes.byteLength; offset += CHUNK_BYTES) {
-      chunks.push(await encryptV4Payload(this.keys.contentKey, bytes.subarray(offset, offset + CHUNK_BYTES), this.chunkContext(record, offset / CHUNK_BYTES)))
-    }
-    return { record, chunks }
-  }
-
-  private chunkContext(record: SnapshotRecord, index: number) {
-    return { kind: "part" as const, aad: `object-store:${this.keys.repoId}:${record.version}:${index}` }
+  private chunkContext(version: string, index: number) {
+    return { kind: "part" as const, aad: `object-store:${this.keys.repoId}:${version}:${index}` }
   }
 
   private headContext(generation: number) {
@@ -383,11 +420,13 @@ export class SnapshotRepository {
   private async decodeHead(bytes: Uint8Array, generation: number): Promise<SnapshotHead> {
     const plaintext = await decryptV4Payload(this.keys.indexKey, bytes, this.headContext(generation))
     const head = JSON.parse(new TextDecoder().decode(plaintext)) as SnapshotHead
-    const ids = (value: unknown, maximum: number): boolean => Array.isArray(value) && value.length <= maximum
-      && value.every(id => typeof id === "string" && ID.test(id))
-    if (head?.version !== FORMAT_VERSION || head.generation !== generation || !ids([head.commitId], 1)
-      || !(head.base === null || ids([head.base], 1)) || !ids(head.deltas, MAX_DELTAS) || !ids(head.recent, MAX_RECENT_COMMITS)
-      || head.recent[0] !== head.commitId || head.recent.length !== Math.min(generation, MAX_RECENT_COMMITS)) {
+    const ids = (value: unknown, maximum: number, pattern = ID): boolean => Array.isArray(value) && value.length <= maximum
+      && value.every(id => typeof id === "string" && pattern.test(id))
+    if (head?.version !== FORMAT_VERSION || head.generation !== generation || !ids([head.commitId], 1, COMMIT_ID)
+      || !(head.base === null || ids([head.base], 1)) || !ids(head.deltas, MAX_DELTAS) || !ids(head.recent, MAX_RECENT_COMMITS, COMMIT_ID)
+      || head.recent[0] !== head.commitId || head.recent.length !== Math.min(generation, MAX_RECENT_COMMITS)
+      || !(head.message === undefined || (typeof head.message === "string" && head.message.length <= MAX_MESSAGE_CHARS))
+      || !(head.createdAt === undefined || Number.isFinite(head.createdAt))) {
       throw new Error("Invalid snapshot head.")
     }
     return head
@@ -428,6 +467,49 @@ function concat(parts: readonly Uint8Array[], size: number): Uint8Array {
   }
   if (offset !== size) throw new Error("Snapshot content length mismatch.")
   return result
+}
+
+/** Marks the rejection as handled here; `publish` reports it. */
+function started(uploads: Promise<void>): Promise<void> {
+  uploads.catch(() => undefined)
+  return uploads
+}
+
+/** Packs encrypted chunks together so that many small files cost few requests. */
+export class SnapshotWriter {
+  private pack = newPack()
+  private readonly uploads: UploadPool
+
+  constructor(
+    store: ObjectStore, slots: number, readonly startedAt: number,
+    private readonly seal: (bytes: Uint8Array, version: string, index: number) => Promise<Uint8Array>,
+  ) { this.uploads = new UploadPool(store, slots) }
+
+  /** Safe to call concurrently. Resolves once the content is encrypted and placed, not yet uploaded. */
+  async add(bytes: Uint8Array): Promise<SnapshotContent> {
+    const content: SnapshotContent = { sha256: await sha256Hex(bytes), size: bytes.byteLength, version: newId(), chunks: [] }
+    for (let offset = 0; offset < bytes.byteLength; offset += CHUNK_BYTES) {
+      const chunk = await this.seal(bytes.subarray(offset, offset + CHUNK_BYTES), content.version, offset / CHUNK_BYTES)
+      while (this.pack.size + chunk.byteLength > PACK_BYTES) await this.flush()
+      content.chunks.push({ object: this.pack.id, offset: this.pack.size, length: chunk.byteLength })
+      this.pack.parts.push(chunk)
+      this.pack.size += chunk.byteLength
+    }
+    return content
+  }
+
+  /** Call once, after every `add` has settled. */
+  async finish(): Promise<void> {
+    await this.flush().catch(() => undefined) // The same failure is reported by done().
+    await this.uploads.done()
+  }
+
+  private async flush(): Promise<void> {
+    if (this.pack.size === 0) return
+    const full = this.pack
+    this.pack = newPack()
+    await this.uploads.add(objectKey(full.id), concat(full.parts, full.size))
+  }
 }
 
 /** Bounds resident packs: `add` waits while every slot is uploading. */

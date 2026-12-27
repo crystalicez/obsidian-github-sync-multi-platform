@@ -6,8 +6,10 @@ export interface SecretStorageLike {
 export interface V4SecretBackedSettings {
   githubToken?: string
   encryptionPassphrase?: string
+  s3SecretAccessKey?: string
   githubTokenSecretId?: string
   encryptionPassphraseSecretId?: string
+  s3SecretAccessKeySecretId?: string
 }
 
 export interface SecretMigrationResult<T extends V4SecretBackedSettings> {
@@ -27,6 +29,15 @@ export function assertDistinctV4SecretIds(settings: V4SecretBackedSettings): voi
   if (tokenId && passphraseId && tokenId === passphraseId) {
     throw new Error("GitHub token and encryption passphrase secret IDs must be distinct.")
   }
+  const storageId = settings.s3SecretAccessKeySecretId ?? ""
+  if (storageId && (storageId === tokenId || storageId === passphraseId)) {
+    throw new Error("Storage secret ID must be distinct.")
+  }
+}
+
+/** Unlike the older credentials, this one was never saved in plaintext, so there is nothing to migrate. */
+function hydratedStorageSecret(settings: V4SecretBackedSettings, storage: SecretStorageLike): { s3SecretAccessKey?: string } {
+  return settings.s3SecretAccessKeySecretId ? { s3SecretAccessKey: loadSecret(storage, settings.s3SecretAccessKeySecretId) } : {}
 }
 
 function loadSecret(storage: SecretStorageLike, id: string): string {
@@ -52,6 +63,7 @@ export function hydrateV4SecretsReadOnly<T extends V4SecretBackedSettings>(
   const encryptionPassphraseSecretId = settings.encryptionPassphraseSecretId ?? ""
   return {
     ...settings,
+    ...hydratedStorageSecret(settings, storage),
     githubTokenSecretId,
     encryptionPassphraseSecretId,
     githubToken: loadSecret(storage, githubTokenSecretId)
@@ -70,7 +82,7 @@ export function migrateV4Secrets<T extends V4SecretBackedSettings>(
   const githubTokenSecretId = settings.githubTokenSecretId || idFactory("github-token")
   const encryptionPassphraseSecretId =
     settings.encryptionPassphraseSecretId || idFactory("encryption-passphrase")
-  assertDistinctV4SecretIds({ githubTokenSecretId, encryptionPassphraseSecretId })
+  assertDistinctV4SecretIds({ ...settings, githubTokenSecretId, encryptionPassphraseSecretId })
 
   if (!settings.githubTokenSecretId || !settings.encryptionPassphraseSecretId) migrated = true
 
@@ -107,6 +119,7 @@ export function migrateV4Secrets<T extends V4SecretBackedSettings>(
   return {
     settings: {
       ...settings,
+      ...hydratedStorageSecret(settings, storage),
       githubTokenSecretId,
       encryptionPassphraseSecretId,
       githubToken: legacyToken || loadSecret(storage, githubTokenSecretId),
@@ -131,6 +144,10 @@ export function storeV4Secrets(
       settings.encryptionPassphrase ?? "",
     )
   }
+  if (settings.s3SecretAccessKeySecretId) {
+    storage.setSecret(settings.s3SecretAccessKeySecretId, settings.s3SecretAccessKey ?? "")
+    assertSecretReadback(storage, settings.s3SecretAccessKeySecretId, settings.s3SecretAccessKey ?? "")
+  }
   if (settings.githubTokenSecretId) {
     assertSecretReadback(storage, settings.githubTokenSecretId, settings.githubToken ?? "")
   }
@@ -141,7 +158,7 @@ export function storeV4Secrets(
 
 export function sanitizeV4SettingsForPersistence<T extends V4SecretBackedSettings>(
   settings: T,
-): Omit<T, "githubToken" | "encryptionPassphrase"> {
-  const { githubToken: _githubToken, encryptionPassphrase: _passphrase, ...safe } = settings
+): Omit<T, "githubToken" | "encryptionPassphrase" | "s3SecretAccessKey"> {
+  const { githubToken: _githubToken, encryptionPassphrase: _passphrase, s3SecretAccessKey: _storageSecret, ...safe } = settings
   return safe
 }

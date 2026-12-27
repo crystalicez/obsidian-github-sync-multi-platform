@@ -1,6 +1,7 @@
 import { App, PluginSettingTab, Notice, Setting, Platform } from "obsidian";
 import { KofiImage } from "./lib/icons";
 import { GitHubClient } from "./lib/github-api";
+import { checkObjectStorage } from "./lib/object-store/settings";
 import { assertSafeGitHubBranch, assertSafeGitHubRepositoryCoordinates } from "./lib/github-config";
 import { decodeV4RemoteConfig, decodeV4RemoteHead } from "./lib/v4/remote-index";
 import { V4_CONFIG_PATH, V4_HEAD_PATH, effectiveV4PathLayout, expectedV4PathLayout } from "./lib/v4/protocol-types";
@@ -30,6 +31,15 @@ function settingsSaveValidationHint(error: unknown): string {
   if (message === "GitHub token must not contain only spaces.") {
     return "Check GitHub token: enter a valid token or leave it empty until configured; spaces alone cannot be saved."
   }
+  if (message.startsWith("Object store endpoint")) {
+    return "Check Endpoint: enter the full https:// S3 address from your storage provider."
+  }
+  if (message === "Invalid object store bucket name.") {
+    return "Check Bucket: use the existing bucket's name, in lowercase letters, digits, dots and hyphens."
+  }
+  if (message === "Invalid object store prefix.") {
+    return "Check Folder: enter a name such as obsidian-sync."
+  }
   if (message === "Device ID is required.") {
     return "Enter a Device ID for this Obsidian vault. Keep it unique per device, then Save changes."
   }
@@ -58,6 +68,15 @@ export interface PluginSettings {
   githubBranch: string
   githubToken: string
   githubTokenSecretId: string
+  storageProvider: "github" | "s3"
+  s3Endpoint: string
+  s3Bucket: string
+  s3Region: string
+  /** Folder inside the bucket; one vault per folder. */
+  s3Prefix: string
+  s3AccessKeyId: string
+  s3SecretAccessKey: string
+  s3SecretAccessKeySecretId: string
   encryptionMode: "plaintext" | "encrypted"
   encryptionPassphrase: string
   encryptionPassphraseSecretId: string
@@ -95,6 +114,14 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   githubBranch: "main",
   githubToken: "",
   githubTokenSecretId: "",
+  storageProvider: "github",
+  s3Endpoint: "",
+  s3Bucket: "",
+  s3Region: "auto",
+  s3Prefix: "obsidian-sync",
+  s3AccessKeyId: "",
+  s3SecretAccessKey: "",
+  s3SecretAccessKeySecretId: "",
   encryptionMode: "plaintext",
   encryptionPassphrase: "",
   encryptionPassphraseSecretId: "",
@@ -130,6 +157,60 @@ export class SettingTab extends PluginSettingTab {
   private connectionCheckFields: Readonly<{
     owner: string; repo: string; branch: string; token: string; mode: PluginSettings["encryptionMode"]
   }> | null = null
+
+  private storageCheckResult = ""
+
+  /** The result is shown only while the checked values are still in the form. */
+  private async testObjectStorage(): Promise<void> {
+    const draft = this.tempSettings
+    if (!draft || this.connectionCheckBusy) return
+    const snapshot = JSON.stringify(draft)
+    const generation = ++this.connectionCheckGeneration
+    this.connectionCheckBusy = true
+    this.storageCheckResult = "Checking storage…"
+    this.display()
+    const result = draft.encryptionPassphrase ? await checkObjectStorage(draft) : "Enter an encryption passphrase before testing."
+    if (generation !== this.connectionCheckGeneration || !this.tempSettings) return
+    this.connectionCheckBusy = false
+    this.storageCheckResult = JSON.stringify(this.tempSettings) === snapshot ? result : "Settings changed during the check. Test again."
+    this.display()
+  }
+
+  private displayObjectStorageSettings(set: HTMLElement): void {
+    const field = (name: string, description: string, key: "s3Endpoint" | "s3Bucket" | "s3Region" | "s3Prefix" | "s3AccessKeyId" | "s3SecretAccessKey", placeholder: string): void => {
+      new Setting(set).setName(name).setDesc(description).addText(text => {
+        if (key === "s3SecretAccessKey") text.inputEl.type = "password"
+        text.setPlaceholder(placeholder).setValue(this.tempSettings![key]).onChange(value => {
+          this.tempSettings![key] = value.trim()
+          this.updateDirtyState()
+        })
+      })
+    }
+    field("Endpoint", "S3 address from your provider, such as Supabase Storage or Cloudflare R2.", "s3Endpoint", "https://…")
+    field("Bucket", "An existing private bucket.", "s3Bucket", "my-vault")
+    field("Folder", "Use a separate folder for each vault, and the same one on all devices of a vault.", "s3Prefix", "obsidian-sync")
+    field("Access key ID", "Limit this key to the bucket if your provider allows it.", "s3AccessKeyId", "")
+    field("Secret access key", "Kept in Obsidian's secure storage, not in the plugin's data file.", "s3SecretAccessKey", "")
+    field("Region", "Keep auto unless your provider requires a specific region.", "s3Region", "auto")
+    new Setting(set)
+      .setName("Encryption passphrase")
+      .setDesc("Object storage is always encrypted. Use the same passphrase on every device. Without it the data cannot be recovered.")
+      .addText(text => {
+        text.inputEl.type = "password"
+        text.setValue(this.tempSettings!.encryptionPassphrase).onChange(value => {
+          this.tempSettings!.encryptionPassphrase = value
+          this.updateDirtyState()
+        })
+      })
+    new Setting(set)
+      .setName("Storage check")
+      .setDesc("Tests access, safe concurrent writes and the passphrase. Creates and removes two tiny test files.")
+      .addButton(button => button
+        .setButtonText("Test storage")
+        .setDisabled(this.connectionCheckBusy)
+        .onClick(() => { void this.testObjectStorage() }))
+    set.createEl("p", { cls: "setting-item-description", text: this.storageCheckResult || "Not checked. Run this before the first Sync." })
+  }
 
   private matchesConnectionCheck(fields: NonNullable<SettingTab["connectionCheckFields"]>): boolean {
     const current = this.tempSettings
@@ -326,6 +407,7 @@ export class SettingTab extends PluginSettingTab {
     this.connectionCheckGeneration++
     this.connectionCheckBusy = false
     this.connectionCheckResult = ""
+    this.storageCheckResult = ""
     this.connectionCheckFields = null
     this.connectionCheckMessageEl = null
     this.connectionCheckButton = null
@@ -388,53 +470,7 @@ export class SettingTab extends PluginSettingTab {
     }
   }
 
-  display(): void {
-    const { containerEl: set } = this
-
-    set.empty()
-
-    if (!this.tempSettings) {
-      this.tempSettings = JSON.parse(JSON.stringify(this.plugin.settings))
-    }
-
-    this.bannerEl = set.createDiv()
-    this.updateDirtyState()
-
-    // ==========================================
-    // Section 1: General Settings
-    // ==========================================
-    new Setting(set)
-      .setName("General Settings")
-      .setHeading()
-      .setClass("github-sync-settings-header")
-
-    new Setting(set)
-      .setName("Enable synchronization")
-      .setDesc("After closing, your notes will not be synced.")
-      .addToggle((toggle) =>
-        toggle.setValue(this.tempSettings!.syncEnabled).onChange((value) => {
-          this.tempSettings!.syncEnabled = value
-          this.updateDirtyState()
-        })
-      )
-
-    new Setting(set)
-      .setName("Show sync status in status bar")
-      .setDesc("Display real-time sync progress, last sync time, or errors in the Obsidian status bar. Disable (kill-switch) to save system resources.")
-      .addToggle((toggle) =>
-        toggle.setValue(this.tempSettings!.statusBarStatusEnabled).onChange((value) => {
-          this.tempSettings!.statusBarStatusEnabled = value
-          this.updateDirtyState()
-        })
-      )
-
-    // ==========================================
-    // Section 2: GitHub Connection Settings
-    // ==========================================
-    if (Platform.isDesktopApp) {
-      set.createEl("p", { cls: "setting-item-description", text: V4_NETWORK_VAULT_WARNING })
-    }
-
+  private displayGitHubSettings(set: HTMLElement): void {
     new Setting(set)
       .setName("GitHub Connection Settings")
       .setHeading()
@@ -531,20 +567,9 @@ export class SettingTab extends PluginSettingTab {
       cls: "setting-item-description",
       text: this.connectionCheckResult || "Not checked. Run this before the first Sync.",
     })
+  }
 
-    new Setting(set)
-      .setName("Device ID (this Obsidian vault)")
-      .setDesc("Local identity for sync history and conflict copies; not the GitHub repository name. New installs get a random ID. Keep a different ID on each device. Changing a saved ID resets local sync tracking on next Sync; change a copied Vault's ID before its first Sync, then keep it stable.")
-      .addText((text) =>
-        text
-          .setPlaceholder("Enter a device ID (e.g., laptop-notes)")
-          .setValue(this.tempSettings!.vault)
-          .onChange((value) => {
-            this.tempSettings!.vault = value
-            this.updateDirtyState()
-          })
-      )
-
+  private displayGitHubEncryptionSettings(set: HTMLElement): void {
     // ==========================================
     // Section 3: Encryption Settings
     // ==========================================
@@ -593,6 +618,90 @@ export class SettingTab extends PluginSettingTab {
       .addButton((button) => button
         .setButtonText("Preview wizard")
         .onClick(() => this.plugin.openReencryptionWizard()))
+  }
+
+  display(): void {
+    const { containerEl: set } = this
+
+    set.empty()
+
+    if (!this.tempSettings) {
+      this.tempSettings = JSON.parse(JSON.stringify(this.plugin.settings))
+    }
+
+    this.bannerEl = set.createDiv()
+    this.updateDirtyState()
+
+    // ==========================================
+    // Section 1: General Settings
+    // ==========================================
+    new Setting(set)
+      .setName("General Settings")
+      .setHeading()
+      .setClass("github-sync-settings-header")
+
+    new Setting(set)
+      .setName("Enable synchronization")
+      .setDesc("After closing, your notes will not be synced.")
+      .addToggle((toggle) =>
+        toggle.setValue(this.tempSettings!.syncEnabled).onChange((value) => {
+          this.tempSettings!.syncEnabled = value
+          this.updateDirtyState()
+        })
+      )
+
+    new Setting(set)
+      .setName("Show sync status in status bar")
+      .setDesc("Display real-time sync progress, last sync time, or errors in the Obsidian status bar. Disable (kill-switch) to save system resources.")
+      .addToggle((toggle) =>
+        toggle.setValue(this.tempSettings!.statusBarStatusEnabled).onChange((value) => {
+          this.tempSettings!.statusBarStatusEnabled = value
+          this.updateDirtyState()
+        })
+      )
+
+    // ==========================================
+    // Section 2: GitHub Connection Settings
+    // ==========================================
+    if (Platform.isDesktopApp) {
+      set.createEl("p", { cls: "setting-item-description", text: V4_NETWORK_VAULT_WARNING })
+    }
+
+    const objectStorage = this.tempSettings!.storageProvider === "s3"
+    new Setting(set)
+      .setName("Storage")
+      .setHeading()
+      .setClass("github-sync-settings-header")
+    new Setting(set)
+      .setName("Sync storage")
+      .setDesc("Where the synced vault is kept. Each choice has its own remote copy: after switching, the next Sync uploads this vault there and leaves the old copy unchanged.")
+      .addDropdown(dropdown => dropdown
+        .addOption("github", "GitHub repository")
+        .addOption("s3", "S3-compatible storage (Supabase, Cloudflare R2, …)")
+        .setValue(this.tempSettings!.storageProvider)
+        .onChange(value => {
+          this.tempSettings!.storageProvider = value === "s3" ? "s3" : "github"
+          if (value === "s3") this.tempSettings!.encryptionMode = "encrypted"
+          else this.tempSettings!.encryptionMode = this.plugin.settings.storageProvider === "s3" ? "encrypted" : this.plugin.settings.encryptionMode
+          this.display()
+        }))
+    if (objectStorage) this.displayObjectStorageSettings(set)
+    else this.displayGitHubSettings(set)
+
+    new Setting(set)
+      .setName("Device ID (this Obsidian vault)")
+      .setDesc("Local identity for sync history and conflict copies; not the GitHub repository name. New installs get a random ID. Keep a different ID on each device. Changing a saved ID resets local sync tracking on next Sync; change a copied Vault's ID before its first Sync, then keep it stable.")
+      .addText((text) =>
+        text
+          .setPlaceholder("Enter a device ID (e.g., laptop-notes)")
+          .setValue(this.tempSettings!.vault)
+          .onChange((value) => {
+            this.tempSettings!.vault = value
+            this.updateDirtyState()
+          })
+      )
+
+    if (!objectStorage) this.displayGitHubEncryptionSettings(set)
 
     // ==========================================
     // Section 4: Manual & Force Operations

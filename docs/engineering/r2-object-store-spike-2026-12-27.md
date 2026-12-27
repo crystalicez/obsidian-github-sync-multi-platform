@@ -1,6 +1,6 @@
 # S3 object-store spike (Supabase, R2) — 2026-12-27
 
-**Status:** isolated prototype. It is not wired into the plugin runtime, settings or release package. It passed the decision gate on real Supabase Storage from Windows (Node). It has **not yet run on a physical phone, inside Obsidian, or against R2**.
+**Status:** selectable in the plugin as **S3-compatible storage**, next to GitHub, on this branch only. The sync runtime passed on real Supabase Storage (Windows, Node) and in two real Obsidian installs against a simulated server. It has **not yet run on a physical phone, against R2, or in Obsidian against a real provider**. History is never cleaned up yet, so stored data only grows.
 
 ## Why
 
@@ -30,6 +30,49 @@ No object is ever overwritten. The only atomic primitive is **create-if-absent**
 - **Provider gate:** `assertAtomicCreate` must pass before a repository is created. It checks a sequential overwrite and five concurrent creates.
 
 Code: `src/lib/object-store/`, tests: `tests/object-store/`, benchmark: `poc/r2-spike/`.
+
+## Integration with the sync runtime
+
+`ObjectStoreRemote` (`src/lib/object-store/object-store-remote.ts`) answers the same commit/tree/blob/ref calls as `GitHubClient`; both satisfy `V4RemoteClient`. The planner, conflicts, recovery journal, history view and force operations are therefore the same code for both providers.
+
+- **IDs:** a commit ID is 12 hex digits of the repository ID, 12 of the generation and 16 random ones. State from another repository can never pass as a merge base, and any commit is found with one request.
+- **Publishing** is strict: a commit names its parent and fails if another commit came first. The existing race handling then replans. Uploads of an unfinished run are never reused.
+- **Emptied or recreated storage** makes the runtime start from an empty base, so local notes are uploaded again instead of being deleted.
+- **Storage restored from an older backup** stops normal sync with an explanation until the user chooses a force operation. The last commit is in the local index, so this also works after a restart.
+- **Merge base already cleaned up:** the conflict is kept as a copy.
+- **Encryption is always on.** The V4 layer inside uses a random key derived from the repository's data key, so changing the passphrase later does not re-encrypt content. Content is encrypted twice; the cost is negligible.
+- **Secrets:** the secret access key lives only in Obsidian SecretStorage.
+- **Settings:** `storageProvider` defaults to `github`; existing installations do not change. Re-encryption stays GitHub-only.
+
+### Found while integrating, in code shared with GitHub
+
+- **Fixed:** an empty file inside an encrypted pack could not be read, so other devices could never finish syncing. It needs one encrypted sync of 64 or more changed files that includes an empty one. Written data was always correct; existing repositories become readable with this fix.
+- **Open, data risk:** if the GitHub branch disappears, the next normal sync treats that as "everything was deleted" and trashes the local files. Reproduced with the simulated GitHub client. The change threshold that would stop it is off by default.
+- **Open:** two synced devices that each create a note with the same path (a daily note, for example) stop with `V4 path collision` until one is renamed, even if the contents are equal.
+- **Open:** the recovery journal is rewritten completely after every received file. Receiving 1,000 notes wrote about 440 MB locally and took 14 s of processing in the test harness; the cost grows with the square of the file count.
+
+### Results through the real sync runtime
+
+Supabase, Windows, Node, in-memory vault using the mobile file path, one run. No retries, cleanup confirmed, simultaneous conflicting edits kept both versions.
+
+| Step | Total | Network | Requests |
+|---|---:|---:|---:|
+| First sync, 1,000 notes of 2 KiB | 5.5 s | 4.5 s | 23 |
+| Second device: first sync | 28.5 s | 5.7 s | 22 |
+| No-op | 1.0 s | 0.5 s | 3 |
+| One edited note | 2.2 s | 1.5 s | 10 |
+| Second device: receive that edit | 1.4 s | 1.1 s | 7 |
+| 5 media files, 10 MiB | 3.0 s | 2.2 s | 11 |
+| Second device: receive them | 4.2 s | 2.9 s | 12 |
+
+The gap between total and network time on the second device's first sync is mostly the recovery journal described above.
+
+Real Obsidian 1.14.4 on Windows, two disposable installs, simulated local server, 300 notes plus a 20 MiB file: first sync 3.0 s, second device 14.0 s, edit and delete 1.7 s, receive 1.1 s, no-op 0.4 s. This proves the Settings page, SecretStorage across a restart, `requestUrl` signing and desktop file handling; it is not a provider measurement.
+
+```
+node poc/r2-spike/run.mjs --sync --target=s3
+pnpm build && node scripts/run-obsidian-object-store.mjs
+```
 
 ## History retention and cleanup
 
@@ -119,14 +162,15 @@ Continue only if all of these hold on the real provider:
 3. Pushing one edited note takes at most 2 s, on both Windows and Android.
 4. No failed checks or incomplete cleanup.
 
-**Status:** all met on Supabase from Windows. Android is still open.
+**Status:** met on Supabase from Windows at the storage layer. Through the full sync runtime the first push is within the limit, and one edited note took 2.2 s in a single run, slightly over the 2 s target. Android is still open.
 
 ## Not done
 
 - Repacking: a pack stays whole while any chunk in it is live. The plan reports the dead part as `fragmentedBytes`; chunks could later be moved without decrypting them.
 - Caching segments locally for cleanup. A plan reads every index segment of the retained history (one small request per commit), so months of busy history take minutes.
-- A settings and preview UI for retention, and restoring files from an older snapshot. Restoring must upload the content again instead of referring to an old pack.
-- Integration with the planner, recovery journal, local index, settings and history UI.
+- Wiring cleanup into the plugin, with settings and a preview. Until then history is kept forever. Restoring a deleted snapshot must upload the content again instead of referring to an old pack.
+- A passphrase change in the settings UI; `changeRepositoryPassphrase` exists but nothing calls it.
+- Fewer round trips for a small edit (10 requests now).
 - Streaming of very large files; files are currently held in memory while sealed or read.
-- Persisting the last seen generation and commit ID, which is needed to detect a rollback after restart. Withholding new heads cannot be detected by one device alone.
+- Withholding new heads cannot be detected by one device alone.
 - Provider qualification beyond the automated probe, and independent cryptographic review.

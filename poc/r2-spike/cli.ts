@@ -1,6 +1,7 @@
 import { fetchTransport, startFakeS3 } from "../../tests/object-store/fake-s3"
 import type { HttpTransport } from "../../src/lib/object-store/s3-store"
 import { formatBenchmark, runBenchmark, type BenchmarkInput } from "./benchmark"
+import { runSyncBenchmark } from "./sync-benchmark"
 
 function option(name: string, fallback: number): number {
   const prefix = `--${name}=`
@@ -29,19 +30,22 @@ const sizes = {
   onStep: (name: string) => console.error(`- ${name}`),
 } satisfies Omit<BenchmarkInput, "target">
 
+/** --sync measures the plugin's own sync runtime instead of the storage layer alone. */
+const run = process.argv.includes("--sync") ? runSyncBenchmark : runBenchmark
+
 if (process.argv.includes("--target=s3") || process.argv.includes("--target=r2")) {
   process.loadEnvFile(".env.r2-spike")
   const target = {
     endpoint: env("R2_SPIKE_ENDPOINT"), bucket: env("R2_SPIKE_BUCKET"), region: process.env["R2_SPIKE_REGION"] || "auto",
     credentials: { accessKeyId: env("R2_SPIKE_ACCESS_KEY_ID"), secretAccessKey: env("R2_SPIKE_SECRET_ACCESS_KEY") },
   }
-  console.log(formatBenchmark(await runBenchmark({ ...sizes, target })))
+  console.log(formatBenchmark(await run({ ...sizes, target })))
 } else {
   const latencyMs = option("latency-ms", 0)
   const server = await startFakeS3({ latencyMs, basePath: "/storage/v1/s3" })
   try {
     console.log(`Local simulated server, ${latencyMs} ms added per request, unlimited bandwidth. NOT a provider measurement.\n`)
-    console.log(formatBenchmark(await runBenchmark({
+    console.log(formatBenchmark(await run({
       ...sizes, target: { endpoint: server.endpoint, bucket: "vault", region: "auto", credentials: { accessKeyId: "test", secretAccessKey: "test" } },
     })))
   } finally { await server.close() }

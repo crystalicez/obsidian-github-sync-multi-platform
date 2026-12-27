@@ -28,11 +28,20 @@ export interface BenchmarkStep {
   receivedBytes: number
 }
 
+export interface BenchmarkContext {
+  /** One device: a separate client on the same test folder. */
+  device(): S3ObjectStore
+  measure<T>(name: string, store: S3ObjectStore, run: () => Promise<T>): Promise<T>
+  passphrase: string
+}
+
+export const expect = (condition: boolean, message: string): void => { if (!condition) throw new Error(`Benchmark check failed: ${message}`) }
+
 /**
  * Synthetic data only; never reads a vault. Every object lives below one new random prefix, and only
  * keys below that prefix are deleted at the end.
  */
-export async function runBenchmark(input: BenchmarkInput): Promise<BenchmarkStep[]> {
+export async function withTestFolder(input: BenchmarkInput, run: (context: BenchmarkContext) => Promise<void>): Promise<BenchmarkStep[]> {
   const prefix = `obsidian-sync-spike/${toHex(randomBytes(16))}`
   const passphrase = toHex(randomBytes(16))
   const steps: BenchmarkStep[] = []
@@ -59,14 +68,33 @@ export async function runBenchmark(input: BenchmarkInput): Promise<BenchmarkStep
     })
     return result
   }
-  const synthetic = (path: string, size: number): SnapshotPut => ({ path, size, mtime: Date.now(), read: async () => randomContent(size) })
-  const expect = (condition: boolean, message: string): void => { if (!condition) throw new Error(`Benchmark check failed: ${message}`) }
-
   const message = (error: unknown): string => error instanceof Error ? error.message : "unknown error"
-  const storeA = device()
   const cleaner = device()
   let failure: { error: unknown } | undefined
   try {
+    await run({ device, measure, passphrase })
+  } catch (error) {
+    failure = { error }
+  }
+  try {
+    await measure("Clean up test objects", cleaner, async () => {
+      const entries = await cleaner.list("")
+      await boundedMap(entries, 6, entry => cleaner.delete(entry.key))
+      expect((await cleaner.list("")).length === 0, "cleanup")
+    })
+  } catch (error) {
+    // The prefix is random and not secret; the owner needs it to remove any leftovers.
+    const cleanup = `could not confirm cleanup below ${prefix}: ${message(error)}`
+    throw new Error(failure ? `${message(failure.error)} (also ${cleanup})` : `Benchmark ${cleanup}`)
+  }
+  if (failure) throw failure.error
+  return steps
+}
+
+export function runBenchmark(input: BenchmarkInput): Promise<BenchmarkStep[]> {
+  const synthetic = (path: string, size: number): SnapshotPut => ({ path, size, mtime: Date.now(), read: async () => randomContent(size) })
+  return withTestFolder(input, async ({ device, measure, passphrase }) => {
+    const storeA = device()
     await measure("Provider safety check", storeA, () => assertAtomicCreate(storeA))
     const keys = await measure("Create repository", storeA, () => createRepositoryKeys(storeA, passphrase))
     const a = new SnapshotRepository(storeA, keys)
@@ -102,26 +130,11 @@ export async function runBenchmark(input: BenchmarkInput): Promise<BenchmarkStep
     const plan = await measure("Preview history cleanup", storeA, () => planCleanup(storeA, a, { historyDays: 1 }))
     expect(plan.objectKeys.length === 0 && plan.expiredGenerations.length === 0 && plan.oldestRetainedGeneration === 1, "cleanup keeps recent data")
     expect(plan.waitingBytes === 0 && plan.storedBytes > 0, "cleanup recognizes every live object")
-  } catch (error) {
-    failure = { error }
-  }
-  try {
-    await measure("Clean up test objects", cleaner, async () => {
-      const entries = await cleaner.list("")
-      await boundedMap(entries, 6, entry => cleaner.delete(entry.key))
-      expect((await cleaner.list("")).length === 0, "cleanup")
-    })
-  } catch (error) {
-    // The prefix is random and not secret; the owner needs it to remove any leftovers.
-    const cleanup = `could not confirm cleanup below ${prefix}: ${message(error)}`
-    throw new Error(failure ? `${message(failure.error)} (also ${cleanup})` : `Benchmark ${cleanup}`)
-  }
-  if (failure) throw failure.error
-  return steps
+  })
 }
 
 /** Random text is incompressible and therefore a conservative stand-in for notes and media. */
-function randomContent(size: number): Uint8Array {
+export function randomContent(size: number): Uint8Array {
   const bytes = new Uint8Array(size)
   for (let offset = 0; offset < size; offset += 65_536) crypto.getRandomValues(bytes.subarray(offset, offset + 65_536))
   return bytes

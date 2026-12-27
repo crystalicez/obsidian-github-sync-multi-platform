@@ -534,7 +534,8 @@ export class V4StorageCodec {
       const archive = await this.decrypt(() => decryptV4Payload(this.options.keyring!.contentKey, payload, { kind: "pack", aad: record.packId! }))
       const parsed = JSON.parse(bytesToUtf8(archive)) as { version?: number; entries?: Record<string, string> }
       const encoded = parsed.version === 1 ? parsed.entries?.[record.fileId] : undefined
-      if (!encoded) throw new Error(`V4 pack entry is missing: ${record.fileId}`)
+      // An empty file is stored as an empty string.
+      if (typeof encoded !== "string") throw new Error(`V4 pack entry is missing: ${record.fileId}`)
       const plaintext = fromBase64(encoded)
       if (record.plaintextSha256 && await this.hash(() => sha256Hex(plaintext)) !== record.plaintextSha256) throw new Error("V4 packed content hash mismatch.")
       return plaintext

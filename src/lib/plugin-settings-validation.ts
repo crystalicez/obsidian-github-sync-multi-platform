@@ -1,4 +1,5 @@
 import { assertSafeGitHubBranch, assertSafeGitHubRepositoryCoordinates } from "./github-config"
+import { assertS3Location } from "./object-store/s3-store"
 import { compileV4IgnorePathRegex } from "./v4/ignore"
 import { assertDistinctV4SecretIds } from "./v4/secrets"
 import { assertV4Pbkdf2Iterations, V4_MIN_NEW_PBKDF2_ITERATIONS } from "./v4/kdf-policy"
@@ -50,7 +51,17 @@ function assertPluginSettingsSafe(value: unknown, allowUnsafeLegacyRouting: bool
     "encryptionPassphrase",
     "encryptionPassphraseSecretId",
     "clipboardReadTip",
+    "s3Endpoint",
+    "s3Bucket",
+    "s3Region",
+    "s3Prefix",
+    "s3AccessKeyId",
+    "s3SecretAccessKey",
+    "s3SecretAccessKeySecretId",
   ]) optionalString(settings, key)
+  if (settings["storageProvider"] !== undefined && settings["storageProvider"] !== "github" && settings["storageProvider"] !== "s3") {
+    throw new Error("Invalid plugin settings: storageProvider is unsupported.")
+  }
   assertDistinctV4SecretIds(settings)
   assertV4Pbkdf2Iterations(settings["newVaultKdfIterations"], V4_MIN_NEW_PBKDF2_ITERATIONS)
 
@@ -137,6 +148,10 @@ export function assertPluginSettingsSavable(value: unknown): void {
   if (typeof token === "string" && token.length > 0 && !token.trim()) {
     throw new Error("GitHub token must not contain only spaces.")
   }
-  if (!(settings["githubBranch"] as string).trim()) throw new Error("GitHub branch is required.")
+  if (settings["storageProvider"] === "s3") {
+    if (settings["encryptionMode"] !== "encrypted") throw new Error("Object storage requires encryption.")
+    const text = (key: string): string => ((settings[key] as string | undefined) ?? "").trim()
+    assertS3Location({ endpoint: text("s3Endpoint"), bucket: text("s3Bucket"), prefix: text("s3Prefix") })
+  } else if (!(settings["githubBranch"] as string).trim()) throw new Error("GitHub branch is required.")
   if (!(settings["vault"] as string).trim()) throw new Error("Device ID is required.")
 }

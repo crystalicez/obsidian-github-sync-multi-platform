@@ -1,6 +1,7 @@
 import { Modal, Notice, Platform, TFile } from "obsidian"
 import type FastSync from "../../main"
 import { GitHubClient } from "../github-api"
+import type { V4RemoteClient } from "./remote-client"
 import { fromBase64Url, randomBytes, sha256Hex, toBase64Url, utf8ToBytes } from "../bytes"
 import { redactConfiguredSecrets, syncConsoleLog } from "../debug"
 import { hasGitHubSyncConfig } from "../sync-policy"
@@ -2317,7 +2318,7 @@ export class V4PluginRuntime {
     const { remoteConfig, config } = loaded
     assertV4PathLayoutCompatible(remoteConfig, config, "normal")
     const keyring = config.mode === "encrypted"
-      ? await this.keyringForConfig(config, this.plugin.settings.encryptionPassphrase)
+      ? await this.keyringForConfig(config, await this.passphraseFor(this.plugin.githubClient, this.plugin.settings))
       : undefined
     return new V4HistoryService({ github: this.plugin.githubClient, config, keyring })
   }
@@ -2347,7 +2348,7 @@ export class V4PluginRuntime {
     const config = loaded.config
     const root = await this.resolveInstalledSyncIndexRoot({
       settings, github, config,
-      keyring: active && config.mode === "encrypted" ? await this.keyringForConfig(config, settings.encryptionPassphrase, undefined, credentialGeneration) : undefined,
+      keyring: active && config.mode === "encrypted" ? await this.keyringForConfig(config, await this.passphraseFor(github, settings), undefined, credentialGeneration) : undefined,
       credentialGeneration, operation: "normal", expectActiveRoute: active,
     })
     assertOwner()
@@ -2464,7 +2465,14 @@ export class V4PluginRuntime {
   }
 
   private repoId(settings: FastSync["settings"] = this.plugin.settings): string {
+    // The endpoint is left out on purpose: one storage can have several host names.
+    if (settings.storageProvider === "s3") return `s3:${settings.s3Bucket.trim()}/${settings.s3Prefix.trim().replace(/^\/+|\/+$/gu, "")}`
     return `${settings.githubOwner}/${settings.githubRepo}#${settings.githubBranch || "main"}`
+  }
+
+  /** Object storage derives V4 keys from its own data key, so the user's passphrase can change later. */
+  private async passphraseFor(github: V4RemoteClient, settings: FastSync["settings"]): Promise<string> {
+    return github.v4Passphrase ? github.v4Passphrase() : settings.encryptionPassphrase
   }
 
   private async loadConfiguredRemoteConfig(github = this.plugin.githubClient, repoId = this.repoId()): Promise<{ remoteConfig: V4RemoteConfig; config: V4RemoteConfig } | null> {
@@ -2482,7 +2490,10 @@ export class V4PluginRuntime {
     const loaded = await this.loadConfiguredRemoteConfig(github, repoId)
     if (loaded) return { config: loaded.config, source: "observed-remote" }
     const mode = settings.encryptionMode
-    return { config: selectV4RuntimeConfig(null, mode, repoId), source: "speculative-empty" }
+    const config = selectV4RuntimeConfig(null, mode, repoId)
+    // The derived passphrase is a random 256-bit key, so stretching it again would only cost time.
+    if (github?.v4Passphrase && config.kdfParams) config.kdfParams = { ...config.kdfParams, iterations: 1 }
+    return { config, source: "speculative-empty" }
   }
 
   private async loadIndex(config: V4RemoteConfig, deviceId = this.plugin.settings.vault, root = V4_INDEX_ROOT): Promise<V4LocalIndex> {
@@ -2491,7 +2502,13 @@ export class V4PluginRuntime {
     if (loaded.repoId === config.repoId && loaded.deviceId === deviceId
       && loaded.mode === config.mode && loaded.pathLayout === pathLayout) return loaded
     if (root !== V4_INDEX_ROOT) throw new V4ReencryptionSyncFencedError()
-    return createEmptyV4LocalIndex({ repoId: config.repoId, deviceId: deviceId || "defaultVault", mode: config.mode, pathLayout })
+    return this.emptyIndex(config, deviceId)
+  }
+
+  private emptyIndex(config: V4RemoteConfig, deviceId: string): V4LocalIndex {
+    return createEmptyV4LocalIndex({
+      repoId: config.repoId, deviceId: deviceId || "defaultVault", mode: config.mode, pathLayout: config.pathLayout ?? expectedV4PathLayout(config.mode),
+    })
   }
 
   private async saveIndex(index: V4LocalIndex, previousShardHashes: Record<string, string> = {}, root = V4_INDEX_ROOT): Promise<void> {
@@ -2501,7 +2518,7 @@ export class V4PluginRuntime {
   /** A persisted route is never a bare path override. Pin the live owner
    * and authenticate every attempt. Never fall back to the historical Source. */
   private async resolveInstalledSyncIndexRoot(input: {
-    settings: FastSync["settings"]; github: GitHubClient; config: V4RemoteConfig; keyring: V4Keyring | undefined
+    settings: FastSync["settings"]; github: V4RemoteClient; config: V4RemoteConfig; keyring: V4Keyring | undefined
     credentialGeneration: number; operation: V4SyncRequest["operation"]
     settingsSaveCandidate?: FastSync["settings"]
     diagnostic?: true
@@ -2596,7 +2613,7 @@ export class V4PluginRuntime {
   /** Pending ordinary WAL replay is a local write too. Before replay, prove
    * the current authenticated Destination is still on the known lineage.
    * The session independently repeats the stronger content/tree checks. */
-  private async assertActiveDestinationRecoveryHead(github: GitHubClient, config: V4RemoteConfig, keyring: V4Keyring, index: V4LocalIndex, signal: AbortSignal): Promise<string> {
+  private async assertActiveDestinationRecoveryHead(github: V4RemoteClient, config: V4RemoteConfig, keyring: V4Keyring, index: V4LocalIndex, signal: AbortSignal): Promise<string> {
     try {
       const ref = await github.getGitRefOrNull()
       if (!ref) throw new V4ReencryptionSyncFencedError()
@@ -2874,7 +2891,7 @@ export class V4PluginRuntime {
           if (configSelection.source === "speculative-empty") {
             await assertV4SpeculativeConfigStillAbsent(github, config.repoId)
           }
-          const passphrase = settings.encryptionPassphrase
+          const passphrase = settings.encryptionPassphrase && await this.passphraseFor(github, settings)
           const authenticationConfig = discovered.mode === "encrypted" ? discovered : config.mode === "encrypted" ? config : null
           if (authenticationConfig && !passphrase) throw new Error("Encryption passphrase is required.")
           const keyring = authenticationConfig
@@ -2886,7 +2903,11 @@ export class V4PluginRuntime {
           if (indexRoot !== V4_INDEX_ROOT && configSelection.source !== "observed-remote") throw new V4ReencryptionSyncFencedError()
           if (request.trigger === "startup") this.plugin.enableWatch()
           this.reencryptionSyncFenced = false
-          const index = await this.loadIndex(config, settings.vault, indexRoot)
+          let index = await this.loadIndex(config, settings.vault, indexRoot)
+          // Without this, a recreated or replaced storage repository would look like mass deletion.
+          if (index.remoteCommitSha && github.ownsCommit && !await github.ownsCommit(index.remoteCommitSha)) {
+            index = this.emptyIndex(config, settings.vault)
+          }
           const previousShardHashes = { ...index.shardHashes }
           const recoveryNamespace = (await sha256Hex(utf8ToBytes(config.repoId))).slice(0, 32)
           const recoveryRoot = `${V4_RECOVERY_ROOT}/${recoveryNamespace}`

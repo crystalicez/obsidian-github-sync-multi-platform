@@ -11,6 +11,8 @@ export interface RepositoryKeys {
   repoId: string
   contentKey: Uint8Array
   indexKey: Uint8Array
+  /** Secret for the sync layer above. Independent of the passphrase, so changing that keeps working. */
+  syncKey: Uint8Array
 }
 
 interface RepositoryConfig {
@@ -71,7 +73,7 @@ async function subkeys(repoId: string, dataKey: Uint8Array): Promise<RepositoryK
   const derive = async (purpose: string): Promise<Uint8Array> => new Uint8Array(await crypto.subtle.deriveBits({
     name: "HKDF", hash: "SHA-256", salt: utf8ToBytes(repoId) as any, info: utf8ToBytes(`object-store:${purpose}`) as any,
   }, material, 256))
-  return { repoId, contentKey: await derive("content"), indexKey: await derive("index") }
+  return { repoId, contentKey: await derive("content"), indexKey: await derive("index"), syncKey: await derive("sync") }
 }
 
 async function readConfig(store: ObjectStore): Promise<{ number: number; config: RepositoryConfig }> {

@@ -62,6 +62,13 @@ export type { V4PullBinding, V4PushBinding, V4ResolvedBatch, V4StagedWriteBindin
 export interface V4SessionGithub extends V4GitTreeGithub {
   getFileBytes(path: string, ref?: string): Promise<{ bytes: Uint8Array; sha: string } | null>
   getTreeAt?(treeSha: string, recursive?: boolean): Promise<GitHubTree>
+  /**
+   * Set by remotes whose whole history is authenticated and linear, and may be cleaned up. Throws
+   * unless the tip continues from the base. Replaces the walk that detects foreign Git commits.
+   */
+  verifyAuthenticatedAdvance?(baseSha: string | undefined, tipSha: string): Promise<void>
+  /** Optional hint that these files will be read next. */
+  prefetchFiles?(paths: readonly string[], commitSha: string): Promise<void>
 }
 
 export function sameV4ActiveDestinationConfig(actual: V4RemoteConfig, expected: V4RemoteConfig): boolean {
@@ -157,6 +164,8 @@ export class V4PublishedLocalApplyError extends Error {
     this.name = "V4PublishedLocalApplyError"
   }
 }
+
+const PREFETCH_PULLS = 64
 
 type V4PathTopology = {
   directoryCasing: Map<string, string>
@@ -447,7 +456,11 @@ export class V4SyncSession {
     }
     const metadataRemoteRecords = (remote?.records ?? []).map(record => ({ ...record, partPaths: record.partPaths ? [...record.partPaths] : undefined }))
     let externalReconciled = false
-    if (remote && remote.commitSha !== this.input.index.remoteCommitSha) {
+    const authenticatedHistory = !!this.input.github.verifyAuthenticatedAdvance
+    if (remote && authenticatedHistory && options.operation === "normal" && remote.commitSha !== baseCommitSha) {
+      await this.input.github.verifyAuthenticatedAdvance!(baseCommitSha, remote.commitSha)
+    }
+    if (remote && !authenticatedHistory && remote.commitSha !== this.input.index.remoteCommitSha) {
       const tip = await this.input.github.getGitCommit(remote.commitSha)
       let commit = tip
       let head = remote.head
@@ -797,13 +810,13 @@ export class V4SyncSession {
         remoteBytes = await this.readRecord(remoteRecord!, remoteCommitSha)
         const baseBytes = remoteRecord!.remoteVersion === baseRecord!.remoteVersion
           ? remoteBytes
-          : await this.readRecord(baseRecord!, baseCommitSha)
+          : await this.readMergeBase(baseRecord!, baseCommitSha)
         resolution = resolveV4Conflict({
           policy: this.input.conflictPolicy,
           path: conflict.path,
           localMtime: conflict.local?.mtime ?? 0,
           remoteMtime: conflict.remote?.mtime ?? 0,
-          baseBytes,
+          ...(baseBytes === undefined ? {} : { baseBytes }),
           localBytes,
           remoteBytes,
         })
@@ -1763,7 +1776,10 @@ export class V4SyncSession {
         pullCompletionIds.add(writeId)
       }
     }
-    for (const binding of batch.pulls) await addPull(binding)
+    for (const [index, binding] of batch.pulls.entries()) {
+      if (index % PREFETCH_PULLS === 0) await this.prefetchPulls(batch.pulls.slice(index, index + PREFETCH_PULLS))
+      await addPull(binding)
+    }
 
     for (const binding of batch.stagedWrites) {
       if (this.ephemeralStages.has(binding.stage.stageId)) throw new V4BoundedIoUnavailableError("bounded-append", binding.change.path)
@@ -1852,6 +1868,13 @@ export class V4SyncSession {
       await checkStable()
     }
     return { payload: { mutations, completedMutationIds: [] }, pullCompletionIds }
+  }
+
+  private async prefetchPulls(pulls: readonly V4PullBinding[]): Promise<void> {
+    const commitSha = pulls.find(binding => binding.remoteCommitSha)?.remoteCommitSha
+    if (!this.input.github.prefetchFiles || !commitSha) return
+    const paths = pulls.flatMap(binding => binding.remoteRecord && !binding.stage ? recordPaths(binding.remoteRecord) : [])
+    await this.input.github.prefetchFiles([...new Set(paths)], commitSha)
   }
 
   private pullPrecondition(
@@ -2080,6 +2103,16 @@ export class V4SyncSession {
   private async readRecord(record: V4IndexFileRecord, remoteCommitSha?: string): Promise<Uint8Array> {
     this.assertSyncFileSize("download", record.path, record.size)
     return this.codec.read(record, path => this.readRemoteRecordObject(path, record, remoteCommitSha), this.input.signal)
+  }
+
+  /** Undefined when expired history no longer has the base; the conflict is then kept as a copy. */
+  private async readMergeBase(record: V4IndexFileRecord, commitSha?: string): Promise<Uint8Array | undefined> {
+    try {
+      return await this.readRecord(record, commitSha)
+    } catch (error) {
+      if (this.input.github.verifyAuthenticatedAdvance && error instanceof V4RemoteObjectMissingError) return undefined
+      throw error
+    }
   }
 
   private changeBetween(before?: V4LogicalFile, after?: V4LogicalFile): V4PlannedChange | null {

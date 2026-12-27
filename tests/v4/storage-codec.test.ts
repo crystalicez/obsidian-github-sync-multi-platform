@@ -224,6 +224,19 @@ test("v4 source-built pack preserves version-1 archive and existing read compati
 });
 
 
+test("an empty file in a pack is readable, and an absent one is still an error", async () => {
+  const { sha256Hex } = await import("../../src/lib/bytes");
+  const { createV4WholeBufferContentSource } = await import("../../src/lib/v4/content-source");
+  const keys = await deriveV4Keyring({ passphrase: "pass", repoId: "o/r#main", salt: bytes("salt"), iterations: 10 });
+  const codec = new V4StorageCodec({ mode: "encrypted", pathLayout: "opaque-stable-v1", keyring: keys });
+  const empty = new Uint8Array();
+  const packed = await codec.preparePackFromSources("empty-pack", [{
+    logicalPath: "empty.md", fileId: "empty-file", source: createV4WholeBufferContentSource(empty), expectedHash: await sha256Hex(empty), version: "v1", mtime: 3,
+  }]);
+  assert.deepEqual(await codec.read(packed.records[0]!, async () => packed.file.bytes), empty);
+  await assert.rejects(codec.read({ ...packed.records[0]!, fileId: "absent" }, async () => packed.file.bytes), /pack entry is missing/u);
+});
+
 test("v4 streamed sink size mismatch identifies the remote object without requiring a logical path", async () => {
   const codec = new V4StorageCodec({ mode: "plaintext", pathLayout: "plaintext-v1" });
   const record = {
