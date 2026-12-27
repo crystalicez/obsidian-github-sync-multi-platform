@@ -143,8 +143,7 @@ function renderComparison(container: HTMLElement, sections: V4ReviewSection[] | 
     if (lines.length <= after + before + 1) show(lines, "github-sync-conflict__context")
     else show([...lines.slice(0, after), "…", ...lines.slice(lines.length - before)], "github-sync-conflict__context")
   })
-  for (const [cls, label] of [["github-sync-conflict__local", "This device"], ["github-sync-conflict__remote", remoteTitle]] as const) {
-    const hidden = used.get(cls)?.hidden ?? 0
-    if (hidden > 0) notes.createDiv({ text: `Shortened. ${label}: ${hidden.toLocaleString()} more changed ${hidden === 1 ? "line" : "lines"}.` })
-  }
+  const hidden = ([["github-sync-conflict__local", "on this device"], ["github-sync-conflict__remote", `in ${remoteName}`]] as const)
+    .flatMap(([cls, place]) => used.get(cls)?.hidden ? [`${used.get(cls)!.hidden.toLocaleString()} ${place}`] : [])
+  if (hidden.length > 0) notes.setText(`Shortened. More changed lines: ${hidden.join(", ")}.`)
 }

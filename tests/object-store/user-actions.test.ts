@@ -100,13 +100,13 @@ test("a long difference still shows both versions and says that it is shortened"
   const modal = lastModal()
   assert.match(modal.contentEl.findByClass("github-sync-conflict__local").flattenText(), /^This device device line 0\n/u)
   assert.match(modal.contentEl.findByClass("github-sync-conflict__remote").flattenText(), /^Storage storage line 0\n/u)
-  assert.match(modal.contentEl.flattenText(), /Shortened\. This device: 600 more changed lines\. Shortened\. Storage: 600 more changed lines\./u)
+  assert.match(modal.contentEl.flattenText(), /Shortened\. More changed lines: 600 on this device, 600 in storage\./u)
   modal.close()
   await running
   b.write("long.md", "x".repeat(200_000))
   const next = b.sync()
   await until(() => lastModal() !== modal && lastModal().contentEl.findByClass("github-sync-conflict__remote"))
-  assert.match(lastModal().contentEl.flattenText(), /Shortened\. This device: 1 more changed line\./u)
+  assert.match(lastModal().contentEl.flattenText(), /Shortened\. More changed lines: 1 on this device, 600 in storage\./u)
   assert.ok(lastModal().contentEl.flattenText().length < 100_000, "one endless line does not fill the dialog")
   lastModal().close()
   await next

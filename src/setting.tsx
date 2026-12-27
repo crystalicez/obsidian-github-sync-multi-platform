@@ -273,7 +273,7 @@ export class SettingTab extends PluginSettingTab {
     field("Region", "Keep auto unless your provider requires a specific region.", "s3Region", "auto")
 
     const inputs: HTMLInputElement[] = []
-    const passphrase = new Setting(set).setName("Encryption passphrase")
+    const passphrase = new Setting(set).setName("Encryption passphrase").setClass("github-sync-settings-passphrase")
     let showButton: ButtonComponent | undefined
     const show = (shown: boolean): void => {
       this.passphraseShown = shown
@@ -310,6 +310,7 @@ export class SettingTab extends PluginSettingTab {
     }
     new Setting(set)
       .setName("Repeat passphrase")
+      .setClass("github-sync-settings-passphrase")
       .setDesc("Needed only for a new vault. Leave it as it is to join an existing one.")
       .addText(text => {
         inputs.push(text.inputEl)
