@@ -70,6 +70,8 @@ export interface DeviceOptions {
   /** Syncs with this GitHub client instead of object storage. */
   github?: object
   encryptionMode?: "plaintext" | "encrypted"
+  /** What Obsidian keeps for this vault outside the vault folder; unavailable without it. */
+  localStorage?: Map<string, unknown>
 }
 
 /** One device: the real plugin runtime over a real S3 client, with only Obsidian itself faked. */
@@ -106,7 +108,11 @@ export class Device {
         abortChangePercent: 0, vault: this.name, consoleLoggingEnabled: false,
       },
       manifest: { id: "object-store-test" },
-      app: { vault, fileManager: { trashFile: async (file: TFile) => vault.delete(file.path) } },
+      app: {
+        vault, fileManager: { trashFile: async (file: TFile) => vault.delete(file.path) },
+        loadLocalStorage: (key: string) => this.options.localStorage!.get(key),
+        saveLocalStorage: (key: string, value: unknown) => { this.options.localStorage!.set(key, value) },
+      },
       githubClient: this.options.github ?? this.remote, isWatchEnabled: true, isSyncInProgress: false, ignoredFiles: ignored,
       addIgnoredFile: (path: string) => { ignored.add(path) }, removeIgnoredFile: (path: string) => { ignored.delete(path) }, enableWatch() {}, disableWatch() {},
     }

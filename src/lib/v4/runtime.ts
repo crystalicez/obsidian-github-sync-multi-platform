@@ -23,6 +23,7 @@ import { assertV4ActiveDestinationBaseline, sameV4ActiveDestinationConfig, asser
 import type { V4ConflictResolution } from "./conflicts"
 import { V4SyncCoordinator, type V4CoordinatorExecutionResult, type V4QueuedChange, type V4SyncRequest, type V4SyncRetry } from "./sync-coordinator"
 import { V4DecisionRequiredError } from "./decision-required"
+import { readDeviceValue, writeDeviceValue } from "./device-storage"
 import { V4GitMutationOutcomeUnknownError } from "./git-mutation-policy"
 import { resolveV4RateLimitDelay } from "./transport-policy"
 import { V4_SYNC_PAUSED_GUIDANCE, V4_SYNC_RETRY_GUIDANCE } from "./status"
@@ -85,6 +86,8 @@ const V4_INDEX_ROOT = V4_RUNTIME_INDEX_ROOT
 const V4_STAGE_ROOT = "github-sync-v4-stage"
 const V4_RECOVERY_ROOT = "github-sync-v4-recovery"
 const fallbackStores = new WeakMap<object, Map<string, string>>()
+/** The public repository that the user agreed to use without encryption. */
+const PUBLIC_REPOSITORY_KEY = "github-sync-accepted-public-repository"
 
 
 type V4RuntimeConfigSource = "observed-remote" | "speculative-empty"
@@ -291,6 +294,8 @@ export class V4PluginRuntime {
   private fullScanNeeded = true
   /** Already explained since the last completed sync, so automatic retries stay quiet. */
   private readonly shownFailures = new Set<string>()
+  /** Checked in this session: private, or public with the user's consent. */
+  private repositoryChecked: string | undefined
   private readonly keyringCache = new V4KeyringCache()
   private credentialGeneration = 0
   private debounceRunActive = false
@@ -2931,6 +2936,7 @@ export class V4PluginRuntime {
       if (!github) throw new V4DecisionRequiredError("The connection is not configured. Complete it in Settings.")
       ;(github as unknown as { setV4AbortSignal?(signal?: AbortSignal): void }).setV4AbortSignal?.(signal)
       throwIfV4Aborted(signal)
+      if (request.operation !== "forcePull") await this.confirmPublicRepository(github, settings, signal)
       let lastError: unknown
       let progressAttempt = 0
       const runState: V4SyncRunState = { runId: toBase64Url(randomBytes(12)), conflictCopies: new Map(), conflictCopyStages: new Map() }
@@ -3241,6 +3247,46 @@ export class V4PluginRuntime {
         if (this.coordinator.pendingCount > 0 && this.progressStore.snapshot.lifecycle !== "failed") this.beginWaitingRun()
       }
     }
+  }
+
+  /** Without encryption, everyone can read a public repository, including older versions of the notes. */
+  private async confirmPublicRepository(github: V4RemoteClient, settings: FastSync["settings"], signal: AbortSignal): Promise<void> {
+    const repository = `${settings.githubOwner}/${settings.githubRepo}`
+    if (settings.storageProvider === "s3" || settings.encryptionMode !== "plaintext" || !github.isPublicRepository
+      || this.repositoryChecked === repository) return
+    if (readDeviceValue(this.plugin.app, PUBLIC_REPOSITORY_KEY) !== repository && await github.isPublicRepository()) {
+      if (!await this.askPublicRepository(repository, signal)) {
+        throwIfV4Aborted(signal)
+        throw new V4DecisionRequiredError(`${repository} is public and encryption is off, so this sync sent nothing. Use a private repository or turn on encryption in Settings.`)
+      }
+      writeDeviceValue(this.plugin.app, PUBLIC_REPOSITORY_KEY, repository)
+    }
+    this.repositoryChecked = repository
+  }
+
+  private askPublicRepository(repository: string, signal: AbortSignal): Promise<boolean> {
+    return new Promise(resolve => {
+      const modal = new Modal(this.plugin.app)
+      const cancel = () => modal.close()
+      let accepted = false
+      modal.onClose = () => {
+        signal.removeEventListener("abort", cancel)
+        resolve(accepted)
+      }
+      signal.addEventListener("abort", cancel, { once: true })
+      modal.titleEl.setText("This repository is public")
+      modal.contentEl.createEl("p", { text: `Encryption is off. Anyone on the internet can read the notes you sync to ${repository}, and older versions stay readable after you delete a note.` })
+      modal.contentEl.createEl("p", { text: "This sync sends nothing until you decide. To keep your notes private, cancel, then use a private repository or turn on encryption." })
+      const buttons = modal.contentEl.createDiv()
+      buttons.createEl("button", { text: "Cancel" }).onclick = cancel
+      const confirm = buttons.createEl("button", { text: "Publish my notes" })
+      confirm.addClass("mod-warning")
+      confirm.onclick = () => {
+        accepted = true
+        modal.close()
+      }
+      modal.open()
+    })
   }
 
   private askUserToReviewPublishedMerge(error: V4PublishedLocalApplyError, safeMessage: string): void {

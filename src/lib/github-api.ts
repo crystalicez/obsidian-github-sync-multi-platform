@@ -403,6 +403,13 @@ export class GitHubClient {
     return { id, fullName };
   }
 
+  /** Only an explicit `private: true` counts as private. */
+  async isPublicRepository(): Promise<boolean> {
+    const response = await this.request({ url: this.baseUrl, method: "GET", headers: this.headers, throw: false });
+    if (response.status !== 200) throw this.gitHttpError("Failed to read GitHub repository visibility", response.status);
+    return (response.json as { private?: unknown } | null)?.private !== true;
+  }
+
   /** Read the actual GitHub default branch; a re-encryption destination may never target it. */
   async getRepositoryDefaultBranch(): Promise<string> {
     const response = await this.request({

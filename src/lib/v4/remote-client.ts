@@ -16,6 +16,8 @@ export interface V4RemoteClient extends V4SessionGithub, V4HistoryGithub {
   setV4AbortSignal(signal?: AbortSignal): void
   /** Re-encryption only, which is a GitHub feature. */
   getRepositoryIdentity(): Promise<GitHubRepositoryIdentity>
+  /** GitHub only: anyone can read what is stored without encryption. */
+  isPublicRepository?(): Promise<boolean>
   /** Replaces the user's passphrase as V4 key material. Creates the repository when it is missing. */
   v4Passphrase?(): Promise<string>
   /** False when the commit cannot be a sync base because it belongs to another or a recreated repository. */
