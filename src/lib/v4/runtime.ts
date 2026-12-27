@@ -50,7 +50,7 @@ import { createV4StagingStore, type V4StagingStore } from "./staging-store"
 import { V4ProgressStore, type V4SyncProgressSnapshot } from "./progress"
 import { createV4RunDiagnostics } from "./run-diagnostics"
 import type { V4TransportMetricsSnapshot } from "./transport-metrics"
-import { createV4RecoveryStore, discardV4RecoveryStages, markV4RecoveryIndexCommitted, recoverV4PendingState, V4RecoveryRequiredError } from "./recovery-store"
+import { createV4RecoveryStore, discardV4RecoveryStages, endUndecryptableV4Recovery, markV4RecoveryIndexCommitted, recoverV4PendingState, V4RecoveryRequiredError } from "./recovery-store"
 import { V4KeyringCache } from "./keyring-cache"
 import { pauseBackgroundThrottling } from "./background-throttling"
 import { boundedMap } from "./bounded-map"
@@ -2907,6 +2907,7 @@ export class V4PluginRuntime {
             currentPath: undefined,
             currentDirection: undefined,
           })
+          if (request.operation === "forcePush") await github.prepareForcePush?.()
           const configSelection = await this.remoteOrNewConfig(github, settings, repoId)
           if (activeRouteAtStart && configSelection.source !== "observed-remote") throw new V4ReencryptionSyncFencedError()
           const discovered = configSelection.config
@@ -2957,7 +2958,14 @@ export class V4PluginRuntime {
           })
           let pendingRecovery
           try {
-            pendingRecovery = await recoveryStore.load()
+            pendingRecovery = await recoveryStore.load().catch(async (error: unknown) => {
+              // The storage of the interrupted run was emptied or replaced. It had not changed any local file yet.
+              const header = error instanceof V4RecoveryRequiredError ? error.undecryptable : undefined
+              if (!header?.candidateCommitSha || !["publish-intent", "remote-verified"].includes(header.phase)
+                || !github.ownsCommit || await github.ownsCommit(header.candidateCommitSha)) throw error
+              await endUndecryptableV4Recovery(this.adapter, recoveryRoot, header)
+              return recoveryStore.load()
+            })
           } catch (error) {
             if (
               !(error instanceof V4RecoveryRequiredError)

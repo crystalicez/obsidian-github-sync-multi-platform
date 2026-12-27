@@ -75,6 +75,8 @@ export interface V4SessionGithub extends V4GitTreeGithub {
    */
   putContent?(source: V4ContentSource): Promise<{ sha: string; sha256: string; size: number }>
   readContent?(path: string, commitSha: string, local?: V4ContentSource): Promise<AsyncIterable<Uint8Array> | null>
+  /** During a Force Push: the stored content cannot be read any more. */
+  isContentLost?(path: string): boolean
 }
 
 export function sameV4ActiveDestinationConfig(actual: V4RemoteConfig, expected: V4RemoteConfig): boolean {
@@ -484,6 +486,10 @@ export class V4SyncSession {
       if (options.operation !== "forcePush") throw new Error("Remote storage mode differs. Force Push is required.")
     }
     const metadataRemoteRecords = (remote?.records ?? []).map(record => ({ ...record, partPaths: record.partPaths ? [...record.partPaths] : undefined }))
+    // Files with lost content count as absent, so that Force Push uploads or drops them.
+    if (remote && options.operation === "forcePush" && this.input.github.isContentLost) {
+      remote.records = remote.records.filter(record => !recordPaths(record).some(path => this.input.github.isContentLost!(path)))
+    }
     let externalReconciled = false
     let verifiedTipTree: GitHubTree | undefined
     const authenticatedHistory = !!this.input.github.verifyAuthenticatedAdvance

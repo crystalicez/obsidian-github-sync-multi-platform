@@ -199,7 +199,7 @@ test("a device many generations behind catches up without walking every head", (
   for (let index = 1; index <= 20; index++) await writer.commit({ puts: [text("a.md", `${index}`)] })
   const before = store.metrics.requests
   assert.equal(await behind.refresh(), true)
-  assert.equal(store.metrics.requests - before, 3 + 20) // next head + listing + newest head + unseen deltas
+  assert.equal(store.metrics.requests - before, 2 + 20) // listing + newest head + unseen deltas
   assert.deepEqual(await readText(behind), { "a.md": "20" })
 }))
 

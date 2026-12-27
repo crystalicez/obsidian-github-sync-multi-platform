@@ -20,4 +20,6 @@ export interface V4RemoteClient extends V4SessionGithub, V4HistoryGithub {
   v4Passphrase?(): Promise<string>
   /** False when the commit cannot be a sync base because it belongs to another or a recreated repository. */
   ownsCommit?(sha: string): Promise<boolean>
+  /** Checks what is stored before a Force Push builds on it; afterwards `isContentLost` can answer. */
+  prepareForcePush?(): Promise<void>
 }

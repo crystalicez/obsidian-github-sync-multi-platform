@@ -21,7 +21,8 @@ const VALID_PHASES = new Set<V4RecoveryPhase>([
 ])
 
 export class V4RecoveryRequiredError extends Error {
-  constructor(message = "V4 recovery state is unreadable and requires recovery.") {
+  /** `undecryptable` is an intact receipt that was written with another key. */
+  constructor(message = "V4 recovery state is unreadable and requires recovery.", readonly undecryptable?: V4RecoveryHeader) {
     super(message)
     this.name = "V4RecoveryRequiredError"
   }
@@ -202,7 +203,7 @@ export function createV4RecoveryStore(options: {
       return { header, payload }
     } catch (error) {
       if (error instanceof V4RecoveryRequiredError) throw error
-      throw new V4RecoveryRequiredError("V4 recovery payload cannot be decrypted.")
+      throw new V4RecoveryRequiredError("V4 recovery payload cannot be decrypted.", header)
     }
   }
 
@@ -254,6 +255,13 @@ export function createV4RecoveryStore(options: {
       return { header, payload: input.payload }
     },
   }
+}
+
+/** Ends a run whose storage, and with it the key of its receipt, is gone. Only valid while no local file was changed. */
+export async function endUndecryptableV4Recovery(adapter: V4LocalIndexAdapter, root: string, header: V4RecoveryHeader): Promise<void> {
+  const { integrity: _integrity, payloadCiphertext: _payload, ...kept } = header
+  const ended = { ...kept, phase: "index-committed" as const, generation: header.generation + 1 }
+  await adapter.write(slotPath(root, ended.generation % 2), JSON.stringify({ ...ended, integrity: await integrityFor(ended) }))
 }
 
 export interface V4RecoveryLocalApplyResult {

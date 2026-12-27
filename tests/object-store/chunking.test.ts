@@ -257,7 +257,7 @@ test("repacking loses to a commit made at the same time and refuses damaged data
 }))
 
 test("random edits, copies, cleanups and repacks on several devices keep every kept snapshot readable", () => withWorld(async ({ clock, open }) => {
-  let seed = 20261228
+  let seed = Number(process.env["SYNC_TEST_SEED"] ?? 20261228)
   const random = (limit: number): number => {
     seed = (Math.imul(seed, 1_103_515_245) + 12_345) & 0x7fffffff
     return Math.floor(seed / 0x80000000 * limit)
@@ -304,7 +304,8 @@ test("random edits, copies, cleanups and repacks on several devices keep every k
     }
     clock.time += random(12) * 60 * 60 * 1000
   }
-  assert.ok(repacks >= 3, `${repacks} repacks`)
+  // The default seed is known to repack often enough; others may not.
+  if (!process.env["SYNC_TEST_SEED"]) assert.ok(repacks >= 3, `${repacks} repacks`)
 }))
 
 test("the sync runtime streams a large edit, asks few questions and hides repacking from history", async () => {

@@ -1,8 +1,8 @@
 import { randomBytes, toHex, utf8ToBytes } from "../bytes"
 import { boundedMap } from "../v4/bounded-map"
-import { numberedKey, parseNumberedKey } from "./numbered"
-import { applySegment, CLEANUP_GRACE_MS, HEAD_FOLDER, OBJECT_FOLDER, type SnapshotRecord, type SnapshotRepository } from "./snapshot-repository"
-import type { ObjectStore } from "./types"
+import { HEAD_FOLDER, numberedKey, parseNumberedKey } from "./numbered"
+import { applySegment, CLEANUP_GRACE_MS, OBJECT_FOLDER, SnapshotDamagedError, type SnapshotRecord, type SnapshotRepository } from "./snapshot-repository"
+import { ObjectStoreHttpError, type ObjectStore } from "./types"
 
 const DAY = 24 * 60 * 60 * 1000
 const DELETE_CONCURRENCY = 6
@@ -37,11 +37,17 @@ export interface CleanupPlan {
 
 /**
  * Object timestamps come from the server, so "now" must too: a device clock that runs ahead would
- * otherwise expire history and uploads early.
+ * otherwise expire history and uploads early. Undefined when storage takes no new objects, for example
+ * because it is full.
  */
-async function serverNow(store: ObjectStore): Promise<number> {
+async function serverNow(store: ObjectStore): Promise<number | undefined> {
   const key = `clock/${toHex(randomBytes(16))}`
-  await store.put(key, utf8ToBytes("now"))
+  try {
+    await store.put(key, utf8ToBytes("now"))
+  } catch (error) {
+    if (error instanceof ObjectStoreHttpError) return undefined
+    throw error
+  }
   try {
     const time = (await store.list(key, 1)).find(entry => entry.key === key)?.lastModified
     if (time === undefined || !Number.isFinite(time)) throw new Error("Object store did not report a usable time.")
@@ -60,8 +66,10 @@ async function serverNow(store: ObjectStore): Promise<number> {
  */
 export async function planCleanup(store: ObjectStore, repository: SnapshotRepository, policy: RetentionPolicy): Promise<CleanupPlan> {
   if (!(policy.historyDays >= 1)) throw new RangeError("History must be kept for at least one day.")
-  const now = await serverNow(store)
+  const clock = await serverNow(store)
   const [headEntries, objects] = await Promise.all([store.list(`${HEAD_FOLDER}/`), store.list(`${OBJECT_FOLDER}/`)])
+  // The newest stored object is never younger than now, so using its time can only keep more.
+  const now = clock ?? [...headEntries, ...objects].reduce((latest, entry) => entry.lastModified > latest ? entry.lastModified : latest, 0)
   const heads = headEntries
     .map(entry => ({ generation: parseNumberedKey(HEAD_FOLDER, entry.key), size: entry.size, lastModified: entry.lastModified }))
     .sort((a, b) => b.generation - a.generation)
@@ -79,7 +87,10 @@ export async function planCleanup(store: ObjectStore, repository: SnapshotReposi
     if (!(replacedAt < cutoff)) oldest = heads[index]!.generation
   }
 
-  const live = await collectLive(repository, newest.generation, oldest)
+  const live = await collectLive(repository, newest.generation, oldest).catch((error: unknown) => {
+    if (!(error instanceof SnapshotDamagedError)) throw error
+    throw new Error(`Part of the kept history is missing or damaged, so it is unclear what can be removed. If other devices cannot sync, use Force Push first. Cleanup works again once that part is older than ${policy.historyDays} days.`)
+  })
   const candidates: Array<{ id: string; size: number; dead: number; current: number }> = []
   const plan: CleanupPlan = {
     newestGeneration: newest.generation, oldestRetainedGeneration: oldest,
@@ -99,8 +110,8 @@ export async function planCleanup(store: ObjectStore, repository: SnapshotReposi
       const dead = Math.max(0, object.size - total(chunks))
       plan.fragmentedBytes += dead
       const current = total(live.current.get(id))
-      // A pack that only history needs disappears with that history.
-      if (current > 0 && dead >= object.size * REPACK_DEAD_SHARE) candidates.push({ id, size: object.size, dead, current })
+      // A pack that only history needs disappears with that history. Full storage cannot take rewritten packs.
+      if (current > 0 && dead >= object.size * REPACK_DEAD_SHARE && clock !== undefined) candidates.push({ id, size: object.size, dead, current })
     } else if (/^[0-9a-f]{32}$/u.test(id) && object.lastModified < now - CLEANUP_GRACE_MS) {
       plan.objectKeys.push(object.key)
       plan.deletableBytes += object.size

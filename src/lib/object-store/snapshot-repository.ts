@@ -1,16 +1,16 @@
 import { randomBytes, sha256Hex, toHex, utf8ToBytes } from "../bytes"
 import { boundedMap } from "../v4/bounded-map"
 import { createV4WholeBufferContentSource, type V4ContentSource } from "../v4/content-source"
-import { decryptV4Payload, encryptV4Payload, V4_ENCRYPTED_PAYLOAD_OVERHEAD_BYTES } from "../v4/crypto"
+import { decryptV4Payload, encryptV4Payload, V4_ENCRYPTED_PAYLOAD_OVERHEAD_BYTES, type V4PayloadContext } from "../v4/crypto"
 import { normalizeV4VaultPath } from "../v4/paths"
 import { createV4IncrementalSha256 } from "../v4/incremental-hash"
 import { deriveChunkTable, MIN_CHUNK_BYTES, splitChunks } from "./chunker"
-import type { RepositoryKeys } from "./envelope"
-import { newestNumber, numberedKey } from "./numbered"
-import { ObjectStoreOutcomeUnknownError, type ObjectStore } from "./types"
+import { NewerStorageFormatError, readRepositoryId, type RepositoryKeys } from "./envelope"
+import { compress, decompress } from "./gzip"
+import { entryTag, HEAD_FOLDER, newestEntries, numberedKey, parseNumberedKey } from "./numbered"
+import { ObjectStoreOutcomeUnknownError, type ObjectListEntry, type ObjectStore } from "./types"
 
 const FORMAT_VERSION = 2
-export const HEAD_FOLDER = "heads"
 export const PACK_BYTES = 8 * 1024 * 1024
 export const MAX_DELTAS = 32
 const MAX_RECENT_COMMITS = 64
@@ -36,8 +36,13 @@ const HOUR = 60 * 60 * 1000
 export const CLEANUP_GRACE_MS = 24 * HOUR
 /** Uploaded content must be published within this time, or it could already have been cleaned up. */
 const MAX_PREPARED_AGE_MS = 6 * HOUR
-/** After this long a missing "next head" may have been cleaned up, so the heads must be listed. */
+/** After this long the next generation may have been published and cleaned up, so the heads must be listed. */
 const MAX_UNCONFIRMED_MS = 6 * HOUR
+/** A longer upload checks before publishing that storage still holds the same repository. */
+const MAX_UNCHECKED_PUBLISH_MS = 30_000
+const MAX_HEAD_BYTES = 64 * 1024
+/** Stands for commits whose ID was lost with their head. */
+const UNKNOWN_COMMIT = "0".repeat(32)
 
 /**
  * A byte range of one immutable pack holding one encrypted chunk. The encryption is bound to the chunk's
@@ -93,6 +98,13 @@ export interface SnapshotHead {
   message?: string
   /** Device clock, for display only. */
   createdAt?: number
+  /**
+   * Set once a repair had to leave something out. A device that was last synced with an older generation
+   * may still have it, and must compare its files without that base instead of deleting them.
+   */
+  origin?: number
+  /** The newest generation that replaced lost content. Devices then forget where they uploaded something earlier. */
+  repaired?: number
 }
 
 export interface PreparedCommit {
@@ -104,6 +116,10 @@ export interface PreparedCommit {
   /** When set, the commit must directly follow this one; nothing is rebased. */
   parent?: string | null
   message?: string
+  /** The commit replaces lost content; see `SnapshotHead.repaired`. */
+  repaired?: boolean
+  /** The commit leaves out lost content; see `SnapshotHead.origin`. */
+  incomplete?: boolean
 }
 
 export interface StoredCommit {
@@ -112,6 +128,10 @@ export interface StoredCommit {
   puts: ReadonlyArray<{ path: string; content: SnapshotContent }>
   deletes: readonly string[]
   message: string
+  /** The commit replaces lost content; see `SnapshotHead.repaired`. */
+  repaired?: boolean
+  /** The commit leaves out lost content; see `SnapshotHead.origin`. */
+  incomplete?: boolean
 }
 
 export interface SnapshotRepositoryOptions {
@@ -143,6 +163,21 @@ export class SnapshotGenerationMissingError extends Error {
   }
 }
 
+/** The storage folder no longer continues what this device saw: it was emptied, replaced or restored. */
+export class SnapshotStorageChangedError extends Error {
+  constructor(message = "Remote snapshot history diverged from this device.") {
+    super(message)
+    this.name = "SnapshotStorageChangedError"
+  }
+}
+
+export class SnapshotDamagedError extends Error {
+  constructor() {
+    super("Some data in storage is missing or damaged. Files on this device are safe. Use Force Push on the device with the newest files to repair storage.")
+    this.name = "SnapshotDamagedError"
+  }
+}
+
 const newId = (): string => toHex(randomBytes(16))
 export const OBJECT_FOLDER = "objects"
 const objectKey = (id: string): string => `${OBJECT_FOLDER}/${id}`
@@ -159,7 +194,7 @@ function assertRecord(record: SnapshotRecord): void {
       && isNonNegativeInteger(chunk.offset) && isNonNegativeInteger(chunk.length)
       && chunk.length > V4_ENCRYPTED_PAYLOAD_OVERHEAD_BYTES && chunk.offset + chunk.length <= PACK_BYTES)
     && record.chunks.reduce((sum, chunk) => sum + chunk.length - V4_ENCRYPTED_PAYLOAD_OVERHEAD_BYTES, 0) === record.size
-  if (!valid) throw new Error("Invalid snapshot record.")
+  if (!valid) throw new SnapshotDamagedError()
 }
 
 /**
@@ -179,45 +214,59 @@ export class SnapshotRepository {
   private readonly uploaded = new Map<string, { ref: ChunkRef; at: number }>()
   /** When this device last knew its head to be the newest one. */
   private confirmedAt: number | undefined
+  /** `entryTag` of the config and head objects that were last read or written. */
+  private configTag: string | undefined
+  private headTag: string | undefined
+  /** Generations up to this one are not continued: the next commit describes every file itself. */
+  private skipped: number
+  private skippedCommits: readonly string[] = []
+  /** Stored files that may be used again although no snapshot is loaded. */
+  private reusable: ReadonlyMap<string, SnapshotRecord> | undefined
+  /** Locations found to be lost, and found to be good, by `inspect`. */
+  private lost: ReadonlySet<string> = new Set()
+  private readonly sound = new Set<string>()
   private readonly concurrency: number
   private readonly now: () => number
 
   constructor(private readonly store: ObjectStore, private readonly keys: RepositoryKeys, options: SnapshotRepositoryOptions = {}) {
     this.concurrency = options.concurrency ?? 6
     this.now = options.now ?? (() => Date.now())
+    this.configTag = keys.configTag
+    this.skipped = keys.foreignHeads
   }
 
   get records(): ReadonlyMap<string, SnapshotRecord> { return this.files }
-  get generation(): number { return this.head?.generation ?? 0 }
+  get generation(): number { return this.head?.generation ?? this.skipped }
   get commitId(): string | null { return this.head?.commitId ?? null }
   get newestHead(): SnapshotHead | null { return this.head }
 
-  /** Returns false when nothing newer exists; that costs a single request. */
+  /**
+   * Returns false when nothing newer exists; that costs a single request. Throws SnapshotStorageChangedError
+   * when storage does not continue from what this device saw.
+   */
   async refresh(): Promise<boolean> {
     const known = this.head
     const startedAt = this.now()
-    const probed = known && this.within(this.confirmedAt, MAX_UNCONFIRMED_MS)
-      ? await this.store.get(numberedKey(HEAD_FOLDER, this.generation + 1))
-      : undefined
-    if (probed?.status === "missing") {
+    const newest = await newestEntries(this.store)
+    await this.assertSameRepository(newest.config)
+    const listed = newest.head ? parseNumberedKey(HEAD_FOLDER, newest.head.key) : 0
+    if (known && (listed < known.generation || (listed === known.generation && entryTag(newest.head!) !== this.headTag))) {
+      // Published by this device, listed late, or replaced by another history.
+      const current = await this.loadHead(known.generation).catch((error: unknown) => {
+        if (error instanceof SnapshotGenerationMissingError) return undefined
+        throw error
+      })
+      if (current?.commitId !== known.commitId) throw new SnapshotStorageChangedError()
+      if (listed < known.generation) return false
+      this.headTag = entryTag(newest.head!)
+    }
+    if (listed <= this.generation) {
       this.confirmedAt = startedAt
       return false
     }
-    const listed = await newestNumber(this.store, HEAD_FOLDER)
-    if (listed < this.generation) throw new Error("Remote snapshot head disappeared.")
-    // A stale listing after a successful probe is harmless: that head is used and the next call continues.
-    const generation = probed ? Math.max(listed, this.generation + 1) : listed
-    if (generation === this.generation) {
-      this.confirmedAt = startedAt
-      return false
-    }
-    const next = await (probed?.status === "found" && generation === this.generation + 1
-      ? this.decodeHead(probed.bytes, generation)
-      : this.loadHead(generation))
+    const next = await this.loadHead(listed)
     const distance = known ? next.generation - known.generation : 0
-    if (known && distance < next.recent.length && next.recent[distance] !== known.commitId) {
-      throw new Error("Remote snapshot history diverged from this device.")
-    }
+    if (known && distance < next.recent.length && next.recent[distance] !== known.commitId) throw new SnapshotStorageChangedError()
     const incremental = known !== null && next.base === known.base
       && known.deltas.every((id, index) => next.deltas[index] === id)
     const missing = incremental ? next.deltas.slice(known.deltas.length) : [...(next.base ? [next.base] : []), ...next.deltas]
@@ -225,14 +274,92 @@ export class SnapshotRepository {
     // Build aside so a failed read never leaves a half-applied snapshot.
     const files = incremental ? new Map(this.files) : new Map<string, SnapshotRecord>()
     for (const segment of segments) applySegment(files, segment)
+    if (known && next.repaired !== known.repaired) this.uploaded.clear()
     this.files = files
     this.head = next
+    this.headTag = entryTag(newest.head!)
     this.confirmedAt = startedAt
     return true
   }
 
+  /**
+   * For Force Push: reads the newest snapshot again and checks everything it needs, so that content that is
+   * missing or damaged is uploaded again instead of being referred to. Reads every pack once. When the
+   * index itself cannot be read, the repository then looks empty and the next commit does not build on it.
+   */
+  async inspect(): Promise<void> {
+    this.reset()
+    const { config, head } = await newestEntries(this.store)
+    await this.assertSameRepository(config)
+    try {
+      await this.refresh()
+    } catch (error) {
+      if (!(error instanceof SnapshotDamagedError)) throw error
+      const generation = parseNumberedKey(HEAD_FOLDER, head!.key)
+      this.startOver(generation, (await this.loadHead(generation).catch(() => null))?.recent ?? [])
+    }
+    const sizes = new Map((await this.store.list(`${OBJECT_FOLDER}/`)).map(entry => [entry.key.slice(OBJECT_FOLDER.length + 1), entry.size]))
+    const stored = (chunk: ChunkRef): boolean => (sizes.get(chunk.object) ?? 0) >= chunk.offset + chunk.length
+    const wanted = new Map<string, ChunkRef>()
+    // Also what an interrupted run uploaded, because the next commit may refer to it.
+    for (const { ref, at } of this.uploaded.values()) if (this.within(at, MAX_PREPARED_AGE_MS)) wanted.set(locationOf(ref), ref)
+    for (const record of this.files.values()) for (const chunk of record.chunks) wanted.set(locationOf(chunk), chunk)
+    const lost = new Set([...wanted].filter(([, chunk]) => !stored(chunk)).map(([location]) => location))
+    const unchecked = [...wanted].filter(([location]) => !lost.has(location) && !this.sound.has(location)).map(([, chunk]) => chunk)
+    const unlessDamaged = (chunks: readonly ChunkRef[]) => (error: unknown): undefined => {
+      if (!(error instanceof SnapshotDamagedError)) throw error
+      for (const chunk of chunks) lost.add(locationOf(chunk))
+    }
+    await boundedMap(groupRanges(unchecked), this.concurrency, async group => {
+      const sealed = await this.readGroup(group).catch(unlessDamaged(group.chunks))
+      if (sealed) await boundedMap(group.chunks, CRYPTO_CONCURRENCY, async (chunk, index) => {
+        if (await this.openChunk(chunk, sealed[index]!).catch(unlessDamaged([chunk]))) this.sound.add(locationOf(chunk))
+      })
+    })
+    this.lost = lost
+    for (const [hash, { ref }] of this.uploaded) if (lost.has(locationOf(ref))) this.uploaded.delete(hash)
+  }
+
+  /** Files of the newest snapshot that `inspect` found missing or damaged. */
+  get lostFiles(): SnapshotRecord[] { return [...this.files.values()].filter(record => record.chunks.some(chunk => this.lost.has(locationOf(chunk)))) }
+
+  /** Makes the repository look empty, as after an unreadable index. Content that is still good is not uploaded again. */
+  startOver(generation = this.generation, commits: readonly string[] = this.head?.recent ?? []): void {
+    this.reusable = this.files
+    this.skipped = generation
+    this.skippedCommits = commits
+    this.head = null
+    this.files = new Map()
+  }
+
+  /** Ends what `inspect` began. Unless a commit followed, the next refresh reads the snapshot as it is. */
+  endRepair(): void {
+    if (!this.head) this.reset()
+    this.sound.clear()
+  }
+
+  private reset(): void {
+    this.head = null
+    this.headTag = undefined
+    this.files = new Map()
+    this.skipped = this.keys.foreignHeads
+    this.skippedCommits = []
+    this.reusable = undefined
+    this.lost = new Set()
+    // Otherwise a commit could be placed below generations that this device no longer remembers.
+    this.confirmedAt = undefined
+  }
+
+  private async assertSameRepository(config: ObjectListEntry | undefined): Promise<void> {
+    if (config && entryTag(config) === this.configTag) return
+    if (!config || await readRepositoryId(this.store, config) !== this.keys.repoId) {
+      throw new SnapshotStorageChangedError("The storage folder was emptied or holds another vault now.")
+    }
+    this.configTag = entryTag(config)
+  }
+
   async loadHead(generation: number): Promise<SnapshotHead> {
-    const result = await this.store.get(numberedKey(HEAD_FOLDER, generation))
+    const result = await this.store.get(numberedKey(HEAD_FOLDER, generation), { maxBytes: MAX_HEAD_BYTES })
     if (result.status !== "found") throw new SnapshotGenerationMissingError()
     return this.decodeHead(result.bytes, generation)
   }
@@ -278,14 +405,15 @@ export class SnapshotRepository {
   /** Accepts content before its path is known. Uploads start as soon as a pack is full. */
   openWriter(): SnapshotWriter {
     // A snapshot that was the newest one within the last hours cannot expire before this writer does.
-    const known = this.within(this.confirmedAt, MAX_UNCONFIRMED_MS) ? this.chunkIndex(this.files) : undefined
+    const known = this.within(this.confirmedAt, MAX_UNCONFIRMED_MS) ? this.chunkIndex(this.reusable ?? this.files) : undefined
     return new SnapshotWriter(this.store, this.concurrency, this.now(), {
       table: () => this.chunkTable(),
       find: hash => {
         const recent = this.uploaded.get(hash)
         if (recent && this.within(recent.at, MAX_PREPARED_AGE_MS)) return recent.ref
         this.uploaded.delete(hash)
-        return known?.get(hash)
+        const ref = known?.get(hash)
+        return ref && !this.lost.has(locationOf(ref)) ? ref : undefined
       },
       seal: (bytes, hash) => encryptV4Payload(this.keys.contentKey, bytes, this.chunkContext(hash)),
       now: this.now,
@@ -335,9 +463,10 @@ export class SnapshotRepository {
 
   /**
    * A commit that must directly follow `parent`. Content must come from `writer` or from the parent
-   * snapshot itself; anything older could already have been cleaned up.
+   * snapshot itself; anything older could already have been cleaned up. `startedAt` is when the first
+   * upload of that content may have begun, if that was before the writer was opened.
    */
-  prepareStored(commit: StoredCommit, writer: SnapshotWriter): PreparedCommit {
+  prepareStored(commit: StoredCommit, writer: SnapshotWriter, startedAt = writer.startedAt): PreparedCommit {
     const puts = commit.puts.map(({ path, content }): SnapshotRecord => ({
       path: normalizeV4VaultPath(path), mtime: 0, sha256: content.sha256, size: content.size, chunks: content.chunks,
     }))
@@ -345,9 +474,11 @@ export class SnapshotRepository {
     const paths = [...puts.map(put => put.path), ...deletes]
     if (new Set(paths).size !== paths.length) throw new Error("A path may appear only once in a commit.")
     if (!COMMIT_ID.test(commit.commitId) || commit.message.length > MAX_MESSAGE_CHARS) throw new Error("Invalid snapshot commit.")
+    if (puts.some(put => put.chunks.some(chunk => this.lost.has(locationOf(chunk))))) throw new SnapshotDamagedError()
     return {
       commitId: commit.commitId, segment: { version: FORMAT_VERSION, puts, deletes }, baseVersions: new Map(),
-      uploads: started(writer.finish()), startedAt: writer.startedAt, parent: commit.parent, message: commit.message,
+      uploads: started(writer.finish()), startedAt: Math.min(startedAt, writer.startedAt), parent: commit.parent, message: commit.message,
+      ...(commit.repaired ? { repaired: true } : {}), ...(commit.incomplete ? { incomplete: true } : {}),
     }
   }
 
@@ -360,7 +491,7 @@ export class SnapshotRepository {
     let delta: string | undefined
     for (let attempt = 1; attempt <= MAX_PUBLISH_ATTEMPTS; attempt++) {
       // Without a recent confirmation the next generation may have existed and been cleaned up;
-      // creating it again would fork the history.
+      // creating it again would fork the history. Storage may also have been replaced.
       if (!this.within(this.confirmedAt, MAX_UNCONFIRMED_MS)) await this.refresh()
       const conflicts = [...commit.baseVersions].filter(([path, version]) => this.files.get(path)?.sha256 !== version).map(([path]) => path)
       if (conflicts.length > 0) {
@@ -373,7 +504,8 @@ export class SnapshotRepository {
       }
       const files = new Map(this.files)
       applySegment(files, commit.segment)
-      const compact = (this.head?.deltas.length ?? 0) >= MAX_DELTAS
+      const startsOver = !this.head && this.skipped > 0
+      const compact = startsOver || (this.head?.deltas.length ?? 0) >= MAX_DELTAS
       let segment: string
       if (compact) {
         const [id] = await Promise.all([this.writeSegment({ version: FORMAT_VERSION, puts: [...files.values()], deletes: [] }), commit.uploads])
@@ -382,23 +514,32 @@ export class SnapshotRepository {
         const [id] = await Promise.all([delta ?? this.writeSegment(commit.segment), commit.uploads])
         segment = delta = id
       }
+      if (!this.within(this.confirmedAt, MAX_UNCHECKED_PUBLISH_MS) && await this.refresh()) continue
+      const generation = this.generation + 1
+      const recent = [commit.commitId, ...(this.head?.recent ?? this.skippedCommits)]
+      while (recent.length < generation && recent.length < MAX_RECENT_COMMITS) recent.push(UNKNOWN_COMMIT)
+      const origin = startsOver || commit.incomplete ? generation : this.head?.origin
+      const repaired = startsOver || commit.repaired ? generation : this.head?.repaired
       const next: SnapshotHead = {
         version: FORMAT_VERSION,
-        generation: this.generation + 1,
+        generation,
         commitId: commit.commitId,
         base: compact ? segment : this.head?.base ?? null,
         deltas: compact ? [] : [...(this.head?.deltas ?? []), segment],
-        recent: [commit.commitId, ...(this.head?.recent ?? [])].slice(0, MAX_RECENT_COMMITS),
+        recent: recent.slice(0, MAX_RECENT_COMMITS),
+        ...(origin === undefined ? {} : { origin }), ...(repaired === undefined ? {} : { repaired }),
         ...(commit.message === undefined ? {} : { message: commit.message, createdAt: this.now() }),
       }
-      const bytes = await encryptV4Payload(this.keys.indexKey, utf8ToBytes(JSON.stringify(next)), this.headContext(next.generation))
+      const bytes = await this.sealIndex(next, this.headContext(next.generation))
       if (!this.within(commit.startedAt, MAX_PREPARED_AGE_MS)) throw new Error("Prepared changes are too old to publish; prepare them again.")
-      if (!this.within(this.confirmedAt, MAX_UNCONFIRMED_MS)) continue
       const startedAt = this.now()
       try {
-        if (await this.store.create(numberedKey(HEAD_FOLDER, next.generation), bytes) === "created") {
+        let tag: string | undefined
+        if (await this.store.create(numberedKey(HEAD_FOLDER, next.generation), bytes, etag => { tag = etag }) === "created") {
           this.files = files
           this.head = next
+          this.headTag = tag
+          this.reusable = undefined
           this.confirmedAt = startedAt
           return
         }
@@ -518,13 +659,13 @@ export class SnapshotRepository {
   /** The still encrypted chunks of one range. */
   private async readGroup(group: RangeGroup): Promise<Uint8Array[]> {
     const result = await this.store.get(objectKey(group.object), { range: { offset: group.start, length: group.end - group.start } })
-    if (result.status !== "found") throw new Error("Snapshot content object is missing.")
+    if (result.status !== "found") throw new SnapshotDamagedError()
     return group.chunks.map(chunk => result.bytes.subarray(chunk.offset - group.start, chunk.offset - group.start + chunk.length))
   }
 
   private async openChunk(chunk: ChunkRef, sealed: Uint8Array): Promise<Uint8Array> {
-    const bytes = await decryptV4Payload(this.keys.contentKey, sealed, this.chunkContext(chunk.hash))
-    if (await sha256Hex(bytes) !== chunk.hash) throw new Error("Snapshot chunk hash mismatch.")
+    const bytes = await decryptV4Payload(this.keys.contentKey, sealed, this.chunkContext(chunk.hash)).catch(() => undefined)
+    if (!bytes || await sha256Hex(bytes) !== chunk.hash) throw new SnapshotDamagedError()
     return bytes
   }
 
@@ -542,32 +683,44 @@ export class SnapshotRepository {
 
   private async writeSegment(segment: SnapshotSegment): Promise<string> {
     const id = newId()
-    await this.store.put(objectKey(id), await encryptV4Payload(this.keys.indexKey, utf8ToBytes(JSON.stringify(segment)), this.segmentContext(id)))
+    await this.store.put(objectKey(id), await this.sealIndex(segment, this.segmentContext(id)))
     return id
+  }
+
+  private async sealIndex(value: SnapshotSegment | SnapshotHead, context: V4PayloadContext): Promise<Uint8Array> {
+    const json = utf8ToBytes(JSON.stringify(value))
+    return encryptV4Payload(this.keys.indexKey, this.keys.compressIndex ? await compress(json) : json, context)
+  }
+
+  /** Anything that this repository did not write itself fails here, before its content is used. */
+  private async openIndex(sealed: Uint8Array, context: V4PayloadContext): Promise<{ version?: unknown } | null> {
+    const plaintext = await decryptV4Payload(this.keys.indexKey, sealed, context).catch(() => { throw new SnapshotDamagedError() })
+    const value = JSON.parse(new TextDecoder().decode(await decompress(plaintext))) as { version?: unknown } | null
+    if (typeof value?.version === "number" && value.version > FORMAT_VERSION) throw new NewerStorageFormatError()
+    return value
   }
 
   private async readSegment(id: string): Promise<SnapshotSegment> {
     const result = await this.store.get(objectKey(id))
-    if (result.status !== "found") throw new Error("Snapshot index segment is missing.")
-    const plaintext = await decryptV4Payload(this.keys.indexKey, result.bytes, this.segmentContext(id))
-    const segment = JSON.parse(new TextDecoder().decode(plaintext)) as SnapshotSegment
+    if (result.status !== "found") throw new SnapshotDamagedError()
+    const segment = await this.openIndex(result.bytes, this.segmentContext(id)) as SnapshotSegment
     if (segment?.version !== FORMAT_VERSION || !Array.isArray(segment.puts) || !Array.isArray(segment.deletes)
-      || !segment.deletes.every(path => typeof path === "string")) throw new Error("Invalid snapshot index segment.")
+      || !segment.deletes.every(path => typeof path === "string")) throw new SnapshotDamagedError()
     segment.puts.forEach(assertRecord)
     return segment
   }
 
   private async decodeHead(bytes: Uint8Array, generation: number): Promise<SnapshotHead> {
-    const plaintext = await decryptV4Payload(this.keys.indexKey, bytes, this.headContext(generation))
-    const head = JSON.parse(new TextDecoder().decode(plaintext)) as SnapshotHead
+    const head = await this.openIndex(bytes, this.headContext(generation)) as SnapshotHead
     const ids = (value: unknown, maximum: number, pattern = ID): boolean => Array.isArray(value) && value.length <= maximum
       && value.every(id => typeof id === "string" && pattern.test(id))
     if (head?.version !== FORMAT_VERSION || head.generation !== generation || !ids([head.commitId], 1, COMMIT_ID)
       || !(head.base === null || ids([head.base], 1)) || !ids(head.deltas, MAX_DELTAS) || !ids(head.recent, MAX_RECENT_COMMITS, COMMIT_ID)
       || head.recent[0] !== head.commitId || head.recent.length !== Math.min(generation, MAX_RECENT_COMMITS)
       || !(head.message === undefined || (typeof head.message === "string" && head.message.length <= MAX_MESSAGE_CHARS))
-      || !(head.createdAt === undefined || Number.isFinite(head.createdAt))) {
-      throw new Error("Invalid snapshot head.")
+      || !(head.createdAt === undefined || Number.isFinite(head.createdAt))
+      || ![head.origin, head.repaired].every(value => value === undefined || (isNonNegativeInteger(value) && value <= generation))) {
+      throw new SnapshotDamagedError()
     }
     return head
   }
@@ -704,6 +857,8 @@ export class SnapshotWriter {
   private pack = newPack()
   private readonly placed = new Map<string, ChunkRef>()
   private readonly uploads: UploadPool
+  /** Encrypted content that was or is being uploaded. */
+  sentBytes = 0
 
   constructor(store: ObjectStore, slots: number, readonly startedAt: number, private readonly storage: ChunkStorage) {
     this.uploads = new UploadPool(store, slots)
@@ -759,6 +914,7 @@ export class SnapshotWriter {
     if (this.pack.size === 0) return
     const full = this.pack
     this.pack = newPack()
+    this.sentBytes += full.size
     const startedAt = this.storage.now()
     await this.uploads.add(objectKey(full.id), concat(full.parts, full.size), () => this.storage.onUploaded(full.refs, startedAt))
   }

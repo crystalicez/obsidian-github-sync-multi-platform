@@ -74,7 +74,7 @@ test("previewing changes nothing; applying removes only expired history", () => 
 }))
 
 test("every retained snapshot stays exact across compactions and repeated cleanups", () => withWorld(async ({ server, clock, store, device }) => {
-  let seed = 20261227
+  let seed = Number(process.env["SYNC_TEST_SEED"] ?? 20261227)
   const random = (limit: number): number => {
     seed = (Math.imul(seed, 1_103_515_245) + 12_345) & 0x7fffffff
     return Math.floor(seed / 0x7fffffff * limit) % limit
@@ -253,17 +253,15 @@ test("devices keep committing while cleanup runs", () => withWorld(async ({ cloc
   const b = device()
   await b.refresh()
   const plan = await planCleanup(store(), a, { historyDays: 1 })
-  await Promise.all([
-    applyCleanup(store(), plan),
-    (async () => { for (let index = 0; index < 10; index++) await a.commit({ puts: [put(`a${index}.md`, "a")] }) })(),
-    (async () => {
-      for (let index = 0; index < 10;) {
-        try { await b.commit({ puts: [put(`b${index}.md`, "b")] }); index++ } catch (error) {
-          if (!(error instanceof Error) || !/too quickly/u.test(error.message)) throw error
-        }
+  // Whichever device wins first can keep winning; the other reports overload and tries again.
+  const commitTen = async (item: SnapshotRepository, name: string): Promise<void> => {
+    for (let index = 0; index < 10;) {
+      try { await item.commit({ puts: [put(`${name}${index}.md`, name)] }); index++ } catch (error) {
+        if (!(error instanceof Error) || !/too quickly/u.test(error.message)) throw error
       }
-    })(),
-  ])
+    }
+  }
+  await Promise.all([applyCleanup(store(), plan), commitTen(a, "a"), commitTen(b, "b")])
   const reader = device()
   await reader.refresh()
   const files = await readAll(reader)
