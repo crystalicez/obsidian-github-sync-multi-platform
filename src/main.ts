@@ -261,6 +261,8 @@ export default class FastSync extends Plugin {
     }))
 
     this.registerDomEvent(window, "online", () => this.v4Runtime.connectionRestored())
+    this.registerEvent(this.app.workspace.on("file-open", () => this.v4Runtime.openNotesChanged()))
+    this.registerEvent(this.app.workspace.on("layout-change", () => this.v4Runtime.openNotesChanged()))
 
     // Register commands
     this.addCommand({

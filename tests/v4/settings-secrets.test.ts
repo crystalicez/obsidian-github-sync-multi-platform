@@ -74,7 +74,7 @@ test("D226 installed startup never rewrites legacy secrets or plugin data under 
         },
         getFiles: () => [], on: () => ({}),
       },
-      workspace: { onLayoutReady: (callback: () => void) => callback() },
+      workspace: { onLayoutReady: (callback: () => void) => callback(), on: () => ({}) },
     } as never;
     plugin.manifest = { id: "test" } as never;
     plugin.loadData = async () => ({ settings: original });
@@ -2397,7 +2397,7 @@ test("D494 peer recovery binds only the exact recovered conflict copy identity a
       assert.equal(expected.length, 2)
       open = true
       assert.equal((await peer.runtime.manualSync() as { status: string }).status, "failed")
-      assert.match(peer.runtime.progressSnapshot.errorMessage ?? "", /open in an Obsidian editor/u)
+      assert.match(peer.runtime.progressSnapshot.errorMessage ?? "", /UI-smoke\.md was changed on another device, but it is open here/u)
       assert.equal(new TextDecoder().decode(peer.contents.get("UI-smoke.md")), "peer conflicting revision")
       assert.equal(github.ref?.sha, head)
       const copyPath = expected.find(([path]) => path !== "UI-smoke.md")![0]
@@ -2687,6 +2687,7 @@ test("D487 queued edits report the final Settings Save outcome and recover after
       assert.equal(f.runtime.progressSnapshot.lifecycle, "waiting")
       f.runtime.settingsSaveStarted()
       assert.match(f.runtime.progressSnapshot.errorMessage ?? "", /during Settings Save/u)
+      if (committed) Object.assign(f.plugin.settings, { githubToken: "another-token" })
       f.runtime.settingsSaveFinished(committed)
       assert.equal(coordinator.isAutomaticSyncPaused, true)
       assert.equal(coordinator.pendingCount, 1)
@@ -2752,6 +2753,7 @@ test("D486 a pre-Save in-flight Sync finishing later cannot leave a green succes
     const oldRun = f.runtime.manualSync()
     assert.equal(coordinator.isSyncing, true)
     f.runtime.settingsSaveStarted()
+    Object.assign(f.plugin.settings, { githubToken: "another-token" })
     f.runtime.settingsSaveFinished(true)
     assert.equal(coordinator.isAutomaticSyncPaused, true)
     release()

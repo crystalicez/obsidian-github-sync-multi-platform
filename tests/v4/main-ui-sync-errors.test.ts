@@ -62,7 +62,7 @@ function setupUi() {
       setSecret(id: string, value: string) { savedSecrets.set(id, value) },
     },
     vault: { configDir: ".obsidian", getFiles: () => [], on: () => ({}), offref: () => undefined },
-    workspace: { onLayoutReady: (callback: () => void) => callback() },
+    workspace: { onLayoutReady: (callback: () => void) => callback(), on: () => ({}), offref() {} },
   }
   plugin.manifest = { id: "test" }
   plugin.loadSettings = async () => {

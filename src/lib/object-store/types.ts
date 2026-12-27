@@ -35,6 +35,14 @@ export class ObjectStoreOutcomeUnknownError extends Error {
   }
 }
 
+/** There was no answer, for example without a connection. */
+export class ObjectStoreUnreachableError extends Error {
+  constructor() {
+    super("Object storage could not be reached.")
+    this.name = "ObjectStoreUnreachableError"
+  }
+}
+
 export class ObjectStoreHttpError extends Error {
   constructor(readonly operation: string, readonly status: number, readonly code: string) {
     super(`Object store ${operation} failed: HTTP ${status}${code ? ` ${code}` : ""}.`)

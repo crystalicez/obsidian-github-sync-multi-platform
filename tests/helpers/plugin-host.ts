@@ -105,6 +105,8 @@ export class PluginHost {
   settingTab: unknown
   plugin!: FastSync & Record<string, any>
   private readonly domEvents = new Map<string, () => void>()
+  private readonly workspaceEvents = new Map<string, () => void>()
+  private openNote: string | undefined
 
   constructor(options: HostOptions = {}) {
     this.vault = options.vault ?? new HostVault()
@@ -138,7 +140,14 @@ export class PluginHost {
       manifest: { id: ID, dir: DATA_PATH.replace("/data.json", "") },
       app: {
         vault,
-        workspace: { onLayoutReady: (callback: () => void) => callback(), getLeavesOfType: () => [], iterateAllLeaves() {} },
+        workspace: {
+          onLayoutReady: (callback: () => void) => callback(), getLeavesOfType: () => [],
+          iterateAllLeaves: (callback: (leaf: unknown) => void) => { if (this.openNote) callback({ view: { file: { path: this.openNote } } }) },
+          on: (name: string, callback: () => void) => {
+            this.workspaceEvents.set(name, callback)
+            return () => { this.workspaceEvents.delete(name) }
+          },
+        },
         fileManager: { trashFile: async (file: TFile) => vault.remove(file.path) },
         secretStorage: { getSecret: (id: string) => this.secrets.get(id) ?? null, setSecret: (id: string, value: string) => { this.secrets.set(id, value) } },
         loadLocalStorage: (key: string) => JSON.parse(this.localStorage!.get(key) ?? "null"),
@@ -178,6 +187,12 @@ export class PluginHost {
   goOnline(): void {
     this.offline = false
     this.domEvents.get("online")!()
+  }
+
+  /** The tab shows this note now, or is closed. */
+  show(path?: string): void {
+    this.openNote = path
+    this.workspaceEvents.get(path ? "file-open" : "layout-change")!()
   }
 
   get status(): string { return this.plugin.v4Runtime.progressSnapshot.lifecycle }

@@ -48,8 +48,10 @@ export interface V4SyncProgressSnapshot {
   errorMessage?: string | undefined;
   failurePhase?: V4SyncPhase | undefined;
   failurePath?: string | undefined;
-  /** After a failure: sync repeats on its own instead of being paused. */
-  willRetry?: boolean | undefined;
+  /** After a failure: sync repeats on its own instead of being paused, or only a few times ("limited"). */
+  willRetry?: boolean | "limited" | undefined;
+  /** After a failure: the user starts every sync, so none is repeated or paused. */
+  automaticSyncOff?: boolean | undefined;
 }
 
 export type V4SyncProgressPatch = Partial<Omit<V4SyncProgressSnapshot, "pull" | "push" | "timings" | "totalElapsedMs">> & {
@@ -127,7 +129,8 @@ function immediateMetadataEqual(left: V4SyncProgressSnapshot, right: V4SyncProgr
     && left.errorMessage === right.errorMessage
     && left.failurePhase === right.failurePhase
     && left.failurePath === right.failurePath
-    && left.willRetry === right.willRetry;
+    && left.willRetry === right.willRetry
+    && left.automaticSyncOff === right.automaticSyncOff;
 }
 
 function phaseOrLifecycleTransitioned(left: V4SyncProgressSnapshot, right: V4SyncProgressSnapshot): boolean {

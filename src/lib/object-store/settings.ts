@@ -4,7 +4,7 @@ import { ObjectRepositoryMissingError, openRepositoryKeys } from "./envelope"
 import { ObjectStoreRemote } from "./object-store-remote"
 import { assertAtomicCreate } from "./probe"
 import { S3ObjectStore, type HttpTransport } from "./s3-store"
-import { ObjectStoreHttpError } from "./types"
+import { ObjectStoreHttpError, ObjectStoreUnreachableError } from "./types"
 
 export interface ObjectStoreSettings {
   s3Endpoint: string
@@ -28,7 +28,7 @@ function obsidianTransport(metrics: V4TransportMetrics): HttpTransport {
       return { status: response.status, headers: response.headers, body: response.arrayBuffer }
     } catch {
       metrics.recordNetworkFailure()
-      throw new Error("Object storage could not be reached.")
+      throw new ObjectStoreUnreachableError()
     } finally {
       metrics.finishRequest(id)
     }

@@ -44,7 +44,7 @@ for (const format of ["modern", "legacy", "legacy-write"] as const) {
           configDir: ".obsidian", adapter: { async exists() { return false } },
           getFiles: () => [], on: () => ({}),
         },
-        workspace: { onLayoutReady: (cb: () => void) => cb() },
+        workspace: { onLayoutReady: (cb: () => void) => cb(), on: () => ({}) },
       } as never
       plugin.manifest = { id: "test" } as never
       plugin.loadData = async () => disk

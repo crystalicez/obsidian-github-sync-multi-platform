@@ -26,10 +26,12 @@ import { V4DecisionRequiredError } from "./decision-required"
 import { readDeviceValue, writeDeviceValue } from "./device-storage"
 import { V4GitMutationOutcomeUnknownError } from "./git-mutation-policy"
 import { resolveV4RateLimitDelay } from "./transport-policy"
-import { V4_SYNC_PAUSED_GUIDANCE, V4_SYNC_RETRY_GUIDANCE } from "./status"
+import { v4FailureGuidance } from "./status"
 import { expectedV4PathLayout, V4_FORMAT_VERSION, V4_CONFIG_PATH, V4_HEAD_PATH, type V4RemoteConfig, type V4StorageMode } from "./protocol-types"
 import { V4HistoryNotInitializedError, V4HistoryService } from "./history-service"
-import type { V4SessionVault } from "./local-io"
+import { V4LocalTargetChangedError, type V4SessionVault } from "./local-io"
+import { V4SourceChangedError } from "./object-stream"
+import { ObjectStoreOutcomeUnknownError, ObjectStoreUnreachableError } from "../object-store/types"
 import { normalizeV4VaultPath } from "./paths"
 import { createV4ContentSource, createV4WholeBufferContentSource, DEFAULT_V4_WHOLE_BUFFER_CEILING_BYTES, type V4ContentSource } from "./content-source"
 import { createV4PlatformIo, V4ManualRecoveryRequiredError, type V4BinaryAdapterLike, type V4PlatformIo } from "./platform-io"
@@ -244,9 +246,20 @@ export class V4OpenEditorConflictError extends Error {
 
 /** The user has to look at the vault, the settings or the remote first; repeating the sync cannot help. */
 const NEEDS_USER = [
-  V4DecisionRequiredError, V4ChangeGuardError, V4SyncedRemoteMissingError, V4OpenEditorConflictError, V4PublishedLocalApplyError,
+  V4DecisionRequiredError, V4ChangeGuardError, V4SyncedRemoteMissingError, V4PublishedLocalApplyError,
   V4ManualRecoveryRequiredError, V4RecoveryRequiredError, V4ReencryptionSyncFencedError, V4InstalledActiveIndexRecoveryError,
 ]
+/** No connection, a server problem, or somebody who edited the same thing at that moment. */
+const PASSES_BY_ITSELF = [
+  GitHubTransportUnconfirmedError, V4GitMutationOutcomeUnknownError, ObjectStoreUnreachableError, ObjectStoreOutcomeUnknownError,
+  V4SourceChangedError, V4LocalTargetChangedError,
+]
+/** Any other failure may mean damaged data, so it is not repeated for ever. */
+const MAX_OTHER_FAILURES = 3
+/** Repeating a transfer of this size soon would cost the user a lot of data. */
+const LARGE_TRANSFER_BYTES = 16 * 1024 * 1024
+/** Gives Obsidian time to save a note that was just closed. */
+const OPEN_NOTE_RETRY_MS = 5_000
 /** A failure here comes from the vault, not from the connection. */
 const LOCAL_PHASES = new Set<V4SyncPhase | undefined>(["scanning-local", "hashing", "planning"])
 
@@ -254,14 +267,17 @@ const LOCAL_PHASES = new Set<V4SyncPhase | undefined>(["scanning-local", "hashin
  * Decides whether a failed sync may repeat itself. `unfinished` means that the recovery journal was
  * written, so something may have been published or changed in the vault.
  */
-function retryAfterV4Failure(error: unknown, unfinished: boolean, phase: V4SyncPhase | undefined): V4SyncRetry | undefined {
+function retryAfterV4Failure(error: unknown, unfinished: boolean, phase: V4SyncPhase | undefined): V4SyncRetry & { limited?: true } | undefined {
+  // The journal keeps what was downloaded, and the next sync continues it or plans it again.
+  if (error instanceof V4OpenEditorConflictError) return {}
   const lostRace = error instanceof V4RecoveryReplanRequiredError || (isV4PublicationRaceError(error) && error.publicationOutcome === "not-published")
   if ((unfinished && !lostRace) || NEEDS_USER.some(type => error instanceof type)) return undefined
   const { status, headers } = (error ?? {}) as { status?: number; headers?: object }
   // The GitHub client adds headers only to a rate limit.
   if (status === 429 || (status === 403 && headers)) return { notBefore: Date.now() + (resolveV4RateLimitDelay(error, 1) ?? 0) }
   if (status === 401 || status === 403 || status === 404) return undefined
-  return LOCAL_PHASES.has(phase) ? { afterEdit: true } : {}
+  if (LOCAL_PHASES.has(phase)) return { afterEdit: true }
+  return lostRace || status === 408 || (status ?? 0) >= 500 || PASSES_BY_ITSELF.some(type => error instanceof type) ? {} : { limited: true }
 }
 
 const SETTINGS_SAVE_PAUSE_MESSAGES = {
@@ -292,6 +308,11 @@ export class V4PluginRuntime {
    * already wrote, so everything is compared until a run in this session has completed.
    */
   private fullScanNeeded = true
+  /** Failures of unknown cause since the last completed sync or settings change. */
+  private otherFailures = 0
+  /** Sync waits until this note is no longer open. */
+  private waitingForNote: string | undefined
+  private connectionBeforeSave = ""
   /** Already explained since the last completed sync, so automatic retries stay quiet. */
   private readonly shownFailures = new Set<string>()
   /** Checked in this session: private, or public with the user's consent. */
@@ -348,6 +369,7 @@ export class V4PluginRuntime {
    */
   settingsSaveStarted(): void {
     if (this.disposed) return
+    this.connectionBeforeSave = this.connectionInUse()
     this.coordinator.pauseAutomaticForSettingsSave()
     if (this.debounceRunActive && !this.coordinator.isSyncing) {
       this.debounceRunActive = false
@@ -360,9 +382,19 @@ export class V4PluginRuntime {
 
   settingsSaveFinished(committed: boolean): void {
     if (this.disposed) return
-    const resumed = this.coordinator.finishSettingsSave(committed)
+    const resumed = this.coordinator.finishSettingsSave(committed, this.connectionInUse() === this.connectionBeforeSave)
     const queued = this.coordinator.pendingCount
-    if (!resumed) {
+    const automatic = this.automaticSyncEnabled
+    const { lifecycle, errorMessage, willRetry } = this.progressStore.snapshot
+    const showsPause = Object.values(SETTINGS_SAVE_PAUSE_MESSAGES).some(message => message === errorMessage)
+    if (lifecycle === "failed" && showsPause && (resumed || !automatic)) {
+      if (automatic && queued > 0) this.beginWaitingRun()
+      else this.progressStore.update({ lifecycle: "idle", phase: undefined, errorMessage: undefined })
+    } else if (lifecycle === "failed") {
+      this.progressStore.update({ willRetry: automatic && this.coordinator.isWaitingToRetry && (willRetry || true), automaticSyncOff: !automatic })
+    }
+    // Who starts every sync by hand has nothing that could be paused.
+    if (!resumed && automatic) {
       // A failed Save with no queued edits must never leave a green/idle
       // status while automatic syncing is paused. Likewise an older Sync
       // that completes *after* this Save cannot replace the pause with an
@@ -390,12 +422,23 @@ export class V4PluginRuntime {
     if (committed && !resumed && queued > 0) {
       new Notice("GitHub Sync: Settings saved. Queued local edits were not sent automatically. Review the saved repository and run Sync now manually.", 10000)
     } else if (!committed) {
-      new Notice("GitHub Sync: Settings save did not complete. Automatic Sync is paused for safety; review Settings and run Sync now manually after resolving the error.", 10000)
+      new Notice(automatic
+        ? "GitHub Sync: Settings save did not complete. Automatic Sync is paused for safety; review Settings and run Sync now manually after resolving the error."
+        : "GitHub Sync: Settings save did not complete. Review Settings and save again.", 10000)
     }
+  }
+
+  /** What decides where notes go and how they are read there. */
+  private connectionInUse(): string {
+    const settings = withActiveEncryption(this.plugin.settings)
+    return JSON.stringify([settings.storageProvider, settings.vault, settings.encryptionMode, settings.encryptionPassphrase, ...settings.storageProvider === "s3"
+      ? [settings.s3Endpoint, settings.s3Bucket, settings.s3Region, settings.s3Prefix, settings.s3AccessKeyId, settings.s3SecretAccessKey]
+      : [settings.githubOwner, settings.githubRepo, settings.githubBranch, settings.githubToken]])
   }
 
   credentialsChanged(): void {
     if (this.disposed) return
+    this.otherFailures = 0
     this.credentialGeneration++
     this.keyringCache.invalidate()
     // Another storage may be in use now, which has not seen the edits made meanwhile.
@@ -2417,6 +2460,13 @@ export class V4PluginRuntime {
   /** The computer is online again, so a waiting retry need not wait any longer. */
   connectionRestored(): void { this.coordinator.connectionRestored() }
 
+  /** A note was opened or closed. */
+  openNotesChanged(): void {
+    if (this.waitingForNote === undefined || this.isOpenInEditor(this.waitingForNote)) return
+    this.waitingForNote = undefined
+    this.coordinator.retryWithin(OPEN_NOTE_RETRY_MS)
+  }
+
   enqueueModify(path: string, mtime: number): void { this.enqueue({ type: "modify", path, mtime }) }
   enqueueDelete(path: string): void { this.enqueue({ type: "delete", path, mtime: Date.now() }) }
   enqueueRename(oldPath: string, path: string): void { this.enqueue({ type: "rename", oldPath, path, mtime: Date.now() }) }
@@ -2428,6 +2478,7 @@ export class V4PluginRuntime {
     if (this.disposed || this.reencryptionSyncFenced) return
     if (!this.plugin.settings.syncEnabled || !this.plugin.settings.syncOnLocalChange || !this.plugin.isWatchEnabled
       || !hasGitHubSyncConfig(this.plugin.settings)) return
+    const maySolveFailure = change.type !== "modify"
     if (change.type !== "rescan") {
       if (this.plugin.ignoredFiles.has(change.path)) return
       const paths = "oldPath" in change ? [change.path, change.oldPath] : [change.path]
@@ -2439,7 +2490,7 @@ export class V4PluginRuntime {
       // Sync cannot follow a name that not every device allows, so it compares all files and reports the problem.
       if (!usable) change = { type: "rescan", mtime: change.mtime }
     }
-    this.coordinator.enqueue(change)
+    this.coordinator.enqueue(change, maySolveFailure)
     this.markWaiting()
   }
 
@@ -2755,11 +2806,13 @@ export class V4PluginRuntime {
    * are not reflected in disk stat/hash preconditions.
    */
   private assertNoOpenEditorMutation(path: string): void {
+    if (this.isOpenInEditor(path)) throw new V4OpenEditorConflictError(path)
+  }
+
+  private isOpenInEditor(path: string): boolean {
     const workspace = this.plugin.app.workspace
-    if (!workspace) return // minimal offline runtime fixtures do not have a UI
-    if (typeof workspace.iterateAllLeaves !== "function") {
-      throw new V4OpenEditorConflictError(path)
-    }
+    if (!workspace) return false // minimal offline runtime fixtures do not have a UI
+    if (typeof workspace.iterateAllLeaves !== "function") return true
     const canonical = (value: string) => value.normalize("NFC").toLowerCase()
     const target = canonical(path)
     let open = workspace.activeEditor?.file?.path
@@ -2769,7 +2822,7 @@ export class V4PluginRuntime {
       const view = leaf.view as { file?: { path?: string } } | undefined
       if (view?.file?.path && canonical(view.file.path) === target) open = true
     })
-    if (open) throw new V4OpenEditorConflictError(path)
+    return open
   }
 
   private sessionVault(inScope = this.scopePredicate()): V4SessionVault {
@@ -2902,7 +2955,9 @@ export class V4PluginRuntime {
       failurePhase: undefined,
       failurePath: undefined,
       willRetry: undefined,
+      automaticSyncOff: undefined,
     } as const
+    this.waitingForNote = undefined
     if (continuingDebounceRun) this.progressStore.update({ ...runPatch, lifecycle: "active", phase: "checking-remote" })
     else {
       this.progressStore.beginRun(runPatch)
@@ -3144,6 +3199,7 @@ export class V4PluginRuntime {
           }
           if (this.credentialGeneration === runCredentialGeneration) this.fullScanNeeded = false
           this.shownFailures.clear()
+          this.otherFailures = 0
           this.progressStore.finish(result.changedFiles === 0 && !initializedEmptyBranch ? "no-change" : "success", { lastSyncTime: Date.now() })
           syncConsoleLog(settings, "info", "V4 sync completed", {
             operation: request.operation,
@@ -3197,13 +3253,20 @@ export class V4PluginRuntime {
         this.progressStore.update({ phase: "blocked" })
       }
       if (error instanceof V4CancelledError) return { changedFiles: 0 }
-      const retry = request.operation === "normal" && !this.coordinator.isAutomaticSyncPaused
+      let retry = request.operation === "normal" && !this.coordinator.isAutomaticSyncPaused
         ? retryAfterV4Failure(error, unfinished, this.progressStore.snapshot.phase) : undefined
-      const willRetry = !!retry && this.automaticSyncEnabled
+      if (retry?.limited && ++this.otherFailures >= MAX_OTHER_FAILURES) retry = undefined
+      if (retry && this.transferredBytes() >= LARGE_TRANSFER_BYTES) retry.longest = true
+      const automatic = this.automaticSyncEnabled
+      const willRetry = automatic && !!retry && (retry.limited ? "limited" : true)
+      const openNote = willRetry && error instanceof V4OpenEditorConflictError ? error.targetPath : undefined
+      this.waitingForNote = openNote
       // Third-party adapters can reject with null, a string, or an arbitrary
       // value. Never throw again while publishing the terminal failed state,
       // or expose a raw non-Error payload (which may contain credentials).
-      const message = retry && (error instanceof GitHubTransportUnconfirmedError || error instanceof V4GitMutationOutcomeUnknownError)
+      const message = openNote !== undefined
+        ? `${openNote} was changed on another device, but it is open here. Close the note, and sync continues by itself.`
+        : retry && (error instanceof GitHubTransportUnconfirmedError || error instanceof V4GitMutationOutcomeUnknownError)
         ? "GitHub could not be reached."
         : error instanceof Error && typeof error.message === "string" && error.message.trim()
         ? redactConfiguredSecrets(error.message, settings)
@@ -3224,17 +3287,20 @@ export class V4PluginRuntime {
         publicationCause: publicationRace?.cause,
         error,
       })
-      this.progressStore.finish("failed", { errorMessage: message, willRetry })
-      if (error instanceof V4OpenEditorConflictError) {
-        this.askUserToReviewOpenEditor(error)
+      this.progressStore.finish("failed", { errorMessage: message, willRetry, automaticSyncOff: !automatic })
+      const guidance = v4FailureGuidance(this.progressStore.snapshot)
+      if (openNote === undefined && error instanceof V4OpenEditorConflictError) {
+        this.askUserToReviewOpenEditor(error, guidance)
       } else if (error instanceof V4ManualRecoveryRequiredError) {
         // Never present a destructive override when backup evidence is missing.
-        this.askUserToReviewRecovery(error, message)
+        this.askUserToReviewRecovery(error, message, guidance)
       } else if (error instanceof V4PublishedLocalApplyError) {
-        this.askUserToReviewPublishedMerge(error, message)
+        this.askUserToReviewPublishedMerge(error, message, guidance)
       } else if (!willRetry || request.trigger === "manual" || !this.shownFailures.has(message)) {
         this.shownFailures.add(message)
-        new Notice(`GitHub Sync failed: ${/[.!?]$/u.test(message) ? message : `${message}.`} ${willRetry ? V4_SYNC_RETRY_GUIDANCE : V4_SYNC_PAUSED_GUIDANCE}`, 10000)
+        new Notice(openNote !== undefined
+          ? `GitHub Sync: ${message}`
+          : `GitHub Sync failed: ${/[.!?]$/u.test(message) ? message : `${message}.`} ${guidance}`, 10000)
       }
       return { changedFiles: 0, failed: true, retry }
     } finally {
@@ -3247,6 +3313,13 @@ export class V4PluginRuntime {
         if (this.coordinator.pendingCount > 0 && this.progressStore.snapshot.lifecycle !== "failed") this.beginWaitingRun()
       }
     }
+  }
+
+  /** In both directions since this run began. */
+  private transferredBytes(): number {
+    const now = this.diagnosticsClient?.transportMetricsSnapshot
+    const before = this.diagnosticsBaseline
+    return now ? now.requestBytes + now.responseBytes - (before?.requestBytes ?? 0) - (before?.responseBytes ?? 0) : 0
   }
 
   /** Without encryption, everyone can read a public repository, including older versions of the notes. */
@@ -3289,14 +3362,14 @@ export class V4PluginRuntime {
     })
   }
 
-  private askUserToReviewPublishedMerge(error: V4PublishedLocalApplyError, safeMessage: string): void {
+  private askUserToReviewPublishedMerge(error: V4PublishedLocalApplyError, safeMessage: string, guidance: string): void {
     const modal = new Modal(this.plugin.app)
     modal.titleEl.setText("GitHub Sync: Published Merge needs manual review")
     modal.contentEl.createEl("p", { text: "GitHub accepted the new commit, but this device could not finish applying the merged note locally. The Local Index may still reference the older commit." })
     modal.contentEl.createEl("p", { text: `Affected note: ${error.targetPath}` })
     modal.contentEl.createEl("p", { text: `Published commit: ${error.publishedCommitSha}` })
     modal.contentEl.createEl("p", { text: "Preserve the current Vault and remote branch. Back up the Vault, inspect all recently merged notes (some may already be written), compare the published commit, and resolve differences manually before retrying. Do not Force Push or Force Pull to dismiss this warning." })
-    modal.contentEl.createEl("p", { text: V4_SYNC_PAUSED_GUIDANCE })
+    modal.contentEl.createEl("p", { text: guidance })
     const buttons = modal.contentEl.createDiv()
     buttons.createEl("button", { text: "Keep files unchanged" }).onclick = () => modal.close()
     buttons.createEl("button", { text: "Copy recovery details" }).onclick = () => {
@@ -3305,25 +3378,25 @@ export class V4PluginRuntime {
     modal.open()
   }
 
-  private askUserToReviewOpenEditor(error: V4OpenEditorConflictError): void {
+  private askUserToReviewOpenEditor(error: V4OpenEditorConflictError, guidance: string): void {
     const modal = new Modal(this.plugin.app)
     modal.titleEl.setText("GitHub Sync: Open note needs review")
     modal.contentEl.createEl("p", { text: `Sync paused to protect edits in ${error.targetPath}.` })
     modal.contentEl.createEl("p", { text: "Save your edits, close this note in all Obsidian panes, then retry Sync. The pending recovery journal and staged data are retained until the conflict is reviewed. No overwrite or deletion is authorized by closing this dialog." })
     modal.contentEl.createEl("p", { text: "If the editor contains changes you want to keep, copy or save them before closing the note." })
-    modal.contentEl.createEl("p", { text: V4_SYNC_PAUSED_GUIDANCE })
+    modal.contentEl.createEl("p", { text: guidance })
     modal.contentEl.createEl("button", { text: "Keep files unchanged" }).onclick = () => modal.close()
     modal.open()
   }
 
-  private askUserToReviewRecovery(error: V4ManualRecoveryRequiredError, safeMessage: string): void {
+  private askUserToReviewRecovery(error: V4ManualRecoveryRequiredError, safeMessage: string, guidance: string): void {
     const modal = new Modal(this.plugin.app)
     modal.titleEl.setText("GitHub Sync: Recovery needs your review")
     modal.contentEl.createEl("p", { text: "Automatic recovery has paused because the plugin cannot prove which file should be restored safely." })
     modal.contentEl.createEl("p", { text: `Affected file: ${error.targetPath}` })
     modal.contentEl.createEl("p", { text: safeMessage })
     modal.contentEl.createEl("p", { text: "No automatic overwrite or backup deletion will be attempted. Keep the .target-backup and .replacement-residue files. Review a copy of the vault before making any manual changes." })
-    modal.contentEl.createEl("p", { text: V4_SYNC_PAUSED_GUIDANCE })
+    modal.contentEl.createEl("p", { text: guidance })
     const buttons = modal.contentEl.createDiv()
     buttons.createEl("button", { text: "Keep files unchanged" }).onclick = () => modal.close()
     buttons.createEl("button", { text: "Copy recovery details" }).onclick = () => {

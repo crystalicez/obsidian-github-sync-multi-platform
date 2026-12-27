@@ -23,8 +23,10 @@ export interface V4SyncRequest {
 export interface V4SyncRetry {
   /** The server asked not to be contacted before this time (epoch milliseconds). */
   notBefore?: number;
-  /** The cause is in the vault, so an edit may already have solved it. */
+  /** The cause is in the vault, so a renamed or deleted file may already have solved it. */
   afterEdit?: boolean;
+  /** Much data was transferred for nothing, so the longest wait applies at once. */
+  longest?: boolean;
 }
 
 /** A failure without `retry` pauses automatic sync until a sync started by the user completes. */
@@ -250,20 +252,21 @@ export class V4SyncCoordinator {
   }
 
   /**
-   * On a verified successful Save with no in-flight/queued edits, resume
-   * automatic syncing of future edits. An ambiguous failure, prior Sync
-   * failure, or pending old-target edits requires a successful Manual Sync.
+   * On a verified successful Save, resume automatic syncing. An ambiguous
+   * failure, a prior Sync failure, or edits queued for another target require
+   * a successful Manual Sync.
    */
-  finishSettingsSave(committed: boolean): boolean {
+  finishSettingsSave(committed: boolean, sameTarget = false): boolean {
     if (this.disposed || !this.settingsSavePending) return !this.automaticSyncPaused;
     this.settingsSavePending = false;
-    const canResume = committed && !this.automaticPausedBeforeSettingsSave
-      && !this.active && this.pending.length === 0 && !this.reencryptionReserved;
+    const canResume = committed && !this.automaticPausedBeforeSettingsSave && !this.reencryptionReserved
+      && (sameTarget || (!this.active && this.pending.length === 0));
     this.automaticPausedBeforeSettingsSave = false;
     if (canResume) {
       this.automaticSyncPaused = false;
       this.settingsChangeRequiresManual = false;
-      if (this.retryInterruptedBySettings) this.waitToRetry({}, this.debounceMs);
+      if (this.active) this.flushAfterActive = this.pending.length > 0;
+      else if (this.retryInterruptedBySettings || this.pending.length > 0 || this.failedAttempts > 0) this.waitToRetry({}, this.debounceMs);
     }
     this.retryInterruptedBySettings = false;
     return !this.automaticSyncPaused;
@@ -297,7 +300,8 @@ export class V4SyncCoordinator {
     this.replacePending([])
   }
 
-  enqueue(change: V4QueuedChange): void {
+  /** Changed text cannot solve a failure, and trying again after each pause in typing would only repeat it. */
+  enqueue(change: V4QueuedChange, maySolveFailure = change.type !== "modify"): void {
     if (this.disposed) return;
     if (this.reencryptionReserved) { this.reencryptionDirty = true; return; }
     this.pending.push(change);
@@ -305,15 +309,19 @@ export class V4SyncCoordinator {
     // changes retire the old-target timer entirely until Manual Sync.
     if (this.automaticSyncPaused && this.settingsChangeRequiresManual) return;
     if (!this.retry) this.scheduleLocalDebounce();
-    // Otherwise the edit waits for the retry, so that typing while offline does not repeat the failure.
-    else if (this.retry.afterEdit) this.waitToRetry(this.retry, this.debounceMs);
+    else if (this.retry.afterEdit && maySolveFailure) this.retryWithin(this.debounceMs);
   }
 
   /** Call when the computer is online again. */
   connectionRestored(): void {
     this.failedAttempts = 0;
-    if (!this.retry) return;
-    this.waitToRetry(this.retry, Math.min(RETRY_ONLINE_MS, this.retry.deadline - this.now()));
+    // An unsteady connection comes back often and must not repeat a large transfer each time.
+    if (!this.retry?.longest) this.retryWithin(RETRY_ONLINE_MS);
+  }
+
+  /** Brings a waiting retry forward. */
+  retryWithin(delay: number): void {
+    if (this.retry) this.waitToRetry(this.retry, Math.min(delay, this.retry.deadline - this.now()));
   }
 
   private cancelTimer(): void {
@@ -412,7 +420,7 @@ export class V4SyncCoordinator {
   }
 
   private async flushLocalChanges(): Promise<V4CoordinatorRunResult> {
-    if (this.disposed || this.reencryptionReserved || this.automaticSyncPaused) {
+    if (this.disposed || this.reencryptionReserved || this.automaticSyncPaused || this.options.automaticSyncEnabled?.() === false) {
       return { status: "skipped", changedFiles: 0 };
     }
     if (this.active) {
@@ -467,8 +475,13 @@ export class V4SyncCoordinator {
       // Force Push and Force Pull are never repeated or replaced by a normal sync without the user.
       if (retry && request.operation === "normal" && !this.automaticSyncPaused) {
         this.flushAfterActive = false;
-        this.waitToRetry(retry, Math.min(RETRY_MAX_MS, RETRY_FIRST_MS * 2 ** Math.min(this.failedAttempts++, 10)));
-      } else this.automaticSyncPaused = true;
+        const delay = RETRY_FIRST_MS * 2 ** Math.min(this.failedAttempts++, 10);
+        this.waitToRetry(retry, retry.longest ? RETRY_MAX_MS : Math.min(RETRY_MAX_MS, delay));
+      } else {
+        this.automaticSyncPaused = true;
+        // A Settings Save in progress must not undo this pause.
+        this.automaticPausedBeforeSettingsSave = true;
+      }
     };
     const fail = (error: unknown): void => {
       retainFailedChanges();

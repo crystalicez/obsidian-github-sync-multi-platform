@@ -4,6 +4,7 @@ import { MemoryGitHub } from "./runtime-memory-github";
 import { createRuntimeMemoryIndexAdapter } from "./runtime-memory-index-adapter";
 import { TFile } from "obsidian";
 
+import { GitHubTransportUnconfirmedError } from "../../src/lib/github-api";
 import { V4PluginRuntime } from "../../src/lib/v4/runtime";
 
 class MemoryObsidianVault {
@@ -150,13 +151,14 @@ test("D470 a publication with an unknown outcome pauses automatic Sync and retai
 });
 
 test("B1 a failure before anything was sent keeps automatic Sync, except when the user has to act", async () => {
-  const failures: Array<[string, unknown, "retry" | "pause"]> = [
-    ["connection", Error("offline"), "retry"],
-    ["server", Object.assign(Error("bad gateway"), { status: 502 }), "retry"],
-    ["rate limit", Object.assign(Error("rate limit"), { status: 403, headers: { "retry-after": "120" } }), "retry"],
-    ["access", Object.assign(Error("denied"), { status: 403 }), "pause"],
-    ["token", Object.assign(Error("bad credentials"), { status: 401 }), "pause"],
-    ["repository", Object.assign(Error("not found"), { status: 404 }), "pause"],
+  const failures: Array<[string, unknown, true | false | "limited"]> = [
+    ["connection", new GitHubTransportUnconfirmedError(), true],
+    ["unknown", Error("unexpected data"), "limited"],
+    ["server", Object.assign(Error("bad gateway"), { status: 502 }), true],
+    ["rate limit", Object.assign(Error("rate limit"), { status: 403, headers: { "retry-after": "120" } }), true],
+    ["access", Object.assign(Error("denied"), { status: 403 }), false],
+    ["token", Object.assign(Error("bad credentials"), { status: 401 }), false],
+    ["repository", Object.assign(Error("not found"), { status: 404 }), false],
   ];
   for (const [name, error, expected] of failures) {
     const { plugin, githubClient, vault } = pluginFixture();
@@ -168,7 +170,7 @@ test("B1 a failure before anything was sent keeps automatic Sync, except when th
       runtime.enqueueModify("note.md", 1);
       assert.equal((await runtime.manualSync() as { status: string }).status, "failed", name);
       assert.equal(runtime.pendingCount, 1, name);
-      assert.equal(runtime.progressSnapshot.willRetry, expected === "retry", name);
+      assert.equal(runtime.progressSnapshot.willRetry, expected, name);
       runtime.enqueueModify("note.md", 2);
       assert.equal(runtime.progressSnapshot.lifecycle, "failed", `${name}: an edit must not hide the failure`);
     } finally {

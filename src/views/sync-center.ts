@@ -241,6 +241,7 @@ export class V4SyncCenterView extends ItemView {
       failurePhase: snapshot.failurePhase,
       failurePath: snapshot.failurePath,
       willRetry: snapshot.willRetry,
+      automaticSyncOff: snapshot.automaticSyncOff,
     })
     if (detailsSignature !== this.progressDetailsSignature) {
       details.empty()
@@ -337,7 +338,7 @@ export class V4SyncCenterView extends ItemView {
   }
 
   private progressHeading(snapshot: V4SyncProgressSnapshot): string {
-    if (snapshot.lifecycle === "failed") return snapshot.willRetry ? "Failed · Will retry" : "Failed · Auto-Sync paused"
+    if (snapshot.lifecycle === "failed") return snapshot.automaticSyncOff ? "Failed" : snapshot.willRetry ? "Failed · Will retry" : "Failed · Auto-Sync paused"
     if (snapshot.lifecycle === "success") return "Success"
     if (snapshot.lifecycle === "no-change") return "No changes"
     if (snapshot.lifecycle === "idle") return "Idle"

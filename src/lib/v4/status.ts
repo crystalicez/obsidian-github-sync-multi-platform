@@ -7,8 +7,12 @@ import {
 
 export const V4_SYNC_PAUSED_GUIDANCE = "Automatic sync is paused. Select Sync now to continue; it checks the remote before it changes anything. Do not use Force Push just to retry.";
 export const V4_SYNC_RETRY_GUIDANCE = "Your files are safe and changes stay queued. Sync tries again automatically, or select Sync now.";
+export const V4_SYNC_FEW_RETRIES_GUIDANCE = "Sync tries up to 3 times in all and then pauses. You can also select Sync now.";
+export const V4_SYNC_MANUAL_GUIDANCE = "Select Sync now to try again. Do not use Force Push just to retry.";
 
 export function v4FailureGuidance(snapshot: V4SyncProgressSnapshot): string {
+  if (snapshot.automaticSyncOff) return V4_SYNC_MANUAL_GUIDANCE;
+  if (snapshot.willRetry === "limited") return V4_SYNC_FEW_RETRIES_GUIDANCE;
   return snapshot.willRetry ? V4_SYNC_RETRY_GUIDANCE : V4_SYNC_PAUSED_GUIDANCE;
 }
 
@@ -53,7 +57,7 @@ export function formatV4ActiveSyncStatus(snapshot: V4SyncProgressSnapshot): V4St
       snapshot.errorMessage && `Error: ${snapshot.errorMessage}`,
       v4FailureGuidance(snapshot),
     ].filter((value): value is string => Boolean(value)).join("\n");
-    return { text: snapshot.willRetry ? "⚠ GH Sync: Will retry" : "⏸ GH Sync: Paused", title };
+    return { text: snapshot.automaticSyncOff ? "⚠ GH Sync: Failed" : snapshot.willRetry ? "⚠ GH Sync: Will retry" : "⏸ GH Sync: Paused", title };
   }
   if (snapshot.lifecycle === "success") return { text: "✅ GH Sync: Success", title: ["Success", ...detailLines].join("\n") };
   if (snapshot.lifecycle === "no-change") return { text: "GH Sync: No changes", title: ["No changes", ...detailLines].join("\n") };

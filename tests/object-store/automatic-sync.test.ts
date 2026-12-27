@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { randomBytes } from "node:crypto"
 import test from "node:test"
 import { Notice, setRequestUrlHandler } from "obsidian"
 import { PluginHost, speedUpTimers } from "../helpers/plugin-host"
@@ -6,7 +7,7 @@ import { waitForCondition } from "../helpers/wait-for"
 import { type Device, onPublish, withServer } from "./runtime-device"
 
 /** A phone with the same storage, and a computer whose whole plugin runs with nothing done by hand. */
-async function withHost(settings: Record<string, unknown>, run: (host: PluginHost, phone: Device) => Promise<void>): Promise<void> {
+async function withHost(settings: Record<string, unknown>, run: (host: PluginHost, phone: Device, objects: Map<string, { bytes: Uint8Array }>) => Promise<void>): Promise<void> {
   const restore = speedUpTimers()
   try {
     await withServer(async (server, device) => {
@@ -18,7 +19,7 @@ async function withHost(settings: Record<string, unknown>, run: (host: PluginHos
       const host = PluginHost.storage(server.endpoint, settings)
       try {
         await host.start()
-        await run(host, phone)
+        await run(host, phone, server.objects)
       } finally { host.stop() }
     })
   } finally {
@@ -194,5 +195,147 @@ test("a note with a name that sync refuses is sent once it has a usable name", a
       host.vault.rename("start?.md", "begin.md")
     })
     assert.deepEqual(result, { "Old/Sub/b.md": "b", "Old/a.md": "a", "begin.md": "start", "what.md": "question" })
+  })
+})
+
+test("damaged or unknown data is tried 3 times and then pauses, without a promise that all is well", async () => {
+  await withHost({ syncOnStartup: true }, async (host, phone, objects) => {
+    await synced(host)
+    phone.write("later.md", "later")
+    const before = new Set(objects.keys())
+    await phone.mustSync()
+    for (const key of [...objects.keys()].filter(key => key.includes("/objects/") && !before.has(key))) objects.delete(key)
+    const notices = Notice.messages.length
+    host.vault.write("mine.md", "mine")
+    let failures = 0
+    let was = ""
+    await waitForCondition(() => {
+      const { status } = host
+      if (status !== was && status === "failed") failures++
+      was = status
+      return host.plugin.v4Runtime.progressSnapshot.willRetry === false
+    }, "the pause", 20_000)
+    assert.equal(failures, 3)
+    const shown = Notice.messages.slice(notices)
+    assert.equal(shown.length, 2, shown.join("\n"))
+    assert.match(shown[0]!, /is missing\. Sync tries up to 3 times in all and then pauses\./u)
+    assert.match(shown[1]!, /is missing\. Automatic sync is paused\. Select Sync now/u)
+    const { requests } = host
+    host.goOnline()
+    await new Promise(resolve => setTimeout(resolve, 40_000))
+    assert.equal(host.requests, requests)
+    assert.equal(host.plugin.v4Runtime.pendingCount, 1)
+  })
+})
+
+test("a failed sync that moved much data waits 15 minutes before it repeats it", async () => {
+  await withHost({ syncOnStartup: true }, async (host, phone, objects) => {
+    await synced(host)
+    for (let i = 0; i < 8; i++) phone.vault.set(`big${i}.bin`, new Uint8Array(randomBytes(8 << 20)))
+    phone.runtime.enqueueRescan()
+    const before = new Set(objects.keys())
+    await phone.mustSync()
+    objects.delete([...objects.keys()].filter(key => key.includes("/objects/") && !before.has(key) && objects.get(key)!.bytes.byteLength > 1 << 20).at(-3)!)
+    host.vault.write("mine.md", "mine")
+    await waitForCondition(() => host.status === "failed", "the failure", 20_000)
+    const { requests } = host
+    host.goOnline()
+    await new Promise(resolve => setTimeout(resolve, 60_000))
+    assert.equal(host.requests, requests)
+  })
+})
+
+test("a change to a note that is open here waits for the note to be closed, with one notice", async () => {
+  await withHost({ syncOnStartup: true }, async (host, phone) => {
+    await synced(host)
+    host.show("start.md")
+    phone.write("start.md", "changed on the phone")
+    await phone.mustSync()
+    const notices = Notice.messages.length
+    host.plugin.v4Runtime.enqueueRescan()
+    await waitForCondition(() => host.status === "failed", "the failure")
+    // One more attempt while it is still open.
+    const { requests } = host
+    await waitForCondition(() => host.requests > requests, "the fallback retry", 10_000)
+    await waitForCondition(() => host.status === "failed", "the second failure")
+    assert.equal(host.vault.text["start.md"], "start", "an open note is never overwritten")
+    assert.deepEqual(Notice.messages.slice(notices), ["GitHub Sync: start.md was changed on another device, but it is open here. Close the note, and sync continues by itself."])
+
+    // Obsidian saves the last edit when the note is closed.
+    host.vault.write("start.md", "typed on the computer")
+    const started = Date.now()
+    host.show()
+    await synced(host)
+    assert.ok(Date.now() - started < 1_000, "closing the note did not start the sync")
+    await phone.mustSync()
+    const texts = Object.values(phone.text).sort()
+    assert.deepEqual(texts, ["a", "b", "changed on the phone", "typed on the computer"])
+    assert.deepEqual(Object.values(host.vault.text).sort(), texts)
+  })
+})
+
+test("typing does not repeat the failure caused by a name that sync refuses", async () => {
+  await withHost({ syncOnStartup: true }, async host => {
+    await synced(host)
+    host.vault.write("what?.md", "question")
+    await waitForCondition(() => host.status === "failed", "the failure")
+    const { requests } = host
+    for (const path of ["start.md", "what?.md", "start.md"]) {
+      host.vault.write(path, `more in ${path}`)
+      // Longer than the pause in typing; the first retry comes after 15 seconds.
+      await new Promise(resolve => setTimeout(resolve, path === "start.md" ? 1_000 : 6_000))
+    }
+    assert.equal(host.requests, requests)
+  })
+})
+
+test("saving other settings keeps queued edits going, and turning automatic sync off ends the retries", async () => {
+  await withHost({ syncOnStartup: true }, async (host, phone) => {
+    await synced(host)
+    const progress = () => host.plugin.v4Runtime.progressSnapshot
+    const save = (settings: Record<string, unknown>) => host.plugin.saveSettings({ ...host.plugin.settings, ...settings })
+    host.offline = true
+    host.vault.write("offline.md", "offline")
+    await waitForCondition(() => host.status === "failed", "the failure")
+    await save({ s3HistoryDays: 44 })
+    assert.equal(progress().willRetry, true)
+    await save({ syncOnStartup: false, syncOnLocalChange: false })
+    assert.deepEqual([progress().willRetry, progress().automaticSyncOff], [false, true])
+    host.plugin.updateStatusBar()
+    assert.doesNotMatch(`${host.plugin.statusBarItem?.flattenText()} ${host.plugin.statusBarItem?.attributes["title"]}`, /retry|paused/iu)
+    const { requests } = host
+    host.goOnline()
+    await new Promise(resolve => setTimeout(resolve, 60_000))
+    assert.equal(host.requests, requests)
+
+    await save({ syncOnStartup: true, syncOnLocalChange: true })
+    await synced(host)
+    await phone.mustSync()
+    assert.equal(phone.text["offline.md"], "offline")
+
+    host.vault.write("start.md", "queued")
+    await save({ s3HistoryDays: 45 })
+    assert.equal(host.status, "waiting")
+    await synced(host)
+    host.vault.write("start.md", "for the old storage")
+    await save({ s3Prefix: "other" })
+    assert.match(host.error, /paused after Settings Save/u)
+  })
+})
+
+test("who syncs only by hand is not told that automatic sync is paused", async () => {
+  await withHost({ syncOnStartup: false, syncOnLocalChange: false }, async host => {
+    host.offline = true
+    const notices = Notice.messages.length
+    await host.plugin.v4Runtime.manualSync()
+    await host.plugin.v4Runtime.forcePush()
+    host.failWrites = true
+    await assert.rejects(host.plugin.saveSettings({ ...host.plugin.settings, s3HistoryDays: 9 }))
+    const shown = Notice.messages.slice(notices)
+    assert.equal(shown.length, 3)
+    assert.doesNotMatch(shown.join(), /automatic|paused/iu)
+    assert.match(shown[0]!, /could not be reached\. Select Sync now to try again\./u)
+    host.plugin.updateStatusBar()
+    assert.doesNotMatch(host.plugin.statusBarItem.flattenText(), /retry|paused/iu)
   })
 })

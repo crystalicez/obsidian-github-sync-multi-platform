@@ -55,7 +55,7 @@ function createMainProgressFixture() {
   plugin.app = {
     secretStorage: {},
     vault: { configDir: ".obsidian", getFiles: () => [], on: () => ({}) },
-    workspace: { onLayoutReady: (callback: () => void) => callback() },
+    workspace: { onLayoutReady: (callback: () => void) => callback(), on: () => ({}) },
   };
   plugin.manifest = { id: "test" };
   // These tests exercise a usable status bar action, not unconfigured first-use refusal.

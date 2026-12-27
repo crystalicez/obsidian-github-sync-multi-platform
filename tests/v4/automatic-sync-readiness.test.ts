@@ -185,7 +185,7 @@ test("D416 restart warns about unavailable saved credentials without touching Se
     },
     vault: { configDir: ".obsidian", getFiles: () => [], on: () => ({}),
       adapter: { async exists() { return false }, async read() { throw Error("not used") } } },
-    workspace: { onLayoutReady: (cb: () => void) => cb() },
+    workspace: { onLayoutReady: (cb: () => void) => cb(), on: () => ({}) },
   } as never
   plugin.manifest = { id: "test" } as never
   plugin.loadData = async () => ({ settings: saved })

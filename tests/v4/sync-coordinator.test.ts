@@ -1051,6 +1051,9 @@ test("B1 a waiting retry ignores the scheduled sync, and edits only bring it for
     assert.equal((await coordinator.run({ operation: "normal", trigger: "scheduled" })).status, "skipped");
     coordinator.enqueue({ type: "modify", path: "a.md", mtime: 1 });
     await pass(6_000);
+    assert.equal(runs.length, 1, "typing never repeats a failure");
+    coordinator.enqueue({ type: "rename", oldPath: "b.md", path: "c.md", mtime: 1 });
+    await pass(6_000);
     assert.equal(runs.length, afterEdit ? 2 : 1);
     coordinator.dispose();
   }
@@ -1081,6 +1084,49 @@ test("B1 a retry follows soon after sleep and after a new connection, but not be
   assert.equal(runs.length, count, "the server asked to wait");
   await pass(20_000);
   assert.equal(runs.length, count + 1);
+  coordinator.dispose();
+});
+
+test("B1 a large transfer that failed waits the longest time at once, whatever the connection does", async () => {
+  const { runs, coordinator, pass } = retryFixture(() => ({ changedFiles: 0, failed: true, retry: { longest: true } }));
+  await coordinator.run({ operation: "normal", trigger: "manual" });
+  for (let minute = 1; minute < 15; minute++) {
+    coordinator.connectionRestored();
+    await pass(60_000);
+  }
+  assert.equal(runs.length, 1);
+  await pass(60_000);
+  assert.equal(runs.length, 2);
+  coordinator.dispose();
+});
+
+test("a Settings Save that keeps the target resumes with queued edits, but never undoes a failure during it", async () => {
+  let result: V4CoordinatorExecutionResult = { changedFiles: 1 };
+  const { runs, enabled, coordinator, pass } = retryFixture(() => result);
+  const edit = (path: string) => coordinator.enqueue({ type: "modify", path, mtime: 1 });
+  edit("a.md");
+  coordinator.pauseAutomaticForSettingsSave();
+  assert.equal(coordinator.finishSettingsSave(true, true), true);
+  await pass(5_000);
+  assert.deepEqual(runs.map(run => run.changes.length), [1]);
+
+  edit("b.md");
+  coordinator.pauseAutomaticForSettingsSave();
+  enabled.value = false;
+  coordinator.finishSettingsSave(true, true);
+  await pass(60_000);
+  assert.deepEqual([runs.length, coordinator.pendingCount], [1, 1], "automatic sync was turned off");
+  coordinator.pauseAutomaticForSettingsSave();
+  enabled.value = true;
+  coordinator.finishSettingsSave(true, true);
+  await pass(5_000);
+  assert.deepEqual([runs.length, coordinator.pendingCount], [2, 0], "and on again");
+
+  result = { changedFiles: 0, failed: true };
+  const run = coordinator.run({ operation: "normal", trigger: "manual" });
+  coordinator.pauseAutomaticForSettingsSave();
+  await run;
+  assert.equal(coordinator.finishSettingsSave(true, true), false);
   coordinator.dispose();
 });
 
