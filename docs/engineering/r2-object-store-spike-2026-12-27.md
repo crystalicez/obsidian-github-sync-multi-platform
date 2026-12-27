@@ -31,6 +31,26 @@ No object is ever overwritten. The only atomic primitive is **create-if-absent**
 
 Code: `src/lib/object-store/`, tests: `tests/object-store/`, benchmark: `poc/r2-spike/`.
 
+## History retention and cleanup
+
+`planCleanup` is a preview and `applyCleanup` deletes what it listed (`src/lib/object-store/retention.ts`).
+
+- **Policy:** `historyDays` (minimum 1, `Infinity` keeps everything). Every snapshot that was current at some moment in that period stays fully restorable. The newest snapshot is always kept.
+- **Never locks other devices.** Safety comes from time limits instead:
+
+| Rule | Limit |
+|---|---:|
+| Unreferenced objects are deletable only after | 24 h |
+| Prepared uploads must be published within | 6 h |
+| A device that has not confirmed the newest head must list heads before a sync or publish | after 6 h |
+
+  The last rule matters: without it a device offline past the retention period would see its next generation missing, recreate it and fork the history.
+- **Clock:** object age is measured with the server's clock through a temporary object, never the device clock.
+- **Order:** expired heads are deleted before objects, so no remaining head refers to deleted data. An interrupted run is safe and the next one finishes it. History below a gap is treated as expired.
+- **Fails closed:** any unreadable retained index aborts the plan. Unknown names under `objects/` are never deleted.
+
+Eight rules (the three time limits, server clock, deletion order, history gap, and two parts of live-object marking) were each removed in a temporary copy, and at least one test failed every time. Failing closed and ignoring unknown names have direct tests but were not checked that way. On real Supabase only the preview was exercised, because nothing there is 24 hours old; deletion after the grace period is proven against the simulated server.
+
 ## Real Supabase results — 2026-12-27
 
 Owner's Supabase project, home connection, Windows, Node `fetch`. Three runs with 1,000 notes of 2 KiB; one of them also moved 10 files of 2 MiB. Provider safety check passed, no retries, cleanup confirmed every time.
@@ -103,7 +123,9 @@ Continue only if all of these hold on the real provider:
 
 ## Not done
 
-- Garbage collection and a user-controlled retention period. Old packs, segments and heads accumulate until this exists. A device must list heads, not only probe `n+1`, before publishing once old heads can be deleted; otherwise it could fork.
+- Repacking: a pack stays whole while any chunk in it is live. The plan reports the dead part as `fragmentedBytes`; chunks could later be moved without decrypting them.
+- Caching segments locally for cleanup. A plan reads every index segment of the retained history (one small request per commit), so months of busy history take minutes.
+- A settings and preview UI for retention, and restoring files from an older snapshot. Restoring must upload the content again instead of referring to an old pack.
 - Integration with the planner, recovery journal, local index, settings and history UI.
 - Streaming of very large files; files are currently held in memory while sealed or read.
 - Persisting the last seen generation and commit ID, which is needed to detect a rollback after restart. Withholding new heads cannot be detected by one device alone.

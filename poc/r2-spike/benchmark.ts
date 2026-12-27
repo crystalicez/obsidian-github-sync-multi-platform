@@ -1,6 +1,7 @@
 import { randomBytes, toHex } from "../../src/lib/bytes"
 import { createRepositoryKeys, openRepositoryKeys } from "../../src/lib/object-store/envelope"
 import { assertAtomicCreate } from "../../src/lib/object-store/probe"
+import { planCleanup } from "../../src/lib/object-store/retention"
 import { S3ObjectStore, type HttpTransport, type S3StoreConfig } from "../../src/lib/object-store/s3-store"
 import { SnapshotRepository, type SnapshotPut } from "../../src/lib/object-store/snapshot-repository"
 import { boundedMap } from "../../src/lib/v4/bounded-map"
@@ -97,6 +98,10 @@ export async function runBenchmark(input: BenchmarkInput): Promise<BenchmarkStep
         await b.readFiles(media.map(item => item.path), () => undefined)
       })
     }
+    // Everything is minutes old, so a correct plan based on the server clock selects nothing.
+    const plan = await measure("Preview history cleanup", storeA, () => planCleanup(storeA, a, { historyDays: 1 }))
+    expect(plan.objectKeys.length === 0 && plan.expiredGenerations.length === 0 && plan.oldestRetainedGeneration === 1, "cleanup keeps recent data")
+    expect(plan.waitingBytes === 0 && plan.storedBytes > 0, "cleanup recognizes every live object")
   } catch (error) {
     failure = { error }
   }

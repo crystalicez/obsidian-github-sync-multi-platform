@@ -1,0 +1,151 @@
+import { randomBytes, toHex, utf8ToBytes } from "../bytes"
+import { boundedMap } from "../v4/bounded-map"
+import { numberedKey, parseNumberedKey } from "./numbered"
+import { applySegment, CLEANUP_GRACE_MS, HEAD_FOLDER, OBJECT_FOLDER, type SnapshotRecord, type SnapshotRepository } from "./snapshot-repository"
+import type { ObjectStore } from "./types"
+
+const DAY = 24 * 60 * 60 * 1000
+const DELETE_CONCURRENCY = 6
+
+export interface RetentionPolicy {
+  /** Every snapshot that was current at some moment in this period stays restorable. Minimum 1. */
+  historyDays: number
+}
+
+export interface CleanupPlan {
+  newestGeneration: number
+  oldestRetainedGeneration: number
+  expiredGenerations: number[]
+  /** Unreferenced content and index objects past the grace period. */
+  objectKeys: string[]
+  storedBytes: number
+  deletableBytes: number
+  /** Unreferenced but too new to remove; may belong to an upload in progress. */
+  waitingBytes: number
+  /** Dead ranges inside packs that still hold live chunks. Only repacking could reclaim them. */
+  fragmentedBytes: number
+}
+
+/**
+ * Object timestamps come from the server, so "now" must too: a device clock that runs ahead would
+ * otherwise expire history and uploads early.
+ */
+async function serverNow(store: ObjectStore): Promise<number> {
+  const key = `clock/${toHex(randomBytes(16))}`
+  await store.put(key, utf8ToBytes("now"))
+  try {
+    const time = (await store.list(key, 1)).find(entry => entry.key === key)?.lastModified
+    if (time === undefined || !Number.isFinite(time)) throw new Error("Object store did not report a usable time.")
+    return time
+  } finally {
+    await store.delete(key).catch(() => undefined)
+  }
+}
+
+/**
+ * Read-only apart from one temporary clock object. Any unreadable retained index aborts the plan.
+ *
+ * Why the result is safe to apply later and while other devices sync: an object that is unreferenced
+ * and older than the grace period can never become referenced again, because writers only reference
+ * content of the newest snapshot or content they uploaded within the last few hours.
+ */
+export async function planCleanup(store: ObjectStore, repository: SnapshotRepository, policy: RetentionPolicy): Promise<CleanupPlan> {
+  if (!(policy.historyDays >= 1)) throw new RangeError("History must be kept for at least one day.")
+  const now = await serverNow(store)
+  const [headEntries, objects] = await Promise.all([store.list(`${HEAD_FOLDER}/`), store.list(`${OBJECT_FOLDER}/`)])
+  const heads = headEntries
+    .map(entry => ({ generation: parseNumberedKey(HEAD_FOLDER, entry.key), size: entry.size, lastModified: entry.lastModified }))
+    .sort((a, b) => b.generation - a.generation)
+  const newest = heads[0]
+  if (!newest) throw new Error("There is no snapshot to clean up.")
+
+  // A snapshot stops being current when its successor appears, so that moment starts its retention.
+  const cutoff = now - policy.historyDays * DAY
+  let oldest = newest.generation
+  for (let index = 1; index < heads.length; index++) {
+    // Below a gap an interrupted cleanup already began removing history, even if the policy is longer now.
+    if (heads[index]!.generation !== heads[index - 1]!.generation - 1) break
+    const replacedAt = heads[index - 1]!.lastModified
+    // `!(a < b)` also keeps a snapshot whose timestamp is unusable.
+    if (!(replacedAt < cutoff)) oldest = heads[index]!.generation
+  }
+
+  const live = await collectLive(repository, newest.generation, oldest)
+  const plan: CleanupPlan = {
+    newestGeneration: newest.generation, oldestRetainedGeneration: oldest,
+    expiredGenerations: heads.filter(head => head.generation < oldest).map(head => head.generation).sort((a, b) => a - b),
+    objectKeys: [], storedBytes: 0, deletableBytes: 0, waitingBytes: 0, fragmentedBytes: 0,
+  }
+  for (const head of heads) {
+    plan.storedBytes += head.size
+    if (head.generation < oldest) plan.deletableBytes += head.size
+  }
+  for (const object of objects) {
+    plan.storedBytes += object.size
+    const id = object.key.slice(OBJECT_FOLDER.length + 1)
+    if (live.segments.has(id)) continue
+    const chunks = live.packs.get(id)
+    if (chunks) {
+      plan.fragmentedBytes += Math.max(0, object.size - [...chunks.values()].reduce((sum, length) => sum + length, 0))
+    } else if (/^[0-9a-f]{32}$/u.test(id) && object.lastModified < now - CLEANUP_GRACE_MS) {
+      plan.objectKeys.push(object.key)
+      plan.deletableBytes += object.size
+    } else {
+      plan.waitingBytes += object.size
+    }
+  }
+  return plan
+}
+
+/**
+ * Expired heads go first, so no remaining head ever refers to a deleted object. Stopping at any point
+ * leaves a valid repository, and the next cleanup removes what is left.
+ */
+export async function applyCleanup(store: ObjectStore, plan: CleanupPlan, onProgress?: (done: number, total: number) => void): Promise<void> {
+  const total = plan.expiredGenerations.length + plan.objectKeys.length
+  let done = 0
+  const remove = async (key: string): Promise<void> => {
+    await store.delete(key)
+    onProgress?.(++done, total)
+  }
+  await boundedMap(plan.expiredGenerations, DELETE_CONCURRENCY, generation => remove(numberedKey(HEAD_FOLDER, generation)))
+  await boundedMap(plan.objectKeys, DELETE_CONCURRENCY, remove)
+}
+
+interface LiveObjects {
+  segments: Set<string>
+  /** Pack ID to its live chunks as offset -> length. */
+  packs: Map<string, Map<number, number>>
+}
+
+/**
+ * Marks exactly what generations `oldest..newest` need. Heads that share a base differ only in how many
+ * deltas they list, so reading the last head of each run describes the whole run.
+ */
+async function collectLive(repository: SnapshotRepository, newest: number, oldest: number): Promise<LiveObjects> {
+  const live: LiveObjects = { segments: new Set(), packs: new Map() }
+  const mark = (records: Iterable<SnapshotRecord>): void => {
+    for (const record of records) for (const chunk of record.chunks) {
+      const chunks = live.packs.get(chunk.object) ?? new Map<number, number>()
+      chunks.set(chunk.offset, chunk.length)
+      live.packs.set(chunk.object, chunks)
+    }
+  }
+  for (let last = newest; last >= oldest;) {
+    const head = await repository.loadHead(last)
+    const first = head.base === null ? 1 : last - head.deltas.length
+    if (first < 1 || (head.base === null && head.deltas.length !== last)) throw new Error("Snapshot index chain is inconsistent.")
+    const ids = [...(head.base === null ? [] : [head.base]), ...head.deltas]
+    for (const id of ids) live.segments.add(id)
+    const files = new Map<string, SnapshotRecord>()
+    const segments = await repository.loadSegments(ids)
+    segments.forEach((segment, index) => {
+      applySegment(files, segment)
+      const generation = first + index
+      if (generation === Math.max(first, oldest)) mark(files.values())
+      else if (generation > oldest) mark(segment.puts)
+    })
+    last = first - 1
+  }
+  return live
+}

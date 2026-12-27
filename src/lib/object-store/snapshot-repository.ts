@@ -4,10 +4,10 @@ import { decryptV4Payload, encryptV4Payload, V4_ENCRYPTED_PAYLOAD_OVERHEAD_BYTES
 import { normalizeV4VaultPath } from "../v4/paths"
 import type { RepositoryKeys } from "./envelope"
 import { newestNumber, numberedKey } from "./numbered"
-import { ObjectStoreOutcomeUnknownError, type ObjectGetResult, type ObjectStore } from "./types"
+import { ObjectStoreOutcomeUnknownError, type ObjectStore } from "./types"
 
 const FORMAT_VERSION = 1
-const HEAD_FOLDER = "heads"
+export const HEAD_FOLDER = "heads"
 export const CHUNK_BYTES = 4 * 1024 * 1024
 export const PACK_BYTES = 8 * 1024 * 1024
 export const MAX_DELTAS = 32
@@ -17,6 +17,16 @@ const MAX_PUBLISH_ATTEMPTS = 6
 const CRYPTO_CONCURRENCY = 16
 const MAX_BATCH_FILES = 64
 const ID = /^[0-9a-f]{32}$/u
+const HOUR = 60 * 60 * 1000
+/**
+ * Cleanup never removes an object or a superseded head younger than this. The two limits below are
+ * far shorter, which is what makes cleanup safe without locking out other devices.
+ */
+export const CLEANUP_GRACE_MS = 24 * HOUR
+/** Uploaded content must be published within this time, or it could already have been cleaned up. */
+const MAX_PREPARED_AGE_MS = 6 * HOUR
+/** After this long a missing "next head" may have been cleaned up, so the heads must be listed. */
+const MAX_UNCONFIRMED_MS = 6 * HOUR
 
 /** A byte range of one immutable pack holding one independently encrypted chunk. */
 export interface ChunkRef {
@@ -47,13 +57,13 @@ export interface SnapshotChanges {
   deletes?: readonly string[]
 }
 
-interface Segment {
+export interface SnapshotSegment {
   version: typeof FORMAT_VERSION
   puts: SnapshotRecord[]
   deletes: string[]
 }
 
-interface Head {
+export interface SnapshotHead {
   version: typeof FORMAT_VERSION
   generation: number
   commitId: string
@@ -65,9 +75,15 @@ interface Head {
 
 export interface PreparedCommit {
   commitId: string
-  segment: Segment
+  segment: SnapshotSegment
   baseVersions: ReadonlyMap<string, string | undefined>
   uploads: Promise<void>
+  startedAt: number
+}
+
+export interface SnapshotRepositoryOptions {
+  concurrency?: number
+  now?: () => number
 }
 
 /** Another device changed the same paths. The caller's planner must resolve them. */
@@ -79,7 +95,8 @@ export class SnapshotPathConflictError extends Error {
 }
 
 const newId = (): string => toHex(randomBytes(16))
-const objectKey = (id: string): string => `objects/${id}`
+export const OBJECT_FOLDER = "objects"
+const objectKey = (id: string): string => `${OBJECT_FOLDER}/${id}`
 
 function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
@@ -105,10 +122,18 @@ function assertRecord(record: SnapshotRecord): void {
  * lists one base segment and a short run of deltas, so a small edit costs three writes.
  */
 export class SnapshotRepository {
-  private head: Head | null = null
+  private head: SnapshotHead | null = null
   private files = new Map<string, SnapshotRecord>()
 
-  constructor(private readonly store: ObjectStore, private readonly keys: RepositoryKeys, private readonly concurrency = 6) {}
+  /** When this device last knew its head to be the newest one. */
+  private confirmedAt: number | undefined
+  private readonly concurrency: number
+  private readonly now: () => number
+
+  constructor(private readonly store: ObjectStore, private readonly keys: RepositoryKeys, options: SnapshotRepositoryOptions = {}) {
+    this.concurrency = options.concurrency ?? 6
+    this.now = options.now ?? (() => Date.now())
+  }
 
   get records(): ReadonlyMap<string, SnapshotRecord> { return this.files }
   get generation(): number { return this.head?.generation ?? 0 }
@@ -116,21 +141,25 @@ export class SnapshotRepository {
   /** Returns false when nothing newer exists; that costs a single request. */
   async refresh(): Promise<boolean> {
     const known = this.head
-    let result: ObjectGetResult = { status: "missing" }
-    let generation = this.generation + 1
-    if (known) {
-      result = await this.store.get(numberedKey(HEAD_FOLDER, generation))
-      if (result.status === "missing") return false
+    const startedAt = this.now()
+    const probed = known && this.within(this.confirmedAt, MAX_UNCONFIRMED_MS)
+      ? await this.store.get(numberedKey(HEAD_FOLDER, this.generation + 1))
+      : undefined
+    if (probed?.status === "missing") {
+      this.confirmedAt = startedAt
+      return false
     }
-    const newest = await newestNumber(this.store, HEAD_FOLDER)
-    if (!known && newest === 0) return false
-    // A stale listing is harmless: publishing finds the generation taken and refreshes again.
-    if (newest > generation || !known) {
-      generation = newest
-      result = await this.store.get(numberedKey(HEAD_FOLDER, generation))
+    const listed = await newestNumber(this.store, HEAD_FOLDER)
+    if (listed < this.generation) throw new Error("Remote snapshot head disappeared.")
+    // A stale listing after a successful probe is harmless: that head is used and the next call continues.
+    const generation = probed ? Math.max(listed, this.generation + 1) : listed
+    if (generation === this.generation) {
+      this.confirmedAt = startedAt
+      return false
     }
-    if (result.status !== "found") throw new Error("Remote snapshot head disappeared.")
-    const next = await this.decodeHead(result.bytes, generation)
+    const next = await (probed?.status === "found" && generation === this.generation + 1
+      ? this.decodeHead(probed.bytes, generation)
+      : this.loadHead(generation))
     const distance = known ? next.generation - known.generation : 0
     if (known && distance < next.recent.length && next.recent[distance] !== known.commitId) {
       throw new Error("Remote snapshot history diverged from this device.")
@@ -138,13 +167,32 @@ export class SnapshotRepository {
     const incremental = known !== null && next.base === known.base
       && known.deltas.every((id, index) => next.deltas[index] === id)
     const missing = incremental ? next.deltas.slice(known.deltas.length) : [...(next.base ? [next.base] : []), ...next.deltas]
-    const segments = await boundedMap(missing, this.concurrency, id => this.readSegment(id))
+    const segments = await this.loadSegments(missing)
     // Build aside so a failed read never leaves a half-applied snapshot.
     const files = incremental ? new Map(this.files) : new Map<string, SnapshotRecord>()
     for (const segment of segments) applySegment(files, segment)
     this.files = files
     this.head = next
+    this.confirmedAt = startedAt
     return true
+  }
+
+  async loadHead(generation: number): Promise<SnapshotHead> {
+    const result = await this.store.get(numberedKey(HEAD_FOLDER, generation))
+    if (result.status !== "found") throw new Error("Remote snapshot head disappeared.")
+    return this.decodeHead(result.bytes, generation)
+  }
+
+  async loadSegments(ids: readonly string[]): Promise<SnapshotSegment[]> {
+    return boundedMap(ids, this.concurrency, id => this.readSegment(id))
+  }
+
+  /** The complete file list of any generation that cleanup has retained. */
+  async loadSnapshot(generation: number): Promise<Map<string, SnapshotRecord>> {
+    const head = await this.loadHead(generation)
+    const files = new Map<string, SnapshotRecord>()
+    for (const segment of await this.loadSegments([...(head.base ? [head.base] : []), ...head.deltas])) applySegment(files, segment)
+    return files
   }
 
   async commit(changes: SnapshotChanges): Promise<void> {
@@ -153,6 +201,7 @@ export class SnapshotRepository {
 
   /** Encrypts and starts uploading content. Nothing becomes visible until `publish`. */
   async prepare(changes: SnapshotChanges): Promise<PreparedCommit> {
+    const startedAt = this.now()
     const puts = changes.puts ?? []
     const deletes = (changes.deletes ?? []).map(normalizeV4VaultPath)
     const paths = [...puts.map(put => normalizeV4VaultPath(put.path)), ...deletes]
@@ -187,7 +236,7 @@ export class SnapshotRepository {
     }
     const done = uploads.done()
     done.catch(() => undefined) // Reported by publish().
-    return { commitId: newId(), segment: { version: FORMAT_VERSION, puts: records, deletes }, baseVersions, uploads: done }
+    return { commitId: newId(), segment: { version: FORMAT_VERSION, puts: records, deletes }, baseVersions, uploads: done, startedAt }
   }
 
   /**
@@ -198,6 +247,9 @@ export class SnapshotRepository {
     if (commit.baseVersions.size === 0) return
     let delta: string | undefined
     for (let attempt = 1; attempt <= MAX_PUBLISH_ATTEMPTS; attempt++) {
+      // Without a recent confirmation the next generation may have existed and been cleaned up;
+      // creating it again would fork the history.
+      if (!this.within(this.confirmedAt, MAX_UNCONFIRMED_MS)) await this.refresh()
       const conflicts = [...commit.baseVersions].filter(([path, version]) => this.files.get(path)?.version !== version).map(([path]) => path)
       if (conflicts.length > 0) {
         await commit.uploads
@@ -214,7 +266,7 @@ export class SnapshotRepository {
         const [id] = await Promise.all([delta ?? this.writeSegment(commit.segment), commit.uploads])
         segment = delta = id
       }
-      const next: Head = {
+      const next: SnapshotHead = {
         version: FORMAT_VERSION,
         generation: this.generation + 1,
         commitId: commit.commitId,
@@ -223,10 +275,14 @@ export class SnapshotRepository {
         recent: [commit.commitId, ...(this.head?.recent ?? [])].slice(0, MAX_RECENT_COMMITS),
       }
       const bytes = await encryptV4Payload(this.keys.indexKey, utf8ToBytes(JSON.stringify(next)), this.headContext(next.generation))
+      if (!this.within(commit.startedAt, MAX_PREPARED_AGE_MS)) throw new Error("Prepared changes are too old to publish; prepare them again.")
+      if (!this.within(this.confirmedAt, MAX_UNCONFIRMED_MS)) continue
+      const startedAt = this.now()
       try {
         if (await this.store.create(numberedKey(HEAD_FOLDER, next.generation), bytes) === "created") {
           this.files = files
           this.head = next
+          this.confirmedAt = startedAt
           return
         }
       } catch (error) {
@@ -241,7 +297,11 @@ export class SnapshotRepository {
   }
 
   /** Reads verified contents, fetching one bounded range per pack. */
-  async readFiles(paths: readonly string[], onFile: (record: SnapshotRecord, bytes: Uint8Array) => Promise<void> | void): Promise<void> {
+  async readFiles(
+    paths: readonly string[],
+    onFile: (record: SnapshotRecord, bytes: Uint8Array) => Promise<void> | void,
+    files: ReadonlyMap<string, SnapshotRecord> = this.files,
+  ): Promise<void> {
     interface Pending { record: SnapshotRecord; parts: Uint8Array[]; remaining: number }
     const byObject = new Map<string, Array<{ file: Pending; index: number; chunk: ChunkRef }>>()
     const finish = async (file: Pending): Promise<void> => {
@@ -250,7 +310,7 @@ export class SnapshotRepository {
       await onFile(file.record, bytes)
     }
     for (const path of new Set(paths)) {
-      const record = this.files.get(path)
+      const record = files.get(path)
       if (!record) throw new Error("Snapshot path does not exist.")
       const file: Pending = { record, parts: [], remaining: record.chunks.length }
       if (record.chunks.length === 0) await finish(file)
@@ -271,6 +331,12 @@ export class SnapshotRepository {
         if (--file.remaining === 0) await finish(file)
       })
     })
+  }
+
+  /** A clock that moved backwards counts as expired. */
+  private within(since: number | undefined, limit: number): boolean {
+    const elapsed = since === undefined ? -1 : this.now() - since
+    return elapsed >= 0 && elapsed < limit
   }
 
   private async seal(put: SnapshotPut): Promise<{ record: SnapshotRecord; chunks: Uint8Array[] }> {
@@ -297,26 +363,26 @@ export class SnapshotRepository {
     return { kind: "index" as const, aad: `object-store:${this.keys.repoId}:${id}` }
   }
 
-  private async writeSegment(segment: Segment): Promise<string> {
+  private async writeSegment(segment: SnapshotSegment): Promise<string> {
     const id = newId()
     await this.store.put(objectKey(id), await encryptV4Payload(this.keys.indexKey, utf8ToBytes(JSON.stringify(segment)), this.segmentContext(id)))
     return id
   }
 
-  private async readSegment(id: string): Promise<Segment> {
+  private async readSegment(id: string): Promise<SnapshotSegment> {
     const result = await this.store.get(objectKey(id))
     if (result.status !== "found") throw new Error("Snapshot index segment is missing.")
     const plaintext = await decryptV4Payload(this.keys.indexKey, result.bytes, this.segmentContext(id))
-    const segment = JSON.parse(new TextDecoder().decode(plaintext)) as Segment
+    const segment = JSON.parse(new TextDecoder().decode(plaintext)) as SnapshotSegment
     if (segment?.version !== FORMAT_VERSION || !Array.isArray(segment.puts) || !Array.isArray(segment.deletes)
       || !segment.deletes.every(path => typeof path === "string")) throw new Error("Invalid snapshot index segment.")
     segment.puts.forEach(assertRecord)
     return segment
   }
 
-  private async decodeHead(bytes: Uint8Array, generation: number): Promise<Head> {
+  private async decodeHead(bytes: Uint8Array, generation: number): Promise<SnapshotHead> {
     const plaintext = await decryptV4Payload(this.keys.indexKey, bytes, this.headContext(generation))
-    const head = JSON.parse(new TextDecoder().decode(plaintext)) as Head
+    const head = JSON.parse(new TextDecoder().decode(plaintext)) as SnapshotHead
     const ids = (value: unknown, maximum: number): boolean => Array.isArray(value) && value.length <= maximum
       && value.every(id => typeof id === "string" && ID.test(id))
     if (head?.version !== FORMAT_VERSION || head.generation !== generation || !ids([head.commitId], 1)
@@ -328,7 +394,7 @@ export class SnapshotRepository {
   }
 }
 
-function applySegment(files: Map<string, SnapshotRecord>, segment: Segment): void {
+export function applySegment(files: Map<string, SnapshotRecord>, segment: SnapshotSegment): void {
   for (const path of segment.deletes) files.delete(path)
   for (const record of segment.puts) files.set(record.path, record)
 }

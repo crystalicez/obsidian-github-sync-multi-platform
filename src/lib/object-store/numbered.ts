@@ -12,9 +12,12 @@ export function numberedKey(folder: string, number: number): string {
 /** Returns 0 when the folder is empty. */
 export async function newestNumber(store: ObjectStore, folder: string): Promise<number> {
   const [newest] = await store.list(`${folder}/`, 1)
-  if (!newest) return 0
-  const suffix = newest.key.slice(folder.length + 1)
+  return newest ? parseNumberedKey(folder, newest.key) : 0
+}
+
+export function parseNumberedKey(folder: string, key: string): number {
+  const suffix = key.slice(folder.length + 1)
   const number = LIMIT - Number(suffix)
-  if (!/^\d{12}$/u.test(suffix) || numberedKey(folder, number) !== newest.key) throw new Error("Object store returned an invalid sequence key.")
+  if (!/^\d{12}$/u.test(suffix) || numberedKey(folder, number) !== key) throw new Error("Object store returned an invalid sequence key.")
   return number
 }

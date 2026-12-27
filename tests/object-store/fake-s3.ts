@@ -15,11 +15,13 @@ export interface FakeS3Options {
   racyWriteConditions?: boolean
   /** Supabase serves S3 below /storage/v1/s3. */
   basePath?: string
+  /** Server clock used for LastModified. */
+  now?: () => number
 }
 
 export interface FakeS3 {
   endpoint: string
-  objects: Map<string, { bytes: Buffer }>
+  objects: Map<string, { bytes: Buffer; modified?: number }>
   log: Array<{ method: string; key: string; status: number }>
   options: FakeS3Options
   close(): Promise<void>
@@ -47,7 +49,7 @@ export async function startFakeS3(options: FakeS3Options = {}): Promise<FakeS3> 
       const page = keys.slice(0, Math.min(options.pageSize ?? 1_000, Number(url.searchParams.get("max-keys") ?? 1_000)))
       const truncated = page.length < keys.length
       return { status: 200, body: `<ListBucketResult><IsTruncated>${truncated}</IsTruncated>${
-        page.map(item => `<Contents><Key>${item}</Key><LastModified>2026-12-27T00:00:00.000Z</LastModified><Size>${objects.get(item)!.bytes.length}</Size></Contents>`).join("")
+        page.map(item => `<Contents><Key>${item}</Key><LastModified>${new Date(objects.get(item)!.modified ?? 0).toISOString()}</LastModified><Size>${objects.get(item)!.bytes.length}</Size></Contents>`).join("")
       }${truncated ? `<NextContinuationToken>${page.at(-1)}</NextContinuationToken>` : ""}</ListBucketResult>` }
     }
     if (request.method === "GET") {
@@ -65,7 +67,7 @@ export async function startFakeS3(options: FakeS3Options = {}): Promise<FakeS3> 
       if (!options.ignoreWriteConditions && header("if-none-match") === "*" && exists) {
         return { status: 412, body: "<Error><Code>PreconditionFailed</Code></Error>" }
       }
-      objects.set(key, { bytes: body })
+      objects.set(key, { bytes: body, modified: options.now?.() ?? Date.now() })
       return { status: 200 }
     }
     if (request.method === "DELETE") {
