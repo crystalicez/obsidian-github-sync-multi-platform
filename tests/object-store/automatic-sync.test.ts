@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
 import test from "node:test"
-import { Notice, setRequestUrlHandler } from "obsidian"
-import { PluginHost, speedUpTimers } from "../helpers/plugin-host"
+import { modalButtons, Notice, resetModalTestState, setRequestUrlHandler } from "obsidian"
+import { PluginHost, SettingsPage, speedUpTimers } from "../helpers/plugin-host"
 import { waitForCondition } from "../helpers/wait-for"
 import { type Device, onPublish, withServer } from "./runtime-device"
 
@@ -75,6 +75,8 @@ test("F1 a renamed folder keeps the history of its notes", async () => {
 
 test("F7 scheduled sync runs repeatedly and downloads what another device sent", async () => {
   await withHost({ syncOnStartup: false, scheduledSyncEnabled: true, scheduledSyncIntervalSeconds: 30 }, async (host, phone) => {
+    await new Promise(resolve => setTimeout(resolve, 20_000))
+    assert.equal(host.requests, 0, "the interval is in seconds")
     await waitForCondition(() => host.vault.text["start.md"] === "start", "the first scheduled sync", 10_000)
     phone.write("later.md", "later")
     await phone.mustSync()
@@ -102,7 +104,11 @@ test("B1 sync resumes by itself after the connection was lost", async () => {
     await waitForCondition(() => host.status === "failed", "the second failure")
     assert.equal(Notice.messages.length, notices + 1, "the same problem is reported once")
 
+    const before = host.requests
+    const lost = Date.now()
     host.goOnline()
+    await waitForCondition(() => host.requests > before, "the sync after the connection came back")
+    assert.ok(Date.now() - lost < 1_000, "it waited for the next retry, 30 seconds after the last one")
     await synced(host)
     await phone.mustSync()
     assert.equal(phone.text["offline.md"], "still offline")
@@ -339,5 +345,66 @@ test("who syncs only by hand is not told that automatic sync is paused", async (
     assert.match(shown[0]!, /could not be reached\. Select Sync now to try again\./u)
     host.plugin.updateStatusBar()
     assert.doesNotMatch(host.plugin.statusBarItem.flattenText(), /retry|paused/iu)
+  })
+})
+
+test("F7 files that sync itself writes or deletes are not queued as edits", async () => {
+  await withHost({ syncOnStartup: true }, async (host, phone) => {
+    await synced(host)
+    phone.write("later.md", "later")
+    phone.write("start.md", "changed")
+    phone.vault.delete("Old/a.md")
+    phone.runtime.enqueueRescan()
+    await phone.mustSync()
+    await host.plugin.v4Runtime.scheduledSync()
+    assert.deepEqual(host.vault.text, { "Old/Sub/b.md": "b", "later.md": "later", "start.md": "changed" })
+    assert.equal(host.plugin.v4Runtime.pendingCount, 0)
+    const { requests } = host
+    await new Promise(resolve => setTimeout(resolve, 10_000))
+    assert.equal(host.requests, requests)
+  })
+})
+
+test("F7 the answer to a conflict decides which version every device gets", async () => {
+  for (const [button, winner] of [["Use local", "computer"], ["Use remote", "phone"]] as const) {
+    await withHost({ syncOnStartup: true, conflictPolicy: "ask" }, async (host, phone) => {
+      await synced(host)
+      phone.write("start.md", "phone")
+      await phone.mustSync()
+      resetModalTestState()
+      host.vault.write("start.md", "computer")
+      await waitForCondition(() => modalButtons.length > 0, "the question")
+      modalButtons.find(({ text }) => text === button)!.click()
+      await synced(host)
+      await phone.mustSync()
+      assert.deepEqual([host.vault.text["start.md"], phone.text["start.md"]], [winner, winner], button)
+    })
+  }
+})
+
+test("F7 storage that is set up on the Settings page works", async () => {
+  await withHost({}, async (configured, phone) => {
+    const { s3Endpoint, s3Bucket, s3Prefix, s3AccessKeyId } = configured.plugin.settings
+    const host = new PluginHost()
+    try {
+      await host.start()
+      const page = new SettingsPage(host)
+      try {
+        page.enter("Sync storage", "s3")
+        page.enter("Endpoint", s3Endpoint)
+        page.enter("Bucket", s3Bucket)
+        page.enter("Folder", s3Prefix)
+        page.enter("Access key ID", s3AccessKeyId)
+        page.enter("Secret access key", "test")
+        page.enter("Encryption passphrase", "correct horse")
+        page.enter("Keep old versions (days)", "77")
+        await page.save()
+      } finally { page.close() }
+      await host.restart()
+      assert.equal(host.plugin.settings.s3HistoryDays, 77)
+      await synced(host)
+      await phone.mustSync()
+      assert.deepEqual(host.vault.text, phone.text)
+    } finally { host.stop() }
   })
 })
