@@ -1,5 +1,3 @@
-import { normalizeV4VaultPath } from "./paths";
-
 export interface V4CompiledIgnoreRules {
   patterns: RegExp[];
 }
@@ -14,6 +12,5 @@ export function compileV4IgnorePathRegex(source: string): V4CompiledIgnoreRules 
 }
 
 export function isV4IgnoredPath(path: string, rules: V4CompiledIgnoreRules): boolean {
-  const normalized = normalizeV4VaultPath(path);
-  return rules.patterns.some(pattern => pattern.test(normalized));
+  return rules.patterns.some(pattern => pattern.test(path));
 }

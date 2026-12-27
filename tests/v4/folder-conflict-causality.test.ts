@@ -320,29 +320,25 @@ test("case-only folder rename preserves descendant identities without conflict c
   assert.equal(recordAt(fresh.index, "folder/b.md").fileId, bId)
 })
 
-test("folder rename into an NFC/case-equivalent namespace fails before remote mutation", async () => {
+test("folder rename into an NFC/case-equivalent namespace leaves the file out and deletes nothing", async () => {
   const github = new MemoryGitHub()
   const vault = new MemoryVault()
   vault.files.set("folder/café.md", { bytes: enc("primary\n"), mtime: 1 })
   vault.files.set("spare/café.md", { bytes: enc("different identity\n"), mtime: 1 })
   const index = createEmptyV4LocalIndex({ repoId: "o/r#main", deviceId: "collision", mode: "plaintext", pathLayout: "plaintext-v1" })
   await session(github, vault, index).sync({ operation: "forcePush", allowThresholdOverride: false })
-  const headBefore = github.ref?.sha
 
   const moved = vault.files.get("spare/café.md")!
   vault.files.delete("spare/café.md")
   vault.files.set("FOLDER/CAFÉ.md", { bytes: new Uint8Array(moved.bytes), mtime: 2 })
 
-  await assert.rejects(
-    session(github, vault, index).sync({
-      operation: "normal",
-      allowThresholdOverride: false,
-      changes: [{ type: "folderRename", oldPath: "spare", path: "FOLDER", mtime: 2 }],
-    }),
-    /path collision/iu,
-  )
+  await session(github, vault, index).sync({
+    operation: "normal",
+    allowThresholdOverride: false,
+    changes: [{ type: "folderRename", oldPath: "spare", path: "FOLDER", mtime: 2 }],
+  })
 
-  assert.equal(github.ref?.sha, headBefore)
-  assert.deepEqual(conflictCopies(vault), [])
-  assert.deepEqual(sortedPaths(vault), ["FOLDER/CAFÉ.md", "folder/café.md"].sort())
+  const restored = (await freshPull(github)).vault.files
+  assert.deepEqual([...restored.values()].map(file => new TextDecoder().decode(file.bytes)).sort(), ["different identity\n", "primary\n"])
+  assert.equal(new Set([...restored.keys()].map(path => path.normalize("NFC").toLowerCase())).size, 2)
 })

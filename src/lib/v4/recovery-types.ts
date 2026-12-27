@@ -34,9 +34,20 @@ export interface V4RecoveryTrashMutation {
   kind: "trash"
   path: string
   precondition: V4LocalTargetPrecondition
+  /** The mutation that writes this file under its new name. Without it the file stays. */
+  after?: string
 }
 
-export type V4RecoveryLocalMutation = V4RecoveryStageMutation | V4RecoveryTrashMutation
+/** Gives a file another name without changing its content; the precondition is about `from`. */
+export interface V4RecoveryRenameMutation {
+  id: string
+  kind: "rename"
+  from: string
+  path: string
+  precondition: V4LocalTargetPrecondition
+}
+
+export type V4RecoveryLocalMutation = V4RecoveryStageMutation | V4RecoveryTrashMutation | V4RecoveryRenameMutation
 
 /** Candidate-bound identity evidence for a new file published from the local Vault. */
 export interface V4RecoveryPublishedCreate {

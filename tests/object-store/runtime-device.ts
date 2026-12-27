@@ -58,6 +58,14 @@ class MemoryVault {
   async modifyBinary(file: TFile, value: ArrayBuffer): Promise<void> { this.set(file.path, new Uint8Array(value)) }
   async createBinary(path: string, value: ArrayBuffer): Promise<TFile> { this.set(path, new Uint8Array(value)); return this.files.get(path)! }
   async createFolder(): Promise<void> {}
+  /** Like Obsidian, this keeps the file object and its time. */
+  async rename(file: TFile, to: string): Promise<void> {
+    const bytes = this.bytes.get(file.path)!
+    this.delete(file.path)
+    file.path = to
+    this.bytes.set(to, bytes)
+    this.files.set(to, file)
+  }
 }
 
 export interface DeviceOptions {

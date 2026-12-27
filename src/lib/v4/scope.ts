@@ -1,40 +1,46 @@
 import { compileV4IgnorePathRegex, isV4IgnoredPath } from "./ignore";
 import { normalizeV4VaultPath } from "./paths";
-import { V4_ROOT } from "./protocol-types";
 
 export interface V4ScopeSettings {
   configDir: string;
   pluginId: string;
   ignorePathRegex: string;
+  /** These three have no effect: Obsidian does not list hidden files, so a missing one would look deleted. */
   syncObsidianConfig: boolean;
   syncBookmarks: boolean;
   syncPlugins: boolean;
 }
 
-function isHardExcludedConfigPath(path: string, configDir: string, pluginId: string): boolean {
-  const relative = path.slice(configDir.length + 1);
-  if (relative === "workspace.json" || relative === "workspace-mobile.json") return true;
-  if (/^(cache|logs?|temp|tmp)(\/|$)/iu.test(relative)) return true;
-  return relative === `plugins/${pluginId}` || relative.startsWith(`plugins/${pluginId}/`);
+/**
+ * Spellings that some file system treats as the same name: another case, another Unicode form, or characters
+ * that macOS ignores. Only for comparing with protected names, so being too broad here does no harm.
+ */
+function foldProtectedName(path: string): string {
+  return path.replace(/\p{Default_Ignorable_Code_Point}/gu, "").normalize("NFC").toUpperCase().toLowerCase();
 }
 
 export function isPathInV4SyncScope(path: string, settings: V4ScopeSettings): boolean {
   return createV4ScopePredicate(settings)(path);
 }
 
-export function createV4ScopePredicate(settings: V4ScopeSettings): (path: string) => boolean {
+/** Files of the user's notes that no ignore rule excludes, whether or not their names can be synced. */
+export function createV4WantedPredicate(settings: V4ScopeSettings): (path: string) => boolean {
   const rules = compileV4IgnorePathRegex(settings.ignorePathRegex);
-  const configDir = normalizeV4VaultPath(settings.configDir);
+  const configDir = foldProtectedName(normalizeV4VaultPath(settings.configDir));
   return (path: string) => {
-  const normalized = normalizeV4VaultPath(path);
-  if (normalized === V4_ROOT || normalized.startsWith(`${V4_ROOT}/`)) return false;
-  if (isV4IgnoredPath(normalized, rules)) return false;
-  if (normalized !== configDir && !normalized.startsWith(`${configDir}/`)) return true;
-  if (normalized === configDir || isHardExcludedConfigPath(normalized, configDir, settings.pluginId)) return false;
-  const relative = normalized.slice(configDir.length + 1);
-  if (relative === "bookmarks.json") return settings.syncBookmarks;
-  if (relative === "community-plugins.json") return settings.syncPlugins;
-  if (relative === "plugins" || relative.startsWith("plugins/")) return settings.syncPlugins;
-  return settings.syncObsidianConfig;
+    const folded = foldProtectedName(path);
+    // Hidden files hold Obsidian's settings and plugin code, Git data and this plugin's own files.
+    if (folded.split("/").some(segment => segment.startsWith("."))) return false;
+    if (folded === configDir || folded.startsWith(`${configDir}/`)) return false;
+    return !isV4IgnoredPath(path, rules);
+  };
+}
+
+export function createV4ScopePredicate(settings: V4ScopeSettings): (path: string) => boolean {
+  const wanted = createV4WantedPredicate(settings);
+  return (path: string) => {
+    let normalized: string;
+    try { normalized = normalizeV4VaultPath(path); } catch { return false; }
+    return wanted(normalized);
   };
 }

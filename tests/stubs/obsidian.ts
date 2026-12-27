@@ -21,10 +21,16 @@ export class TFolder extends TAbstractFile {}
 
 export class Notice {
   static messages: string[] = [];
+  static last: Notice | undefined;
+  messageEl = new ElementStub();
+  hidden = false;
 
   constructor(message: string) {
     Notice.messages.push(message);
+    Notice.last = this;
   }
+
+  hide() { this.hidden = true; }
 }
 
 export const modalEvents: string[] = [];
@@ -143,7 +149,8 @@ export class ElementStub {
   }
 
   getBoundingClientRect() { return { left: 0, width: 300 }; }
-  addEventListener(_type: string, _listener: unknown) {}
+  readonly listeners = new Map<string, () => void>();
+  addEventListener(type: string, listener: unknown) { this.listeners.set(type, listener as () => void); }
   setPointerCapture(_pointerId: number) {}
   releasePointerCapture(_pointerId: number) {}
 }

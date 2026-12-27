@@ -42,24 +42,6 @@ test("v4 planner treats a rename as one logical push", () => {
   assert.equal(plan.changedFiles, 1);
 });
 
-test("v4 normal sync rejects different identities that collide across local and remote namespaces", () => {
-  for (const [localPath, remotePath] of [
-    ["note.md", "note.md"],
-    ["Foo.md", "foo.md"],
-    ["é.md", "e\u0301.md"],
-  ] as const) {
-    assert.throws(
-      () => planV4Sync({
-        operation: "normal",
-        base: [],
-        local: [file(localPath, "local-id", "local")],
-        remote: [file(remotePath, "remote-id", "remote")],
-      }),
-      /V4 path collision across local\/remote state/u,
-    );
-  }
-});
-
 test("v4 planner allows a same-identity case-only rename", () => {
   const plan = planV4Sync({
     operation: "normal",
@@ -111,28 +93,4 @@ test("v4 normal sync allows a remote delete-recreate when local still matches th
   ]);
   assert.equal(plan.pushes.length, 0);
   assert.equal(plan.conflicts.length, 0);
-});
-
-test("v4 normal sync rejects replacement colliding with a concurrently changed base lineage", () => {
-  assert.throws(
-    () => planV4Sync({
-      operation: "normal",
-      base: [file("same.md", "old-id", "base")],
-      local: [file("same.md", "new-id", "local-new")],
-      remote: [file("same.md", "old-id", "remote-edited")],
-    }),
-    /V4 path collision across local\/remote state/u,
-  );
-});
-
-test("v4 normal sync rejects two independent replacements of the same base namespace", () => {
-  assert.throws(
-    () => planV4Sync({
-      operation: "normal",
-      base: [file("same.md", "old-id", "base")],
-      local: [file("same.md", "local-new-id", "local-new")],
-      remote: [file("same.md", "remote-new-id", "remote-new")],
-    }),
-    /V4 path collision across local\/remote state/u,
-  );
 });

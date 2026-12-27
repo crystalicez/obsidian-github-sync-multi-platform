@@ -1,4 +1,6 @@
-import { TFile, Vault, type FileManager } from "obsidian";
+import { TFile, TFolder, Vault, type FileManager, type TAbstractFile } from "obsidian";
+import { V4FileUnavailableError } from "./v4/local-io";
+import { v4PathKey } from "./v4/paths";
 
 const TRANSIENT_VAULT_READ_ERROR_CODES = new Set(["EBUSY", "EPERM", "EAGAIN", "EMFILE"]);
 const VAULT_READ_RETRY_DELAYS_MS = [25, 50, 100, 200, 400, 800];
@@ -32,12 +34,37 @@ export async function readVaultFileBytes(vault: Vault, file: TFile): Promise<Uin
   return new Uint8Array(await retryTransientVaultRead(() => vault.readBinary(file)));
 }
 
+function siblingWithSameName(vault: Vault, path: string): TAbstractFile | undefined {
+  const parentPath = path.split("/").slice(0, -1).join("/");
+  const parent = parentPath ? vault.getAbstractFileByPath(parentPath) : vault.getRoot?.();
+  return parent instanceof TFolder ? parent.children?.find(child => v4PathKey(child.path) === v4PathKey(path)) : undefined;
+}
+
+const isEmptyFolder = (folder: TFolder): boolean =>
+  folder.children.every(child => child instanceof TFolder && isEmptyFolder(child));
+
+/** Lets a file take the name of a folder whose files are all gone. */
+async function removeEmptyVaultFolder(vault: Vault, path: string): Promise<void> {
+  const folder = vault.getAbstractFileByPath(path);
+  if (!(folder instanceof TFolder)) return;
+  if (!isEmptyFolder(folder)) throw new V4FileUnavailableError(path, "a folder with the same name still contains files");
+  await vault.delete(folder, true);
+}
+
 async function ensureVaultFolder(vault: Vault, folderPath: string): Promise<void> {
   if (!folderPath) return;
   let current = "";
   for (const part of folderPath.split("/")) {
     current = current ? `${current}/${part}` : part;
-    const existing = vault.getAbstractFileByPath(current);
+    let existing = vault.getAbstractFileByPath(current);
+    if (!existing) {
+      // Most devices treat `notes` and `Notes` as one folder, so the existing one gets the new spelling.
+      const other = siblingWithSameName(vault, current);
+      if (other instanceof TFolder) {
+        await vault.rename(other, current);
+        existing = other;
+      }
+    }
     if (existing instanceof TFile) throw new Error(`Cannot create folder ${current}; a file exists at that path.`);
     if (!existing) await vault.createFolder(current);
   }
@@ -45,6 +72,7 @@ async function ensureVaultFolder(vault: Vault, folderPath: string): Promise<void
 
 export async function writeVaultFileBytes(vault: Vault, path: string, bytes: Uint8Array): Promise<void> {
   await ensureVaultFolder(vault, path.split("/").slice(0, -1).join("/"));
+  await removeEmptyVaultFolder(vault, path);
   const existing = vault.getAbstractFileByPath(path);
   const buffer = ((bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength)
     ? bytes.buffer
@@ -56,4 +84,16 @@ export async function writeVaultFileBytes(vault: Vault, path: string, bytes: Uin
 export async function trashVaultFileIfExists(vault: Vault, fileManager: FileManager, path: string): Promise<void> {
   const existing = vault.getAbstractFileByPath(path);
   if (existing instanceof TFile) await fileManager.trashFile(existing);
+}
+
+/** Also changes only the case or Unicode form of a name. */
+export async function renameVaultFile(vault: Vault, from: string, to: string): Promise<void> {
+  const file = vault.getAbstractFileByPath(from);
+  // An interrupted run already renamed it.
+  if (!file && vault.getAbstractFileByPath(to) instanceof TFile) return;
+  if (!(file instanceof TFile)) throw new Error(`Missing local file: ${from}`);
+  await ensureVaultFolder(vault, to.split("/").slice(0, -1).join("/"));
+  await removeEmptyVaultFolder(vault, to);
+  // Renaming the folder can have been enough.
+  if (file.path !== to) await vault.rename(file, to);
 }

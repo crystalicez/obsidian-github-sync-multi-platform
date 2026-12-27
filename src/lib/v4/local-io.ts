@@ -3,10 +3,47 @@ import { DEFAULT_V4_WHOLE_BUFFER_CEILING_BYTES, type V4ContentHandle, type V4Con
 import { hashV4StableContentSource } from "./object-stream"
 import type { V4StageRef, V4StagingStore } from "./staging-store"
 
+/** A file that sync left alone, or the folder that contains such files. */
+export interface V4SkippedFile {
+  path: string
+  /** Completes the sentence "<path> was skipped because ...". */
+  reason: string
+}
+
+/** This one file cannot be read or changed now. Sync leaves it alone, goes on with the others and reports it. */
+export class V4FileUnavailableError extends Error {
+  constructor(public readonly path: string, public readonly reason: string, cause?: unknown) {
+    super(`${path} could not be synced because ${reason}.`, { cause })
+    this.name = "V4FileUnavailableError"
+  }
+}
+
+/** Another program has the file open, the system refuses access, or a cloud drive cannot deliver the content. */
+export function isV4LockedFileError(error: unknown): boolean {
+  return ["EBUSY", "EPERM", "EACCES", "EIO", "UNKNOWN"].includes((error as { code?: string } | null)?.code ?? "")
+}
+
+const LOCKED_FILE_RETRY_DELAYS_MS = [50, 150, 400]
+
+/** Virus scanners and search indexers lock a file for a moment, so a locked file is tried again shortly. */
+export async function withV4LockedFileRetry<T>(task: () => Promise<T>): Promise<T> {
+  for (const delay of LOCKED_FILE_RETRY_DELAYS_MS) {
+    try { return await task() } catch (error) {
+      if (!isV4LockedFileError(error)) throw error
+      await new Promise(resolve => globalThis.setTimeout(resolve, delay))
+    }
+  }
+  return task()
+}
+
 export interface V4SessionVaultFile {
   path: string
   size: number
   mtime: number
+  /** Set when this file exists but cannot be synced. */
+  skipped?: V4SkippedFile
+  /** The name it had before it got one that cannot be synced. */
+  renamedFrom?: string
 }
 
 export interface V4SessionVault {
@@ -15,6 +52,10 @@ export interface V4SessionVault {
   read(path: string): Promise<Uint8Array>
   write(path: string, bytes: Uint8Array, mtime?: number): Promise<void>
   trash(path: string): Promise<void>
+  /** Moves an unchanged file to a free name, or changes only the case or Unicode form of its name. */
+  rename?(from: string, to: string, precondition: V4LocalTargetPrecondition): Promise<void>
+  /** Rejects with V4FileUnavailableError when files must not be written there, for example inside a link. */
+  assertUsable?(path: string): Promise<void>
   openContentSource?(handle: V4ContentHandle, signal?: AbortSignal): Promise<V4ContentSource>
   staging?: V4StagingStore
   /** Explicit platform ceiling; absence permits bounded desktop transfers. */
@@ -37,6 +78,8 @@ export function createV4LocalIo(vault: V4SessionVault): V4LocalIo {
     trash: path => vault.trash(path),
   }
   if (vault.stat) localIo.stat = path => vault.stat!(path)
+  if (vault.rename) localIo.rename = (from, to, precondition) => vault.rename!(from, to, precondition)
+  if (vault.assertUsable) localIo.assertUsable = path => vault.assertUsable!(path)
   if (vault.openContentSource) localIo.openContentSource = (handle, signal) => vault.openContentSource!(handle, signal)
   if (vault.staging) localIo.staging = vault.staging
   if (vault.maxSyncFileBytes !== undefined) localIo.maxSyncFileBytes = vault.maxSyncFileBytes
@@ -95,7 +138,8 @@ export async function assertV4LocalTargetPrecondition(io: Pick<V4LocalIo, "stat"
     if (!after || after.size !== current.size || after.mtime !== current.mtime || found !== expected.hash) {
       throw new V4LocalTargetChangedError(expected.path)
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof V4FileUnavailableError) throw error
     throw new V4LocalTargetChangedError(expected.path)
   }
 }

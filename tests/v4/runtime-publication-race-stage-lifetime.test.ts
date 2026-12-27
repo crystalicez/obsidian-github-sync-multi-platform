@@ -200,6 +200,7 @@ test("publication retry preserves conflict-copy reservation but invalidates its 
       changedFiles: 0,
       pushedFiles: 0,
       pulledFiles: 0,
+      skippedFiles: [],
     }
   }
 

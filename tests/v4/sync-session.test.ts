@@ -5,7 +5,8 @@ import type { GitHubCreateTreeEntry } from "../../src/lib/github-git-types";
 import { V4HistoryService } from "../../src/lib/v4/history-service";
 import type { V4JournalChange } from "../../src/lib/v4/history-journal";
 import { createEmptyV4LocalIndex, type V4IndexFileRecord, type V4LocalIndex, type V4LocalIndexAdapter } from "../../src/lib/v4/local-index";
-import { assertV4PathLayoutCompatible, V4ChangeGuardError, V4PublishedLocalApplyError, V4RemoteObjectMissingError, V4SyncSession, type V4SessionVault } from "../../src/lib/v4/sync-session";
+import { assertV4PathLayoutCompatible, V4PublishedLocalApplyError, V4RemoteObjectMissingError, V4SyncSession, type V4SessionVault } from "../../src/lib/v4/sync-session";
+import { V4SyncReviewError } from "../../src/lib/v4/sync-review";
 import { coalesceV4Changes, type V4QueuedChange } from "../../src/lib/v4/sync-coordinator";
 import { V4_CONFIG_PATH, V4_FORMAT_VERSION, V4_HEAD_PATH, V4_ROOT, type V4RemoteConfig, type V4RemoteHead } from "../../src/lib/v4/protocol-types";
 import { decryptV4Payload, deriveV4Keyring, encryptV4Payload } from "../../src/lib/v4/crypto";
@@ -512,19 +513,6 @@ test("D410 carried conflict-copy stage collision cannot silently omit its WAL ta
 
 type QueuedUnknownBaseFixture = Awaited<ReturnType<typeof queuedUnknownBaseFixture>>;
 
-async function latestJournalChanges(fixture: QueuedUnknownBaseFixture): Promise<V4JournalChange[]> {
-  const tip = fixture.github.ref!.sha;
-  const published = fixture.github.commits.get(tip)!;
-  const journalId = /^obsidian-sync-v4:(.+)$/u.exec(published.message)![1];
-  const encrypted = fixture.mode === "encrypted";
-  const path = `${V4_ROOT}/journals/${journalId}/000000.${encrypted ? "enc" : "json"}`;
-  const stored = fixture.github.files.get(path)!;
-  const bytes = encrypted
-    ? await decryptV4Payload(fixture.keyring!.journalKey, stored, { kind: "journal", aad: `${fixture.remoteConfig.repoId}:${journalId}:0` })
-    : stored;
-  return (JSON.parse(dec(bytes)) as { changes: V4JournalChange[] }).changes;
-}
-
 async function forcePullQueuedFixture(fixture: QueuedUnknownBaseFixture) {
   const vault = new MemoryVault();
   const index = createEmptyV4LocalIndex({
@@ -539,12 +527,11 @@ async function forcePullQueuedFixture(fixture: QueuedUnknownBaseFixture) {
 }
 
 for (const mode of ["plaintext", "encrypted"] as const) {
-  test(`v4 ${mode} unknown-base sync resolves stale local content through conflict policy without overwriting remote`, async () => {
+  test(`v4 ${mode} unknown-base sync keeps both versions, whichever file is newer`, async () => {
     const fixture = await unknownBaseFixture(mode, "local-stale");
-    const commitBefore = fixture.github.ref!.sha;
-    const commitsBefore = fixture.github.commits.size;
+    const remoteFile = fixture.remoteRecord.remotePath;
 
-    const result = await new V4SyncSession({
+    await new V4SyncSession({
       github: fixture.github,
       vault: fixture.vault,
       index: fixture.index,
@@ -554,18 +541,14 @@ for (const mode of ["plaintext", "encrypted"] as const) {
       abortChangePercent: 0,
     }).sync({ operation: "normal", allowThresholdOverride: false });
 
-    assert.equal(result.mode, "pull");
-    assert.equal(dec(fixture.vault.files.get("note.md")!.bytes), "remote-newer");
-    assert.equal(fixture.github.ref!.sha, commitBefore);
-    assert.equal(fixture.github.commits.size, commitsBefore);
-    assert.deepEqual(fixture.github.files.get(fixture.remoteRecord.remotePath), fixture.remoteBytes);
-    assert.equal(indexRecordByPath(fixture.index, "note.md").fileId, fixture.remoteRecord.fileId);
+    assert.deepEqual([...fixture.vault.files.values()].map(file => dec(file.bytes)).sort(), ["local-stale", "remote-newer"]);
+    assert.ok(fixture.github.files.has(remoteFile));
 
     const verifierVault = new MemoryVault();
     const verifierIndex = createEmptyV4LocalIndex({ repoId: "o/r#main", deviceId: "verifier", mode, pathLayout: mode === "encrypted" ? "opaque-stable-v1" : "plaintext-v1" });
     await new V4SyncSession({ github: fixture.github, vault: verifierVault, index: verifierIndex, config: fixture.remoteConfig, keyring: fixture.keyring, conflictPolicy: "newer", abortChangePercent: 0 })
       .sync({ operation: "forcePull", allowThresholdOverride: false });
-    assert.equal(dec(verifierVault.files.get("note.md")!.bytes), "remote-newer");
+    assert.deepEqual([...verifierVault.files.values()].map(file => dec(file.bytes)).sort(), ["local-stale", "remote-newer"]);
   });
 
   test(`v4 ${mode} unknown-base sync no-ops identical content and preserves current remote identity`, async () => {
@@ -669,223 +652,34 @@ test("v4 separate delete then same-path recreate publishes a readable object to 
 });
 
 for (const mode of ["plaintext", "encrypted"] as const) {
-  test(`v4 ${mode} unknown-base queued delete removes the remote identity, object, and journal entry`, async () => {
-    const fixture = await queuedUnknownBaseFixture(mode, [["note.md", "delete-me"]], []);
-    const before = fixture.remoteRecords["note.md"];
+  // Without a base it is unknown whether this device ever had the remote files, so a queued change may add files but never remove one.
+  for (const [name, remote, local, changes] of [
+    ["delete", [["note.md", "old"]], [], [{ type: "delete", path: "note.md", mtime: 30 }]],
+    ["replacement", [["note.md", "old"]], [["note.md", "new"]], [{ type: "replace", oldPath: "note.md", path: "note.md", mtime: 30 }]],
+    ["rename", [["old.md", "old"]], [["new.md", "old"]], [{ type: "rename", oldPath: "old.md", path: "new.md", mtime: 30 }]],
+    ["rename with an edit", [["old.md", "old"]], [["new.md", "new"]], [{ type: "rename", oldPath: "old.md", path: "new.md", mtime: 30 }]],
+    ["folder rename and delete", [["Folder/a.md", "a"], ["Folder/sub/b.md", "b"]], [], [
+      { type: "folderRename", oldPath: "Folder", path: "Moved", mtime: 29 },
+      { type: "folderDelete", path: "Moved", mtime: 30 },
+    ]],
+    ["folder rename and replacement", [["Folder/a.md", "a"], ["Folder/sub/b.md", "b"]], [["Moved/a.md", "new"], ["Moved/sub/b.md", "b"]], [
+      { type: "folderRename", oldPath: "Folder", path: "Moved", mtime: 29 },
+      { type: "replace", oldPath: "Moved/a.md", path: "Moved/a.md", mtime: 30 },
+    ]],
+  ] as Array<[string, Array<[string, string]>, Array<[string, string]>, V4QueuedChange[]]>) {
+    test(`v4 ${mode} unknown-base queued ${name} removes nothing`, async () => {
+      const fixture = await queuedUnknownBaseFixture(mode, remote, local);
+      await new V4SyncSession({ github: fixture.github, vault: fixture.vault, index: fixture.index, config: fixture.remoteConfig, keyring: fixture.keyring, conflictPolicy: "newer", abortChangePercent: 0 })
+        .sync({ operation: "normal", allowThresholdOverride: false, changes });
 
-    const result = await new V4SyncSession({ github: fixture.github, vault: fixture.vault, index: fixture.index, config: fixture.remoteConfig, keyring: fixture.keyring, conflictPolicy: "newer", abortChangePercent: 0 })
-      .sync({ operation: "normal", allowThresholdOverride: false, changes: [{ type: "delete", path: "note.md", mtime: 30 }] });
-
-    assert.equal(result.mode, "push");
-    assert.equal(fixture.github.files.has(before.remotePath), false);
-    assert.equal(Object.values(fixture.index.shards).flatMap(shard => Object.values(shard.records)).some(record => record.fileId === before.fileId), false);
-    const changes = await latestJournalChanges(fixture);
-    assert.deepEqual(changes.map(change => ({ fileId: change.fileId, kind: change.kind, path: change.path, hasBefore: !!change.before, hasAfter: !!change.after })), [
-      { fileId: before.fileId, kind: "delete", path: "note.md", hasBefore: true, hasAfter: false },
-    ]);
-    const pulled = await forcePullQueuedFixture(fixture);
-    assert.equal(pulled.vault.files.has("note.md"), false);
-  });
-
-  test(`v4 ${mode} unknown-base queued same-path replacement deletes the old identity and publishes one new record`, async () => {
-    const fixture = await queuedUnknownBaseFixture(mode, [["note.md", "old-content"]], [["note.md", "replacement-content"]]);
-    const before = fixture.remoteRecords["note.md"];
-
-    const result = await new V4SyncSession({ github: fixture.github, vault: fixture.vault, index: fixture.index, config: fixture.remoteConfig, keyring: fixture.keyring, conflictPolicy: "newer", abortChangePercent: 0 })
-      .sync({ operation: "normal", allowThresholdOverride: false, changes: [{ type: "replace", oldPath: "note.md", path: "note.md", mtime: 30 }] });
-
-    assert.equal(result.mode, "push");
-    const finalRecords = Object.values(fixture.index.shards).flatMap(shard => Object.values(shard.records)).filter(record => !record.deleted);
-    assert.equal(finalRecords.length, 1);
-    assert.equal(finalRecords[0].path, "note.md");
-    assert.notEqual(finalRecords[0].fileId, before.fileId);
-    if (mode === "encrypted") assert.equal(fixture.github.files.has(before.remotePath), false);
-    const changes = await latestJournalChanges(fixture);
-    const deleted = changes.find(change => change.fileId === before.fileId)!;
-    const created = changes.find(change => change.fileId === finalRecords[0].fileId)!;
-    assert.deepEqual({ kind: deleted.kind, path: deleted.path, hasBefore: !!deleted.before, hasAfter: !!deleted.after }, { kind: "delete", path: "note.md", hasBefore: true, hasAfter: false });
-    assert.deepEqual({ kind: created.kind, path: created.path, hasBefore: !!created.before, hasAfter: !!created.after }, { kind: "create", path: "note.md", hasBefore: false, hasAfter: true });
-    const pulled = await forcePullQueuedFixture(fixture);
-    assert.equal(dec(pulled.vault.files.get("note.md")!.bytes), "replacement-content");
-    assert.equal(indexRecordByPath(pulled.index, "note.md").fileId, finalRecords[0].fileId);
-  });
-
-  test(`v4 ${mode} unknown-base queued file rename preserves identity without conflict fallback`, async () => {
-    const fixture = await queuedUnknownBaseFixture(mode, [["old.md", "rename-content"]], [["new.md", "rename-content"]]);
-    const before = fixture.remoteRecords["old.md"];
-
-    const result = await new V4SyncSession({ github: fixture.github, vault: fixture.vault, index: fixture.index, config: fixture.remoteConfig, keyring: fixture.keyring, conflictPolicy: "ask", abortChangePercent: 0 })
-      .sync({ operation: "normal", allowThresholdOverride: false, changes: [{ type: "rename", oldPath: "old.md", path: "new.md", mtime: 30 }] });
-
-    assert.equal(result.mode, "push");
-    const after = indexRecordByPath(fixture.index, "new.md");
-    assert.equal(after.fileId, before.fileId);
-    if (mode === "encrypted") assert.equal(after.remotePath, before.remotePath);
-    else assert.equal(fixture.github.files.has("old.md"), false);
-    const changes = await latestJournalChanges(fixture);
-    assert.deepEqual(changes.map(change => ({ fileId: change.fileId, kind: change.kind, path: change.path, previousPath: change.previousPath })), [
-      { fileId: before.fileId, kind: "rename", path: "new.md", previousPath: "old.md" },
-    ]);
-    const pulled = await forcePullQueuedFixture(fixture);
-    assert.equal(pulled.vault.files.has("old.md"), false);
-    assert.equal(dec(pulled.vault.files.get("new.md")!.bytes), "rename-content");
-    assert.equal(indexRecordByPath(pulled.index, "new.md").fileId, before.fileId);
-  });
-
-  test(`v4 ${mode} unknown-base queued rename still conflicts when local content diverges`, async () => {
-    const fixture = await queuedUnknownBaseFixture(mode, [["old.md", "remote-newer"]], [["new.md", "local-stale"]]);
-    fixture.vault.files.get("new.md")!.mtime = 10;
-    const before = fixture.remoteRecords["old.md"];
-    const commitBefore = fixture.github.ref!.sha;
-
-    const result = await new V4SyncSession({ github: fixture.github, vault: fixture.vault, index: fixture.index, config: fixture.remoteConfig, keyring: fixture.keyring, conflictPolicy: "newer", abortChangePercent: 0 })
-      .sync({ operation: "normal", allowThresholdOverride: false, changes: [{ type: "rename", oldPath: "old.md", path: "new.md", mtime: 30 }] });
-
-    assert.equal(result.mode, "pull");
-    assert.equal(fixture.github.ref!.sha, commitBefore);
-    assert.equal(fixture.vault.files.has("new.md"), false);
-    assert.equal(dec(fixture.vault.files.get("old.md")!.bytes), "remote-newer");
-    assert.equal(indexRecordByPath(fixture.index, "old.md").fileId, before.fileId);
-    const pulled = await forcePullQueuedFixture(fixture);
-    assert.equal(pulled.vault.files.has("new.md"), false);
-    assert.equal(dec(pulled.vault.files.get("old.md")!.bytes), "remote-newer");
-  });
-
-  test(`v4 ${mode} unknown-base queued chained folder rename preserves descendant identities without conflicts`, async () => {
-    const fixture = await queuedUnknownBaseFixture(mode,
-      [["Folder/a.md", "a-content"], ["Folder/sub/b.md", "b-content"]],
-      [["Moved/a.md", "a-content"], ["Moved/sub/b.md", "b-content"]]);
-    const beforeA = fixture.remoteRecords["Folder/a.md"];
-    const beforeB = fixture.remoteRecords["Folder/sub/b.md"];
-
-    const result = await new V4SyncSession({ github: fixture.github, vault: fixture.vault, index: fixture.index, config: fixture.remoteConfig, keyring: fixture.keyring, conflictPolicy: "ask", abortChangePercent: 0 })
-      .sync({ operation: "normal", allowThresholdOverride: false, changes: [
-        { type: "folderRename", oldPath: "Folder", path: "Middle", mtime: 29 },
-        { type: "folderRename", oldPath: "Middle", path: "Moved", mtime: 30 },
-      ] });
-
-    assert.equal(result.mode, "push");
-    const afterA = indexRecordByPath(fixture.index, "Moved/a.md");
-    const afterB = indexRecordByPath(fixture.index, "Moved/sub/b.md");
-    assert.equal(afterA.fileId, beforeA.fileId);
-    assert.equal(afterB.fileId, beforeB.fileId);
-    if (mode === "encrypted") {
-      assert.equal(afterA.remotePath, beforeA.remotePath);
-      assert.equal(afterB.remotePath, beforeB.remotePath);
-    } else {
-      assert.equal(fixture.github.files.has("Folder/a.md"), false);
-      assert.equal(fixture.github.files.has("Folder/sub/b.md"), false);
-    }
-    const changes = (await latestJournalChanges(fixture)).map(change => ({ fileId: change.fileId, kind: change.kind, path: change.path, previousPath: change.previousPath }))
-      .sort((left, right) => left.path.localeCompare(right.path));
-    assert.deepEqual(changes, [
-      { fileId: beforeA.fileId, kind: "rename", path: "Moved/a.md", previousPath: "Folder/a.md" },
-      { fileId: beforeB.fileId, kind: "rename", path: "Moved/sub/b.md", previousPath: "Folder/sub/b.md" },
-    ]);
-    const pulled = await forcePullQueuedFixture(fixture);
-    assert.equal(pulled.vault.files.has("Folder/a.md"), false);
-    assert.equal(pulled.vault.files.has("Folder/sub/b.md"), false);
-    assert.equal(dec(pulled.vault.files.get("Moved/a.md")!.bytes), "a-content");
-    assert.equal(dec(pulled.vault.files.get("Moved/sub/b.md")!.bytes), "b-content");
-    assert.equal(indexRecordByPath(pulled.index, "Moved/a.md").fileId, beforeA.fileId);
-    assert.equal(indexRecordByPath(pulled.index, "Moved/sub/b.md").fileId, beforeB.fileId);
-  });
-
-  test(`v4 ${mode} unknown-base queued folder rename then delete removes every terminal identity`, async () => {
-    const fixture = await queuedUnknownBaseFixture(mode,
-      [["Folder/a.md", "a-content"], ["Folder/sub/b.md", "b-content"]],
-      []);
-    const beforeA = fixture.remoteRecords["Folder/a.md"];
-    const beforeB = fixture.remoteRecords["Folder/sub/b.md"];
-
-    const result = await new V4SyncSession({ github: fixture.github, vault: fixture.vault, index: fixture.index, config: fixture.remoteConfig, keyring: fixture.keyring, conflictPolicy: "ask", abortChangePercent: 0 })
-      .sync({ operation: "normal", allowThresholdOverride: false, changes: [
-        { type: "folderRename", oldPath: "Folder", path: "Moved", mtime: 29 },
-        { type: "folderDelete", path: "Moved", mtime: 30 },
-      ] });
-
-    assert.equal(result.mode, "push");
-    const finalRecords = Object.values(fixture.index.shards).flatMap(shard => Object.values(shard.records)).filter(record => !record.deleted);
-    assert.deepEqual(finalRecords, []);
-    assert.equal(fixture.github.files.has(beforeA.remotePath), false);
-    assert.equal(fixture.github.files.has(beforeB.remotePath), false);
-    const changes = (await latestJournalChanges(fixture)).map(change => ({ fileId: change.fileId, kind: change.kind, path: change.path, hasBefore: !!change.before, hasAfter: !!change.after }))
-      .sort((left, right) => left.path.localeCompare(right.path));
-    assert.deepEqual(changes, [
-      { fileId: beforeA.fileId, kind: "delete", path: "Folder/a.md", hasBefore: true, hasAfter: false },
-      { fileId: beforeB.fileId, kind: "delete", path: "Folder/sub/b.md", hasBefore: true, hasAfter: false },
-    ]);
-    const pulled = await forcePullQueuedFixture(fixture);
-    assert.deepEqual([...pulled.vault.files.keys()], []);
-  });
-
-  test(`v4 ${mode} unknown-base queued folder rename then descendant delete preserves the surviving identity`, async () => {
-    const fixture = await queuedUnknownBaseFixture(mode,
-      [["Folder/a.md", "delete-me"], ["Folder/sub/b.md", "keep-me"]],
-      [["Moved/sub/b.md", "keep-me"]]);
-    const beforeA = fixture.remoteRecords["Folder/a.md"];
-    const beforeB = fixture.remoteRecords["Folder/sub/b.md"];
-
-    const result = await new V4SyncSession({ github: fixture.github, vault: fixture.vault, index: fixture.index, config: fixture.remoteConfig, keyring: fixture.keyring, conflictPolicy: "ask", abortChangePercent: 0 })
-      .sync({ operation: "normal", allowThresholdOverride: false, changes: [
-        { type: "folderRename", oldPath: "Folder", path: "Moved", mtime: 29 },
-        { type: "delete", path: "Moved/a.md", mtime: 30 },
-      ] });
-
-    assert.equal(result.mode, "push");
-    assert.equal(fixture.github.files.has(beforeA.remotePath), false);
-    const afterB = indexRecordByPath(fixture.index, "Moved/sub/b.md");
-    assert.equal(afterB.fileId, beforeB.fileId);
-    if (mode === "encrypted") assert.equal(afterB.remotePath, beforeB.remotePath);
-    else assert.equal(fixture.github.files.has(beforeB.remotePath), false);
-    const changes = (await latestJournalChanges(fixture)).map(change => ({ fileId: change.fileId, kind: change.kind, path: change.path, previousPath: change.previousPath }))
-      .sort((left, right) => left.path.localeCompare(right.path));
-    assert.deepEqual(changes, [
-      { fileId: beforeA.fileId, kind: "delete", path: "Folder/a.md", previousPath: undefined },
-      { fileId: beforeB.fileId, kind: "rename", path: "Moved/sub/b.md", previousPath: "Folder/sub/b.md" },
-    ]);
-    const pulled = await forcePullQueuedFixture(fixture);
-    assert.equal(pulled.vault.files.has("Folder/a.md"), false);
-    assert.equal(pulled.vault.files.has("Folder/sub/b.md"), false);
-    assert.equal(pulled.vault.files.has("Moved/a.md"), false);
-    assert.equal(dec(pulled.vault.files.get("Moved/sub/b.md")!.bytes), "keep-me");
-    assert.equal(indexRecordByPath(pulled.index, "Moved/sub/b.md").fileId, beforeB.fileId);
-  });
-
-  test(`v4 ${mode} unknown-base queued folder rename then descendant replacement deletes the old identity`, async () => {
-    const fixture = await queuedUnknownBaseFixture(mode,
-      [["Folder/a.md", "old-content"], ["Folder/sub/b.md", "keep-me"]],
-      [["Moved/a.md", "replacement-content"], ["Moved/sub/b.md", "keep-me"]]);
-    const beforeA = fixture.remoteRecords["Folder/a.md"];
-    const beforeB = fixture.remoteRecords["Folder/sub/b.md"];
-
-    const result = await new V4SyncSession({ github: fixture.github, vault: fixture.vault, index: fixture.index, config: fixture.remoteConfig, keyring: fixture.keyring, conflictPolicy: "ask", abortChangePercent: 0 })
-      .sync({ operation: "normal", allowThresholdOverride: false, changes: [
-        { type: "folderRename", oldPath: "Folder", path: "Moved", mtime: 29 },
-        { type: "replace", oldPath: "Moved/a.md", path: "Moved/a.md", mtime: 30 },
-      ] });
-
-    assert.equal(result.mode, "push");
-    assert.equal(fixture.github.files.has(beforeA.remotePath), false);
-    const afterA = indexRecordByPath(fixture.index, "Moved/a.md");
-    const afterB = indexRecordByPath(fixture.index, "Moved/sub/b.md");
-    assert.notEqual(afterA.fileId, beforeA.fileId);
-    assert.equal(afterB.fileId, beforeB.fileId);
-    const changes = await latestJournalChanges(fixture);
-    const deleted = changes.find(change => change.fileId === beforeA.fileId)!;
-    const created = changes.find(change => change.fileId === afterA.fileId)!;
-    const renamed = changes.find(change => change.fileId === beforeB.fileId)!;
-    assert.deepEqual({ kind: deleted.kind, path: deleted.path, hasBefore: !!deleted.before, hasAfter: !!deleted.after }, { kind: "delete", path: "Folder/a.md", hasBefore: true, hasAfter: false });
-    assert.deepEqual({ kind: created.kind, path: created.path, hasBefore: !!created.before, hasAfter: !!created.after }, { kind: "create", path: "Moved/a.md", hasBefore: false, hasAfter: true });
-    assert.deepEqual({ kind: renamed.kind, path: renamed.path, previousPath: renamed.previousPath }, { kind: "rename", path: "Moved/sub/b.md", previousPath: "Folder/sub/b.md" });
-    const pulled = await forcePullQueuedFixture(fixture);
-    assert.equal(pulled.vault.files.has("Folder/a.md"), false);
-    assert.equal(pulled.vault.files.has("Folder/sub/b.md"), false);
-    assert.equal(dec(pulled.vault.files.get("Moved/a.md")!.bytes), "replacement-content");
-    assert.equal(dec(pulled.vault.files.get("Moved/sub/b.md")!.bytes), "keep-me");
-    assert.equal(indexRecordByPath(pulled.index, "Moved/a.md").fileId, afterA.fileId);
-    assert.equal(indexRecordByPath(pulled.index, "Moved/sub/b.md").fileId, beforeB.fileId);
-  });
+      const pulled = await forcePullQueuedFixture(fixture);
+      const contents = (vault: MemoryVault): Record<string, string> => Object.fromEntries([...vault.files].map(([path, file]) => [path, dec(file.bytes)] as const).sort());
+      assert.deepEqual(contents(pulled.vault), contents(fixture.vault));
+      const values = new Set(Object.values(contents(fixture.vault)));
+      for (const [path, value] of [...remote, ...local]) assert.ok(values.has(value), `${path}: ${value}`);
+      for (const [path] of remote) assert.equal(indexRecordByPath(fixture.index, path).fileId, fixture.remoteRecords[path].fileId);
+    });
+  }
 
   test(`v4 ${mode} unknown-base coalesced file rename cycle invokes conflict policy without overwriting remote`, async () => {
     const fixture = await queuedUnknownBaseFixture(mode, [["A.md", "remote-newer"]], [["A.md", "local-stale"]]);
@@ -1966,7 +1760,12 @@ test("v4 known-base scoped change guard measures only the in-scope population", 
       abortChangePercent: 10,
       includePath: path => path === "in-scope.md",
     }).sync({ operation: "normal", allowThresholdOverride: false, changes: [{ type: "modify", path: "in-scope.md", mtime: 2 }] }),
-    (error: unknown) => error instanceof V4ChangeGuardError && error.changePercent === 100 && error.thresholdPercent === 10,
+    (error: unknown) => {
+      // A normal sync shows the user the files and asks, instead of only naming the percentage.
+      assert.ok(error instanceof V4SyncReviewError);
+      assert.deepEqual(error.changes, { localDeletions: [], remoteDeletions: [], changedFiles: ["in-scope.md"] });
+      return true;
+    },
   );
   assert.equal(github.ref!.sha, commitBefore);
   assert.equal(dec(github.files.get("in-scope.md")!), "before");
@@ -4105,27 +3904,22 @@ test("D201/D207 incomplete or unsafe tip tree evidence refuses Sync before any m
   }
 })
 
-test("D211 rejects unsafe or noncanonical local Vault paths before Pull or Git publication", async () => {
+test("D211 unsafe or noncanonical local Vault paths are never published and do not stop the rest", async () => {
   for (const mode of ["plaintext", "encrypted"] as const) {
     for (const unsafePath of ["Notes/bad?.md", "Notes//double.md", "AUX.md", "../outside.md"]) {
       const { github, vault, index, remoteConfig, keyring } = await unknownBaseFixture(mode, null)
       const initialCommit = github.ref!.sha
-      const initialCommitCount = github.commitMessages.length
       vault.files.set(unsafePath, { bytes: enc("local unsafe"), mtime: 50 })
       vault.operations.length = 0
-      await assert.rejects(
-        () => new V4SyncSession({
-          github, vault, index, config: remoteConfig, keyring,
-          conflictPolicy: "copy", abortChangePercent: 0,
-        }).sync({ operation: "normal", allowThresholdOverride: false }),
-        /Unsafe cross-platform V4 vault path/u,
-      )
-      assert.equal(vault.files.has("note.md"), false, "unrelated remote Pull must not run before local path rejection")
+      const result = await new V4SyncSession({
+        github, vault, index, config: remoteConfig, keyring,
+        conflictPolicy: "copy", abortChangePercent: 0,
+      }).sync({ operation: "normal", allowThresholdOverride: false })
+      assert.deepEqual(result.skippedFiles.map(file => file.path), [unsafePath])
+      assert.equal(dec(vault.files.get("note.md")!.bytes), "remote-newer")
       assert.equal(dec(vault.files.get(unsafePath)!.bytes), "local unsafe")
-      assert.deepEqual(vault.operations.filter(op => /^(?:write|trash|commit-stage):/u.test(op)), [])
+      assert.equal(vault.operations.some(operation => operation.includes(unsafePath)), false)
       assert.equal(github.ref?.sha, initialCommit)
-      assert.equal(github.commitMessages.length, initialCommitCount)
-      assert.equal(index.remoteCommitSha, initialCommit)
     }
   }
 })
@@ -4203,13 +3997,19 @@ test("D208 case-only folder rename preserves identity and publishes one canonica
   for (const mode of ["plaintext", "encrypted"] as const) {
     const fixture = await queuedUnknownBaseFixture(mode,
       [["Notes/a.md", "a-content"], ["Notes/sub/b.md", "b-content"]],
-      [["notes/a.md", "a-content"], ["notes/sub/b.md", "b-content"]])
+      [["Notes/a.md", "a-content"], ["Notes/sub/b.md", "b-content"]])
     const originalId = fixture.remoteRecords["Notes/a.md"].fileId
-    await new V4SyncSession({
+    const session = () => new V4SyncSession({
       github: fixture.github, vault: fixture.vault, index: fixture.index,
       config: fixture.remoteConfig, keyring: fixture.keyring,
       conflictPolicy: "copy", abortChangePercent: 0,
-    }).sync({ operation: "normal", allowThresholdOverride: false, changes: [
+    })
+    await session().sync({ operation: "normal", allowThresholdOverride: false })
+    for (const [path, file] of [...fixture.vault.files]) {
+      fixture.vault.files.delete(path)
+      fixture.vault.files.set(path.replace("Notes", "notes"), file)
+    }
+    await session().sync({ operation: "normal", allowThresholdOverride: false, changes: [
       { type: "folderRename", oldPath: "Notes", path: "notes", mtime: 30 },
     ] })
     assert.equal(indexRecordByPath(fixture.index, "notes/a.md").fileId, originalId)
@@ -4281,6 +4081,8 @@ test("D194 a copied plugin commit message cannot hide out-of-band GitHub edits",
   for (const mode of ["plaintext", "encrypted"] as const) {
     const fixture = await unknownBaseFixture(mode, "remote-newer")
     const { github, vault, index, remoteConfig, keyring } = fixture
+    await new V4SyncSession({ github, vault, index, config: remoteConfig, keyring, conflictPolicy: "newer", abortChangePercent: 0 })
+      .sync({ operation: "normal", allowThresholdOverride: false })
     const base = github.ref!.sha
     const baseCommit = github.commits.get(base)!
     const tree = new Map(github.trees.get(baseCommit.treeSha)!)
@@ -4680,21 +4482,23 @@ test("D11 direct staged Pull finalizes verified backup before reporting mutation
   assert.deepEqual(events, ["commit","finalize","completed"]);
 });
 
-test("D499 device file ceiling refuses local oversize before content read or publication", async () => {
+test("D499 device file ceiling leaves out a local oversize file without reading or publishing it", async () => {
   const github = new MemoryGitHub();
   const vault = Object.assign(new MemoryVault(), { maxSyncFileBytes: 1024 * 1024 });
   const index = createEmptyV4LocalIndex({ repoId: "o/r#main", deviceId: "mobile", mode: "plaintext" });
   vault.files.set("large.bin", { bytes: new Uint8Array(vault.maxSyncFileBytes + 1), mtime: 1 });
   const session = () => new V4SyncSession({ github, vault, index, config: config(), conflictPolicy: "copy", abortChangePercent: 0 });
-  await assert.rejects(session().sync({ operation: "normal", allowThresholdOverride: false }), /cannot upload files larger than 1 MiB: large.bin.*retry normal Sync/u);
-  assert.equal(vault.operations.length, 0);
-  assert.equal(github.ref, null);
+  const first = await session().sync({ operation: "normal", allowThresholdOverride: false });
+  assert.deepEqual(first.skippedFiles.map(file => file.path), ["large.bin"]);
+  assert.match(first.skippedFiles[0].reason, /1 MB/u);
+  assert.equal(first.pushedFiles, 0);
+  assert.equal(vault.operations.some(operation => operation.includes("large.bin")), false);
   assert.equal(vault.files.get("large.bin")?.bytes.byteLength, vault.maxSyncFileBytes + 1);
   vault.files.set("large.bin", { bytes: new Uint8Array(vault.maxSyncFileBytes), mtime: 2 });
   assert.equal((await session().sync({ operation: "normal", allowThresholdOverride: false })).pushedFiles, 1);
 });
 
-test("D499 device file ceiling refuses remote oversize before payload reads or any local mutation", async () => {
+test("D499 device file ceiling leaves out a remote oversize file without reading it, and receives it once it is small enough", async () => {
   const github = new MemoryGitHub();
   const desktop = new MemoryVault();
   const desktopIndex = createEmptyV4LocalIndex({ repoId: "o/r#main", deviceId: "desktop", mode: "plaintext" });
@@ -4708,16 +4512,17 @@ test("D499 device file ceiling refuses remote oversize before payload reads or a
   const remotePath = indexRecordByPath(desktopIndex, "oversize.bin").remotePath;
   github.readPaths.length = 0;
   const mobileSession = () => new V4SyncSession({ github, vault: local, index: localIndex, config: config(), conflictPolicy: "copy", abortChangePercent: 0 });
-  await assert.rejects(mobileSession().sync({ operation: "normal", allowThresholdOverride: false }), /cannot download files larger than 1 MiB: oversize.bin.*desktop device.*retry normal Sync/u);
+  const first = await mobileSession().sync({ operation: "normal", allowThresholdOverride: false });
+  assert.deepEqual(first.skippedFiles.map(file => file.path), ["oversize.bin"]);
   assert.equal(github.readPaths.includes(remotePath), false);
-  assert.equal(github.readPaths.includes("small.md"), false);
-  assert.equal(local.operations.length, 0);
-  assert.equal(local.files.size, 0);
+  assert.deepEqual([...local.files.keys()], ["small.md"]);
+  // The next sync does not take the missing file for a deletion.
+  await mobileSession().sync({ operation: "normal", allowThresholdOverride: false });
   assert.equal(github.ref?.sha, remoteHead);
   desktop.files.set("oversize.bin", { bytes: new Uint8Array(local.maxSyncFileBytes), mtime: 2 });
   await desktopSession().sync({ operation: "normal", allowThresholdOverride: false });
   const recovered = await mobileSession().sync({ operation: "normal", allowThresholdOverride: false });
-  assert.equal(recovered.pulledFiles, 2);
+  assert.equal(recovered.pulledFiles, 1);
   assert.equal(local.files.get("oversize.bin")?.bytes.byteLength, local.maxSyncFileBytes);
   assert.equal(dec(local.files.get("small.md")!.bytes), "small");
 });

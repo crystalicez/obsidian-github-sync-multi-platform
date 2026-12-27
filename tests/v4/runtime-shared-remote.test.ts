@@ -102,11 +102,11 @@ test("a note recreated on one device reaches a device that did not change it", (
   assert.deepEqual(b.text, { "note.md": "new" })
 }))
 
-for (const [name, act, notes] of [
-  ["a case-only difference", (b: Device) => b.write("daily.md", "from b"), { "daily.md": "from b", "old.md": "old" }],
-  ["a synced note renamed onto a new remote note", (b: Device) => b.rename("old.md", "Daily.md"), { "Daily.md": "old" }],
+for (const [name, act, values] of [
+  ["a case-only difference", (b: Device) => b.write("daily.md", "from b"), ["from a", "from b", "old"]],
+  ["a synced note renamed onto a new remote note", (b: Device) => b.rename("old.md", "Daily.md"), ["from a", "old"]],
 ] as const) {
-  test(`${name} still stops without touching either note`, () => withGitHub(async (github, device) => {
+  test(`${name} keeps both notes`, () => withGitHub(async (_github, device) => {
     const a = device("a")
     const b = device("b")
     a.write("old.md", "old")
@@ -114,12 +114,11 @@ for (const [name, act, notes] of [
     await b.mustSync()
     a.write("Daily.md", "from a")
     await a.mustSync()
-    const ref = github.ref
     act(b)
-    assert.equal(await b.sync(), "failed")
-    assert.match(b.error, /path collision/u)
-    assert.deepEqual(b.text, notes)
-    assert.equal(github.ref, ref)
+    await b.mustSync()
+    await a.mustSync()
+    assert.deepEqual(a.text, b.text)
+    assert.deepEqual(Object.values(a.text).sort(), [...values])
   }))
 }
 

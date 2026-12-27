@@ -2,9 +2,10 @@ import { bytesToUtf8, fromBase64, sha256Hex, toBase64, utf8ToBytes } from "../by
 import { collectV4ContentSource, DEFAULT_V4_WHOLE_BUFFER_CEILING_BYTES } from "./content-source"
 import { decryptV4Payload, encryptV4Payload } from "./crypto"
 import type { V4LocalIndexAdapter } from "./local-index"
-import { assertV4LocalTargetPrecondition, V4LocalTargetChangedError, type V4LocalIo } from "./local-io"
+import { assertV4LocalTargetPrecondition, V4FileUnavailableError, V4LocalTargetChangedError, type V4LocalIo } from "./local-io"
 import { hashV4StableContentSource } from "./object-stream"
-import { normalizeV4VaultPath } from "./paths"
+import { normalizeV4VaultPath, v4PathKey } from "./paths"
+import { V4StageMissingError } from "./platform-io"
 import type { V4StageRef } from "./staging-store"
 import type { V4RecoveryHeader, V4RecoveryPayload, V4RecoveryPhase, V4RecoverySnapshot } from "./recovery-types"
 import { reconcileV4CandidatePublication, type V4PublishReconcileResult, type V4PublishReconcilerGithub } from "./publish-reconciler"
@@ -120,8 +121,9 @@ function isPayload(value: unknown): value is V4RecoveryPayload {
     if (typeof candidate.id !== "string" || !candidate.id || ids.has(candidate.id)) return false
     ids.add(candidate.id)
     if (!isNormalizedRecoveryPath(candidate.path)) return false
-    if (!isValidRecoveryPrecondition(candidate.precondition, candidate.path)) return false
-    if (candidate.kind === "trash") continue
+    if (candidate.kind === "rename" && !isNormalizedRecoveryPath(candidate.from)) return false
+    if (!isValidRecoveryPrecondition(candidate.precondition, candidate.kind === "rename" ? candidate.from : candidate.path)) return false
+    if (candidate.kind === "trash" ? isOptionalString(candidate.after) : candidate.kind === "rename") continue
     if (candidate.kind !== "stage-write" || !isValidRecoveryStage(candidate.stage)) return false
   }
   if (payload.publishedCreates !== undefined) {
@@ -259,6 +261,13 @@ export function createV4RecoveryStore(options: {
 export interface V4RecoveryLocalApplyResult {
   snapshot: V4RecoverySnapshot
   replanRequired: boolean
+  /** Changes that were not made because a file was in use. `error` is missing where another one was the cause. */
+  skipped: V4SkippedMutation[]
+}
+
+export interface V4SkippedMutation {
+  mutation: V4RecoveryPayload["mutations"][number]
+  error?: V4FileUnavailableError
 }
 
 function saveFromSnapshot(
@@ -321,6 +330,8 @@ export function assertUniqueV4RecoveryStageOwners(mutations: readonly V4Recovery
 /** Each receipt rewrites the whole journal, so receipts are saved in batches. */
 const RECEIPT_BATCH_FILES = 50
 const RECEIPT_BATCH_BYTES = 16 * 1024 * 1024
+/** More than this is a problem with the folder or drive, not with single files. */
+const MAX_UNAVAILABLE_FILES = 50
 /** New files written at the same time on desktop. Most of the time per file is waiting for file calls. */
 const PARALLEL_NEW_FILES = 8
 
@@ -350,7 +361,10 @@ export async function applyV4RecoveryLocalMutations(input: {
   let unsaved: Mutation[] = []
   const unsavedPaths = new Set<string>()
   let unsavedBytes = 0
-  const pathKey = (path: string): string => path.normalize("NFC").toLowerCase()
+  const pathsOf = (mutation: Mutation): string[] => mutation.kind === "rename" ? [mutation.from, mutation.path] : [mutation.path]
+  const skipped: V4SkippedMutation[] = []
+  const skippedIds = new Set<string>()
+  const skippedPaths = new Set<string>()
   const finalize = async (mutation: Mutation): Promise<void> => {
     if (mutation.kind !== "stage-write") return
     await input.io.finalizeStage?.({ stage: mutation.stage, path: mutation.path, precondition: mutation.precondition })
@@ -370,7 +384,7 @@ export async function applyV4RecoveryLocalMutations(input: {
   }
   const applied = async (mutation: Mutation, committed: { mtime: number } | void): Promise<void> => {
     unsaved.push(mutation)
-    unsavedPaths.add(pathKey(mutation.path))
+    for (const path of pathsOf(mutation)) unsavedPaths.add(v4PathKey(path))
     if (mutation.kind === "stage-write") unsavedBytes += mutation.stage.size
     // Desktop keeps the original of an overwritten file as a backup that blocks sync if the user edits
     // the file before the backup is finalized, so do not leave those open.
@@ -380,13 +394,25 @@ export async function applyV4RecoveryLocalMutations(input: {
   }
   /** Replay runs in order, so a later change to the same name must not be mistaken for an earlier one. */
   const overlaps = (paths: ReadonlySet<string>, path: string): boolean => {
-    const key = pathKey(path)
+    const key = v4PathKey(path)
     return paths.has(key) || [...paths].some(other => other.startsWith(`${key}/`) || key.startsWith(`${other}/`))
   }
+  const skip = (mutation: Mutation, error?: V4FileUnavailableError): void => {
+    skipped.push(error ? { mutation, error } : { mutation })
+    skippedIds.add(mutation.id)
+    for (const path of pathsOf(mutation)) skippedPaths.add(v4PathKey(path))
+    if (error && skipped.filter(item => item.error).length > MAX_UNAVAILABLE_FILES) {
+      throw new Error(`Sync stopped because more than ${MAX_UNAVAILABLE_FILES} files could not be changed. ${error.message} Check that other programs are not using the vault and that you may write to it, then sync again.`)
+    }
+  }
+  /** A skipped change leaves its file where it is, so what needs that name or replaces that file waits as well. */
+  const waitsForSkipped = (mutation: Mutation): boolean => skipped.length > 0
+    && ((mutation.kind === "trash" && mutation.after !== undefined && skippedIds.has(mutation.after))
+      || pathsOf(mutation).some(path => overlaps(skippedPaths, path)))
   const replan = async (): Promise<V4RecoveryLocalApplyResult> => {
     await saveReceipts()
     snapshot = await saveFromSnapshot(input.store, snapshot, "replan-required", payload)
-    return { snapshot, replanRequired: true }
+    return { snapshot, replanRequired: true, skipped }
   }
 
   /** Changes the file and nothing else, so that several can run at the same time. */
@@ -399,6 +425,10 @@ export async function applyV4RecoveryLocalMutations(input: {
         await input.io.trash(mutation.path)
       }
       return
+    }
+    if (mutation.kind === "rename") {
+      if (!input.io.rename) throw new V4RecoveryRequiredError(`V4 recovery cannot rename a file: ${mutation.id}`)
+      return input.io.rename(mutation.from, mutation.path, mutation.precondition)
     }
 
     const target = await targetMatchesStage(input.io, mutation.path, mutation.stage)
@@ -424,17 +454,17 @@ export async function applyV4RecoveryLocalMutations(input: {
     let bytes = 0
     for (const mutation of payload.mutations.slice(start, start + PARALLEL_NEW_FILES)) {
       const independent = !!input.io.preferStagedCommit && mutation.kind === "stage-write" && !mutation.precondition.exists
-        && !completed.has(mutation.id) && !overlaps(paths, mutation.path)
+        && !completed.has(mutation.id) && !waitsForSkipped(mutation) && !overlaps(paths, mutation.path)
       if (mutation.kind === "stage-write") bytes += mutation.stage.size
       if (group.length > 0 && (!independent || bytes > RECEIPT_BATCH_BYTES)) break
       group.push(mutation)
-      paths.add(pathKey(mutation.path))
+      paths.add(v4PathKey(mutation.path))
       if (!independent) break
     }
     return group
   }
   const isTargetChanged = (error: unknown): boolean =>
-    error instanceof V4LocalTargetChangedError || /local target changed/i.test((error as Error).message)
+    error instanceof V4LocalTargetChangedError || error instanceof V4StageMissingError || /local target changed/i.test((error as Error).message)
 
   try {
     for (let next = 0; next < payload.mutations.length;) {
@@ -445,12 +475,17 @@ export async function applyV4RecoveryLocalMutations(input: {
         await finalize(group[0]!)
         continue
       }
-      if (group.some(mutation => overlaps(unsavedPaths, mutation.path))) await saveReceipts()
+      if (waitsForSkipped(group[0]!)) {
+        skip(group[0]!)
+        continue
+      }
+      if (group.some(mutation => pathsOf(mutation).some(path => overlaps(unsavedPaths, path)))) await saveReceipts()
       const results = await Promise.allSettled(group.map(perform))
       // Everything that was written gets its receipt, also when another file of the group failed.
       const errors: unknown[] = []
       for (const [index, result] of results.entries()) {
         if (result.status === "fulfilled") await applied(group[index]!, result.value)
+        else if (result.reason instanceof V4FileUnavailableError) skip(group[index]!, result.reason)
         else errors.push(result.reason)
       }
       // A changed file only needs a new plan; any other error must not be hidden by that.
@@ -460,7 +495,7 @@ export async function applyV4RecoveryLocalMutations(input: {
       throwIfV4Aborted(input.signal)
     }
     await saveReceipts()
-    return { snapshot, replanRequired: false }
+    return { snapshot, replanRequired: false, skipped }
   } catch (error) {
     // Keep the receipts of a stopped run. Replay still works without them, so report the first error.
     try { await saveReceipts() } catch {}
@@ -479,8 +514,8 @@ export async function recoverV4PendingState(input: {
   throwIfV4Aborted(input.signal)
   let snapshot = input.snapshot
   const header = snapshot.header
-  if (header.phase === "index-committed") return { snapshot, replanRequired: false }
-  if (header.phase === "replan-required") return { snapshot, replanRequired: true }
+  if (header.phase === "index-committed") return { snapshot, replanRequired: false, skipped: [] }
+  if (header.phase === "replan-required") return { snapshot, replanRequired: true, skipped: [] }
 
   if (header.phase === "publish-intent") {
     if (header.candidateCommitSha && input.publicationGithub) {
@@ -491,11 +526,11 @@ export async function recoverV4PendingState(input: {
         signal: input.signal,
       })
       snapshot = await reconcileV4RecoveryPublishIntent({ store: input.store, snapshot, result })
-      if (snapshot.header.phase === "replan-required") return { snapshot, replanRequired: true }
+      if (snapshot.header.phase === "replan-required") return { snapshot, replanRequired: true, skipped: [] }
     } else {
       if (!header.candidateCommitSha || input.currentRemoteHead !== header.candidateCommitSha) {
         snapshot = await saveFromSnapshot(input.store, snapshot, "replan-required", snapshot.payload)
-        return { snapshot, replanRequired: true }
+        return { snapshot, replanRequired: true, skipped: [] }
       }
       snapshot = await input.store.save({
         runId: header.runId,
@@ -513,16 +548,16 @@ export async function recoverV4PendingState(input: {
     const verified = snapshot.header.verifiedRemoteHead
     if (!verified || input.currentRemoteHead !== verified) {
       snapshot = await saveFromSnapshot(input.store, snapshot, "replan-required", snapshot.payload)
-      return { snapshot, replanRequired: true }
+      return { snapshot, replanRequired: true, skipped: [] }
     }
     const applied = await applyV4RecoveryLocalMutations({ store: input.store, snapshot, io: input.io, signal: input.signal })
     if (applied.replanRequired) return applied
     snapshot = await saveFromSnapshot(input.store, applied.snapshot, "replan-required", applied.snapshot.payload)
-    return { snapshot, replanRequired: true }
+    return { ...applied, snapshot, replanRequired: true }
   }
 
   snapshot = await saveFromSnapshot(input.store, snapshot, "replan-required", snapshot.payload)
-  return { snapshot, replanRequired: true }
+  return { snapshot, replanRequired: true, skipped: [] }
 }
 
 export async function markV4RecoveryIndexCommitted(store: V4RecoveryStore, runId: string): Promise<V4RecoverySnapshot | null> {

@@ -34,6 +34,21 @@ export interface V4LocalIndexShard {
    * scan skip reading them. Never leaves this device; without it files are only hashed once more.
    */
   localStats?: Record<string, V4LocalFileStat>;
+  /**
+   * Path IDs of records this device has not received, for example because an ignore rule left them out. A
+   * missing file of these was not deleted here, and another content was not edited here.
+   */
+  notReceived?: string[];
+}
+
+/** What this device has instead of the record with the same file ID, when that could not be applied yet. */
+export interface V4HeldFile {
+  path: string;
+  hash: string;
+  size: number;
+  mtime: number;
+  /** Present when the file is still there under a name that cannot be synced. */
+  unsyncablePath?: string;
 }
 
 export interface V4LocalIndex {
@@ -47,6 +62,10 @@ export interface V4LocalIndex {
   generation: number;
   shardHashes: Record<string, string>;
   shards: Record<string, V4LocalIndexShard>;
+  /** The Obsidian installation that wrote this. A copy that a file-sync service brought elsewhere is not a base there. */
+  installationId?: string;
+  /** By file ID. Files that were in use or out of reach during the last sync. */
+  held?: Record<string, V4HeldFile>;
 }
 
 export interface V4LocalIndexAdapter {
@@ -60,6 +79,8 @@ export interface V4LocalIndexAdapter {
 type V4LocalIndexHeader = Omit<V4LocalIndex, "shards">;
 
 export const V4_LOCAL_INDEX_HEADER_MAX_BYTES = 64 * 1024;
+/** Part of the header limit; the rest is needed for the shard hashes. */
+export const V4_HELD_FILES_MAX_BYTES = 32 * 1024;
 export const V4_LOCAL_INDEX_SHARD_MAX_BYTES = 32 * 1024 * 1024;
 
 export function fitsV4LocalJsonSizeLimit(serialized: string, maxBytes: number): boolean {
@@ -97,6 +118,13 @@ function invalidV4LocalIndex(): V4LocalIndex {
   return createEmptyV4LocalIndex({ repoId: "", deviceId: "", mode: "plaintext" });
 }
 
+function isHeldFiles(value: unknown): value is Record<string, V4HeldFile> {
+  return !!value && typeof value === "object" && !Array.isArray(value) && Object.values(value).every(held =>
+    !!held && typeof held === "object" && typeof held.path === "string" && /^[0-9a-f]{64}$/u.test(String(held.hash))
+    && Number.isSafeInteger(held.size) && Number.isFinite(held.mtime)
+    && (held.unsyncablePath === undefined || typeof held.unsyncablePath === "string"));
+}
+
 function isV4LocalIndexHeader(value: unknown): value is V4LocalIndexHeader {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const candidate = value as Partial<V4LocalIndexHeader>;
@@ -107,6 +135,8 @@ function isV4LocalIndexHeader(value: unknown): value is V4LocalIndexHeader {
   if (candidate.remoteCommitSha !== undefined && typeof candidate.remoteCommitSha !== "string") return false;
   if (!Number.isSafeInteger(candidate.epoch) || (candidate.epoch ?? -1) < 0) return false;
   if (!Number.isSafeInteger(candidate.generation) || (candidate.generation ?? -1) < 0) return false;
+  if (candidate.installationId !== undefined && typeof candidate.installationId !== "string") return false;
+  if (candidate.held !== undefined && !isHeldFiles(candidate.held)) return false;
   if (!candidate.shardHashes || typeof candidate.shardHashes !== "object" || Array.isArray(candidate.shardHashes)) return false;
   return Object.entries(candidate.shardHashes).every(([bucket, hash]) => /^[0-9a-f]{2}$/u.test(bucket) && typeof hash === "string");
 }
@@ -136,6 +166,8 @@ function isShardConsistent(shard: unknown, bucket: string, expectedHash: string)
   const candidate = shard as Partial<V4LocalIndexShard>;
   return candidate.bucket === bucket
     && candidate.hash === expectedHash
+    && (candidate.notReceived === undefined
+      || (Array.isArray(candidate.notReceived) && candidate.notReceived.every(id => typeof id === "string")))
     && isRecordMap(candidate.records, bucket);
 }
 
@@ -192,8 +224,8 @@ async function saveV4LocalIndexHeader(adapter: V4LocalIndexAdapter, root: string
 }
 
 function shardState(index: V4LocalIndex, bucket: string): string {
-  const stats = index.shards[bucket]?.localStats;
-  return `${index.shardHashes[bucket]}${stats ? JSON.stringify(stats) : ""}`;
+  const shard = index.shards[bucket];
+  return JSON.stringify([index.shardHashes[bucket], shard?.localStats, shard?.notReceived]);
 }
 
 /** What `saveV4LocalIndex` compares to write only shards that changed since this moment. */

@@ -5,7 +5,7 @@ import type { V4RemoteClient } from "./remote-client"
 import { fromBase64Url, randomBytes, sha256Hex, toBase64Url, utf8ToBytes } from "../bytes"
 import { redactConfiguredSecrets, syncConsoleLog } from "../debug"
 import { hasGitHubSyncConfig, withActiveEncryption } from "../sync-policy"
-import { readVaultFileBytes, writeVaultFileBytes, trashVaultFileIfExists } from "../vault"
+import { readVaultFileBytes, renameVaultFile, writeVaultFileBytes, trashVaultFileIfExists } from "../vault"
 import { deriveV4BootstrapRecoveryKey, deriveV4Keyring, type V4Keyring } from "./crypto"
 import { assertV4Pbkdf2Iterations, V4_DEFAULT_PBKDF2_ITERATIONS, V4_MIN_NEW_PBKDF2_ITERATIONS } from "./kdf-policy"
 import {
@@ -18,15 +18,18 @@ import {
 } from "./local-index"
 import { decodeV4RemoteConfig, decodeV4RemoteHead } from "./remote-index"
 import { assertV4GitBlobIdentity } from "./git-blob-identity"
-import { createV4ScopePredicate, isPathInV4SyncScope } from "./scope"
+import { v4PathKey, v4UnsyncableNameReason } from "./paths"
+import { createV4ScopePredicate, createV4WantedPredicate, type V4ScopeSettings } from "./scope"
+import { askSyncReview } from "../../views/sync-review-modal"
+import { describeV4Review, V4SyncReviewError, type V4ReviewedChanges } from "./sync-review"
 import { assertV4ActiveDestinationBaseline, sameV4ActiveDestinationConfig, assertV4PathLayoutCompatible, V4ChangeGuardError, V4PublishedLocalApplyError, V4RecoveryReplanRequiredError, V4SyncSession, type V4SyncRunState } from "./sync-session"
 import type { V4ConflictResolution } from "./conflicts"
 import { V4SyncCoordinator, type V4CoordinatorExecutionResult, type V4QueuedChange, type V4SyncRequest } from "./sync-coordinator"
 import { expectedV4PathLayout, V4_FORMAT_VERSION, V4_CONFIG_PATH, V4_HEAD_PATH, type V4RemoteConfig, type V4StorageMode } from "./protocol-types"
 import { V4HistoryNotInitializedError, V4HistoryService } from "./history-service"
-import type { V4SessionVault } from "./local-io"
+import { assertV4LocalTargetPrecondition, isV4LockedFileError, V4FileUnavailableError, V4LocalTargetChangedError, withV4LockedFileRetry, type V4SessionVault, type V4SessionVaultFile, type V4SkippedFile } from "./local-io"
 import { createV4ContentSource, createV4WholeBufferContentSource, DEFAULT_V4_WHOLE_BUFFER_CEILING_BYTES, type V4ContentSource } from "./content-source"
-import { createV4PlatformIo, V4ManualRecoveryRequiredError, type V4BinaryAdapterLike, type V4PlatformIo } from "./platform-io"
+import { createV4PlatformIo, V4ManualRecoveryRequiredError, V4UnsafePathError, type V4BinaryAdapterLike, type V4PlatformIo } from "./platform-io"
 import { isV4UncVaultPath, V4_NETWORK_VAULT_WARNING } from "./network-storage"
 import { createV4DesktopInitiatorLocalReader } from "./reencryption-desktop-initiator-reader"
 import { createV4MobileInitiatorLocalReader, inspectV4MobileReencryptionFileSizePreflight } from "./reencryption-mobile-initiator-reader"
@@ -79,8 +82,20 @@ import {
 const V4_INDEX_ROOT = V4_RUNTIME_INDEX_ROOT
 const V4_STAGE_ROOT = "github-sync-v4-stage"
 const V4_RECOVERY_ROOT = "github-sync-v4-recovery"
+const INSTALLATION_ID_KEY = "github-sync-installation-id"
+/** Used while Obsidian's storage for this computer is not available. */
+const temporaryInstallationIds = new WeakMap<object, string>()
 const fallbackStores = new WeakMap<object, Map<string, string>>()
 
+
+interface V4OpenedIndex {
+  index: V4LocalIndex
+  /** Where the index of this installation is saved. */
+  root: string
+  stored?: string
+  owner?: string
+  unverified: boolean
+}
 
 type V4RuntimeConfigSource = "observed-remote" | "speculative-empty"
 interface V4RuntimeConfigSelection {
@@ -257,6 +272,15 @@ export class V4PluginRuntime {
   private networkStorageNoticeShown = false
   private readonly stagingStore: V4StagingStore
   private readonly recentlyStagedPaths = new Set<string>()
+  /** Names that got a new spelling on disk, by name key, until Obsidian lists them that way. */
+  private readonly respelledPaths = new Map<string, string>()
+  /** Files renamed to a name that cannot be synced, with the name they had before. */
+  private readonly unsyncableOrigins = new Map<string, string>()
+  private lastSkippedFiles: V4SkippedFile[] = []
+  private approvedChanges: V4ReviewedChanges | undefined
+  private reviewNotice: Notice | undefined
+  /** The ignore rules of the last sync; other rules bring other files into view. */
+  private syncedIgnoreRules: string | undefined
   /**
    * Queued events do not cover edits made while Obsidian was closed or files that an unfinished run
    * already wrote, so everything is compared until a run in this session has completed.
@@ -294,6 +318,7 @@ export class V4PluginRuntime {
     this.armedReencryptionInitiator = undefined
     this.debounceRunActive = false
     this.recentlyStagedPaths.clear()
+    this.closeReviewNotice()
     this.coordinator.dispose()
     this.progressStore.dispose()
     // Observe *both* outcomes of the final active Sync. A detached finally()
@@ -2361,7 +2386,7 @@ export class V4PluginRuntime {
       credentialGeneration, operation: "normal", expectActiveRoute: active,
     })
     assertOwner()
-    const index = await this.loadIndex(config, settings.vault, root)
+    const { index } = await this.openIndex(config, settings.vault, root)
     await this.assertInstalledSyncRouteMayBeChecked("normal", active)
     assertOwner()
     for (const shard of Object.values(index.shards)) {
@@ -2387,6 +2412,9 @@ export class V4PluginRuntime {
       return
     }
     if (this.plugin.ignoredFiles.has(change.path)) return
+    const syncable = this.asSyncableChange(change)
+    if (!syncable) return
+    if (syncable !== change) return this.enqueue(syncable)
     try {
       const oldPath = change.type === "rename" || change.type === "replace" || change.type === "folderRename" ? change.oldPath : undefined
       if (!this.inScope(change.path) && (!oldPath || !this.inScope(oldPath))) return
@@ -2396,6 +2424,24 @@ export class V4PluginRuntime {
     }
     this.coordinator.enqueue(change)
     this.markWaiting()
+  }
+
+  /** Only names that every device accepts can be queued. A name that is not accepted needs a look at all files. */
+  private asSyncableChange(change: Exclude<V4QueuedChange, { type: "rescan" }>): V4QueuedChange | undefined {
+    const oldPath = "oldPath" in change ? change.oldPath : undefined
+    const isBad = v4UnsyncableNameReason(change.path) !== undefined
+    const wasBad = oldPath !== undefined && v4UnsyncableNameReason(oldPath) !== undefined
+    if (!isBad && !wasBad) return change
+    const rescan = { type: "rescan" as const, mtime: change.mtime }
+    if (change.type === "modify") return this.lastSkippedFiles.some(file => file.path === change.path) ? undefined : rescan
+    if (change.type !== "rename") return rescan
+    const origin = wasBad ? this.unsyncableOrigins.get(change.oldPath) : change.oldPath
+    this.unsyncableOrigins.delete(change.oldPath)
+    if (isBad) {
+      if (origin) this.unsyncableOrigins.set(change.path, origin)
+      return rescan
+    }
+    return origin ? { ...change, oldPath: origin } : { type: "modify", path: change.path, mtime: change.mtime }
   }
 
   private markWaiting(): void {
@@ -2452,25 +2498,22 @@ export class V4PluginRuntime {
   }
 
   private inScope(path: string): boolean {
-    return isPathInV4SyncScope(path, {
-        configDir: this.plugin.app.vault.configDir || ".obsidian",
-        pluginId: this.plugin.manifest.id,
-        ignorePathRegex: this.plugin.settings.ignorePathRegex,
-        syncObsidianConfig: this.plugin.settings.syncObsidianConfig,
-        syncBookmarks: this.plugin.settings.syncBookmarks,
-        syncPlugins: this.plugin.settings.syncPlugins,
-    })
+    return this.scopePredicate()(path)
   }
 
   private scopePredicate(settings: FastSync["settings"] = this.plugin.settings): (path: string) => boolean {
-    return createV4ScopePredicate({
+    return createV4ScopePredicate(this.scopeSettings(settings))
+  }
+
+  private scopeSettings(settings: FastSync["settings"]): V4ScopeSettings {
+    return {
       configDir: this.plugin.app.vault.configDir || ".obsidian",
       pluginId: this.plugin.manifest.id,
       ignorePathRegex: settings.ignorePathRegex,
       syncObsidianConfig: settings.syncObsidianConfig,
       syncBookmarks: settings.syncBookmarks,
       syncPlugins: settings.syncPlugins,
-    })
+    }
   }
 
   private repoId(settings: FastSync["settings"] = this.plugin.settings): string {
@@ -2505,26 +2548,56 @@ export class V4PluginRuntime {
     return { config, source: "speculative-empty" }
   }
 
-  private async loadIndex(config: V4RemoteConfig, deviceId = this.plugin.settings.vault, root = V4_INDEX_ROOT): Promise<V4LocalIndex> {
-    const loaded = this.matchingIndex(await loadV4LocalIndex(this.adapter, root), config, deviceId)
-    if (loaded) return loaded
-    if (root !== V4_INDEX_ROOT) throw new V4ReencryptionSyncFencedError()
-    return this.emptyIndex(config, deviceId)
+  /**
+   * Marks this vault on this computer. It is kept outside the vault, so a copy of the vault made by a cloud
+   * drive or a backup does not have it. Without it the next sync starts without a base, which never deletes.
+   */
+  private installationId(): string {
+    const { app } = this.plugin
+    const fallback = temporaryInstallationIds.get(app.vault) ?? toBase64Url(randomBytes(16))
+    try {
+      const stored: unknown = app.loadLocalStorage(INSTALLATION_ID_KEY)
+      if (typeof stored === "string" && stored) return stored
+      app.saveLocalStorage(INSTALLATION_ID_KEY, fallback)
+      if (app.loadLocalStorage(INSTALLATION_ID_KEY) === fallback) return fallback
+    } catch { /* Handled like missing storage. */ }
+    temporaryInstallationIds.set(app.vault, fallback)
+    return fallback
   }
 
   /**
    * The index of one storage is set aside while another is in use. Without it, returning to a storage
    * would bring deleted notes back and turn edits into conflicts. `stored` is where it was kept.
+   *
+   * A cloud drive can bring the index of another computer here. It describes other files, so this
+   * installation then keeps its own index at `root` and its own recovery data under `owner`.
    */
-  private async openIndex(config: V4RemoteConfig, deviceId: string, root: string): Promise<{ index: V4LocalIndex; stored?: string }> {
-    if (root !== V4_INDEX_ROOT) return { index: await this.loadIndex(config, deviceId, root) }
+  private async openIndex(config: V4RemoteConfig, deviceId: string, root: string): Promise<V4OpenedIndex> {
+    if (root !== V4_INDEX_ROOT) {
+      const index = this.matchingIndex(await loadV4LocalIndex(this.adapter, root), config, deviceId)
+      if (!index) throw new V4ReencryptionSyncFencedError()
+      return { index, root, unverified: false }
+    }
+    const installationId = this.installationId()
+    const storedRoot = async (name: string): Promise<string> => `${V4_INDEX_ROOT}-other/${(await sha256Hex(utf8ToBytes(name))).slice(0, 32)}`
+    const usable = (index: V4LocalIndex): V4LocalIndex | undefined =>
+      index.installationId === undefined || index.installationId === installationId ? this.matchingIndex(index, config, deviceId) : undefined
+    const opened = (index: V4LocalIndex | undefined): Pick<V4OpenedIndex, "index" | "unverified"> => index
+      // Written before installations had an ID, so it may belong to another computer.
+      ? { index, unverified: index.installationId === undefined }
+      : { index: this.emptyIndex(config, deviceId), unverified: false }
+
     const current = await loadV4LocalIndex(this.adapter, root)
-    if (current.repoId === config.repoId) return { index: this.matchingIndex(current, config, deviceId) ?? this.emptyIndex(config, deviceId) }
-    const storedRoot = async (repoId: string): Promise<string> => `${V4_INDEX_ROOT}-other/${(await sha256Hex(utf8ToBytes(repoId))).slice(0, 32)}`
+    if (current.installationId !== undefined && current.installationId !== installationId) {
+      const owner = `${config.repoId}\n${installationId}`
+      const ownRoot = await storedRoot(owner)
+      return { ...opened(usable(await loadV4LocalIndex(this.adapter, ownRoot))), root: ownRoot, owner }
+    }
+    if (current.repoId === config.repoId) return { ...opened(usable(current)), root }
     if (current.repoId) await saveV4LocalIndex(this.adapter, await storedRoot(current.repoId), current)
     const stored = await storedRoot(config.repoId)
-    const index = this.matchingIndex(await loadV4LocalIndex(this.adapter, stored), config, deviceId)
-    return index ? { index, stored } : { index: this.emptyIndex(config, deviceId) }
+    const index = usable(await loadV4LocalIndex(this.adapter, stored))
+    return { ...opened(index), root, ...(index ? { stored } : {}) }
   }
 
   private matchingIndex(index: V4LocalIndex, config: V4RemoteConfig, deviceId: string): V4LocalIndex | undefined {
@@ -2538,7 +2611,7 @@ export class V4PluginRuntime {
     })
   }
 
-  private async saveIndex(index: V4LocalIndex, previousShardStates: Record<string, string> = {}, root = V4_INDEX_ROOT): Promise<void> {
+  private async saveIndex(index: V4LocalIndex, previousShardStates: Record<string, string>, root: string): Promise<void> {
     await saveV4LocalIndex(this.adapter, root, index, previousShardStates)
   }
 
@@ -2709,75 +2782,166 @@ export class V4PluginRuntime {
    * open in a Markdown editor at all. This also protects unsaved buffers that
    * are not reflected in disk stat/hash preconditions.
    */
-  private assertNoOpenEditorMutation(path: string): void {
+  private assertNoOpenEditorMutation(path: string, folder?: string): void {
     const workspace = this.plugin.app.workspace
     if (!workspace) return // minimal offline runtime fixtures do not have a UI
     if (typeof workspace.iterateAllLeaves !== "function") {
       throw new V4OpenEditorConflictError(path)
     }
-    const canonical = (value: string) => value.normalize("NFC").toLowerCase()
-    const target = canonical(path)
-    let open = workspace.activeEditor?.file?.path
-      ? canonical(workspace.activeEditor.file.path) === target
-      : false
-    workspace.iterateAllLeaves(leaf => {
-      const view = leaf.view as { file?: { path?: string } } | undefined
-      if (view?.file?.path && canonical(view.file.path) === target) open = true
-    })
-    if (open) throw new V4OpenEditorConflictError(path)
+    const target = v4PathKey(path)
+    const folderPrefix = folder && `${v4PathKey(folder)}/`
+    let openPath: string | undefined
+    const check = (other: string | undefined): void => {
+      if (!other) return
+      const key = v4PathKey(other)
+      if (key === target) openPath = path
+      else if (folderPrefix && key.startsWith(folderPrefix)) openPath = other
+    }
+    check(workspace.activeEditor?.file?.path)
+    workspace.iterateAllLeaves(leaf => check((leaf.view as { file?: { path?: string } } | undefined)?.file?.path))
+    if (openPath) throw new V4OpenEditorConflictError(openPath)
   }
 
-  private sessionVault(inScope = this.scopePredicate()): V4SessionVault {
+  /** Undefined when the error is about more than this one file. */
+  private asUnavailable(error: unknown, path: string): V4FileUnavailableError | undefined {
+    if (error instanceof V4FileUnavailableError) return error
+    if (error instanceof V4UnsafePathError) {
+      return new V4FileUnavailableError(error.unsafePath, "it is a link or a second name of another file or folder", error)
+    }
+    return isV4LockedFileError(error)
+      ? new V4FileUnavailableError(path, "another program is using it or access is denied", error)
+      : undefined
+  }
+
+  private async onOneFile<T>(path: string, task: () => Promise<T>): Promise<T> {
+    try { return await task() } catch (error) { throw this.asUnavailable(error, path) ?? error }
+  }
+
+  /** Obsidian lists a file or folder under its old spelling until it notices the new one. */
+  private rememberSpelling(path: string): void {
+    const names = path.split("/")
+    for (let length = 1; length <= names.length; length++) {
+      const part = names.slice(0, length).join("/")
+      this.respelledPaths.set(v4PathKey(part), part)
+    }
+  }
+
+  private async pathOnDisk(listed: string): Promise<string> {
+    if (this.respelledPaths.size === 0) return listed
+    const names = listed.split("/")
+    for (let length = 1; length <= names.length; length++) {
+      const part = names.slice(0, length).join("/")
+      const spelled = this.respelledPaths.get(v4PathKey(part))
+      if (spelled === part) this.respelledPaths.delete(v4PathKey(part))
+      else if (spelled !== undefined) return await this.platformIo.actualPath(listed) ?? listed
+    }
+    return listed
+  }
+
+  private async trashFile(path: string): Promise<void> {
+    const { vault, fileManager } = this.plugin.app
+    await trashVaultFileIfExists(vault, fileManager, path)
+    if (!this.platformIo.capabilities.recoveryStagedCommit || !await this.platformIo.statFile(path)) return
+    // Obsidian has not noticed this file yet, or could not move it.
+    const adapter = vault.adapter as Partial<typeof vault.adapter>
+    if (!await adapter.trashSystem?.(path)) await adapter.trashLocal?.(path)
+    if (await this.platformIo.statFile(path)) throw new V4FileUnavailableError(path, "it could not be moved to the trash")
+  }
+
+  private sessionVault(inScope = this.scopePredicate(), isWanted = inScope): V4SessionVault {
     return {
       listFiles: async () => {
-        const files = this.plugin.app.vault.getFiles().filter(file => inScope(file.path))
+        const all = this.plugin.app.vault.getFiles()
+        const unsyncable = all.filter(file => isWanted(file.path) && v4UnsyncableNameReason(file.path)).map((file): V4SessionVaultFile => {
+          const renamedFrom = this.unsyncableOrigins.get(file.path)
+          return { path: file.path, size: file.stat.size, mtime: file.stat.mtime, ...(renamedFrom ? { renamedFrom } : {}) }
+        })
+        const files = all.filter(file => inScope(file.path) && !v4UnsyncableNameReason(file.path))
         if (!this.platformIo.capabilities.recoveryStagedCommit) {
-          return files.map(file => ({ path: file.path, size: file.stat.size, mtime: file.stat.mtime }))
+          return [...files.map(file => ({ path: file.path, size: file.stat.size, mtime: file.stat.mtime })), ...unsyncable]
         }
         // The Obsidian TFile listing may have stale stats until its watcher
         // processes a staged rename. Bound live stat calls to avoid a file
         // descriptor/IO storm while scanning large vaults.
-        const indexed = new Set(files.map(file => file.path))
+        const indexed = new Set<string>()
+        for (const file of files) indexed.add(await this.pathOnDisk(file.path))
         for (const path of indexed) this.recentlyStagedPaths.delete(path)
         const paths = [...indexed, ...[...this.recentlyStagedPaths].filter(path => inScope(path) && !indexed.has(path))]
-        const actual = await boundedMap(paths, 4, async path => {
-          const stat = await this.platformIo.statFile(path)
-          return stat ? { path, ...stat } : null
+        const actual = await boundedMap(paths, 4, async (path): Promise<V4SessionVaultFile | null> => {
+          try {
+            const stat = await this.platformIo.statFile(path)
+            return stat && { path, ...stat }
+          } catch (error) {
+            const unavailable = this.asUnavailable(error, path)
+            if (!unavailable) throw error
+            return { path, size: 0, mtime: 0, skipped: { path: unavailable.path, reason: unavailable.reason } }
+          }
         })
-        return actual.filter((file): file is { path: string; size: number; mtime: number } => !!file)
+        return [...actual.filter(file => file !== null), ...unsyncable]
       },
       stat: async (path: string) => {
         if (!inScope(path)) return null
         // Staged filesystem renames are visible on disk before Obsidian's watcher
         // updates its TFile cache. Recovery must inspect the real target bytes.
         if (this.platformIo.capabilities.recoveryStagedCommit) {
-          const info = await this.platformIo.statFile(path)
+          const info = await this.onOneFile(path, () => this.platformIo.statFile(path))
           return info ? { path, ...info } : null
         }
         const file = this.plugin.app.vault.getAbstractFileByPath(path)
         return file instanceof TFile ? { path, size: file.stat.size, mtime: file.stat.mtime } : null
       },
       read: async (path: string) => {
-        if (this.platformIo.capabilities.recoveryStagedCommit) return this.platformIo.readWhole(path)
+        if (this.platformIo.capabilities.recoveryStagedCommit) return this.onOneFile(path, () => this.platformIo.readWhole(path))
         const file = this.plugin.app.vault.getAbstractFileByPath(path)
         if (!(file instanceof TFile)) throw new Error(`Missing local file: ${path}`)
-        return readVaultFileBytes(this.plugin.app.vault, file)
+        return this.onOneFile(path, () => readVaultFileBytes(this.plugin.app.vault, file))
       },
       write: async (path: string, bytes: Uint8Array) => {
         this.assertNoOpenEditorMutation(path)
         this.plugin.addIgnoredFile(path)
-        try { await writeVaultFileBytes(this.plugin.app.vault, path, bytes) }
+        try { await this.onOneFile(path, () => writeVaultFileBytes(this.plugin.app.vault, path, bytes)) }
         finally { this.plugin.removeIgnoredFile(path) }
       },
       trash: async (path: string) => {
         this.assertNoOpenEditorMutation(path)
         this.plugin.addIgnoredFile(path)
         try {
-          await trashVaultFileIfExists(this.plugin.app.vault, this.plugin.app.fileManager, path)
+          await this.onOneFile(path, () => withV4LockedFileRetry(() => this.trashFile(path)))
           this.recentlyStagedPaths.delete(path)
         }
         finally { this.plugin.removeIgnoredFile(path) }
       },
+      rename: async (from, to, precondition) => {
+        this.assertNoOpenEditorMutation(from)
+        this.plugin.addIgnoredFile(from)
+        this.plugin.addIgnoredFile(to)
+        try {
+          if (this.platformIo.capabilities.recoveryStagedCommit) {
+            await this.onOneFile(from, () => this.platformIo.renameFile(from, to, {
+              expectedTarget: precondition,
+              assertNoOpenEditor: folder => this.assertNoOpenEditorMutation(from, folder),
+            }))
+            this.recentlyStagedPaths.delete(from)
+            this.recentlyStagedPaths.add(to)
+            this.rememberSpelling(to)
+            return
+          }
+          const { vault } = this.plugin.app
+          if (vault.getAbstractFileByPath(from)) await assertV4LocalTargetPrecondition(this.sessionVault(() => true), precondition)
+          await this.onOneFile(from, () => renameVaultFile(vault, from, to))
+        } finally {
+          this.plugin.removeIgnoredFile(from)
+          this.plugin.removeIgnoredFile(to)
+        }
+      },
+      ...(this.platformIo.capabilities.recoveryStagedCommit ? {
+        assertUsable: async (path: string) => {
+          try { await this.platformIo.assertPathSafe(path) } catch (error) {
+            // A file that has the name of a folder is moved out of the way first.
+            if (!(error instanceof V4LocalTargetChangedError)) throw this.asUnavailable(error, path) ?? error
+          }
+        },
+      } : {}),
       openContentSource: (handle, signal) => createV4ContentSource(handle, {
         wholeBufferCeilingBytes: DEFAULT_V4_WHOLE_BUFFER_CEILING_BYTES,
         readVaultWhole: async path => {
@@ -2799,14 +2963,19 @@ export class V4PluginRuntime {
         this.assertNoOpenEditorMutation(path)
         this.plugin.addIgnoredFile(path)
         try {
-          const committed = await this.platformIo.commitStage(this.stagingStore.pathFor(stage.stageId), path, {
+          const committed = await this.onOneFile(path, () => this.platformIo.commitStage(this.stagingStore.pathFor(stage.stageId), path, {
             expectedTarget: precondition,
             expectedStageSize: stage.size,
             expectedStageSha256: stage.hash,
-            assertNoOpenEditor: () => this.assertNoOpenEditorMutation(path),
-          })
+            assertNoOpenEditor: folder => this.assertNoOpenEditorMutation(path, folder),
+          }))
           this.recentlyStagedPaths.add(path)
+          this.rememberSpelling(path)
           return committed
+        } catch (error) {
+          // The next plan must see a file that Obsidian does not list yet.
+          if (!precondition.exists && await this.platformIo.statFile(path).catch(() => null)) this.recentlyStagedPaths.add(path)
+          throw error
         } finally {
           this.plugin.removeIgnoredFile(path)
         }
@@ -2863,8 +3032,11 @@ export class V4PluginRuntime {
       this.progressStore.update({ phase: "checking-remote" })
     }
     this.plugin.isSyncInProgress = true
-    const fullScanNeeded = this.fullScanNeeded
+    const fullScanNeeded = this.fullScanNeeded || this.syncedIgnoreRules !== this.plugin.settings.ignorePathRegex
     this.fullScanNeeded = true
+    let approvedChanges = this.approvedChanges
+    this.approvedChanges = undefined
+    this.closeReviewNotice()
     let bootstrapRecoveryKeyCache: { repoId: string; credentialGeneration: number; key: Uint8Array } | undefined
     const bootstrapRecoveryKeyFor = async (passphrase: string, repoId: string): Promise<Uint8Array> => {
       if (bootstrapRecoveryKeyCache?.repoId === repoId && bootstrapRecoveryKeyCache.credentialGeneration === runCredentialGeneration) {
@@ -2897,6 +3069,7 @@ export class V4PluginRuntime {
         // attempt; pin them for each attempt, never halfway through an attempt.
         const attemptSettings = { ...this.plugin.settings }
         const attemptScope = this.scopePredicate(attemptSettings)
+        const isWanted = createV4WantedPredicate(this.scopeSettings(attemptSettings))
         try {
           throwIfV4Aborted(signal)
           await this.assertInstalledSyncRouteMayBeChecked(request.operation, activeRouteAtStart)
@@ -2941,7 +3114,7 @@ export class V4PluginRuntime {
             index = this.emptyIndex(config, settings.vault)
           }
           const previousShardStates = opened.stored && opened.index === index ? {} : v4LocalIndexShardStates(index)
-          const recoveryNamespace = (await sha256Hex(utf8ToBytes(config.repoId))).slice(0, 32)
+          const recoveryNamespace = (await sha256Hex(utf8ToBytes(opened.owner ?? config.repoId))).slice(0, 32)
           const recoveryRoot = `${V4_RECOVERY_ROOT}/${recoveryNamespace}`
           let recoveryPayloadKey: Uint8Array | undefined
           if (config.mode === "encrypted") {
@@ -3011,8 +3184,10 @@ export class V4PluginRuntime {
             : github
           const result = await new V4SyncSession({
             github: sessionGithub,
-            vault: this.sessionVault(includePath),
+            vault: this.sessionVault(includePath, path => includePath(path) || isWanted(path)),
             index,
+            ...(opened.unverified && opened.index === index ? { unverifiedBase: true } : {}),
+            ...(approvedChanges ? { approvedChanges } : {}),
             config,
             keyring,
             ...(indexRoot !== V4_INDEX_ROOT ? { activeDestinationOnly: true as const } : {}),
@@ -3048,7 +3223,8 @@ export class V4PluginRuntime {
           })
           this.progressStore.update({ phase: "saving-index", currentPath: undefined, currentDirection: undefined })
           if (await this.resolveInstalledSyncIndexRoot(routeInput) !== indexRoot) throw new V4ReencryptionSyncFencedError()
-          await this.saveIndex(index, previousShardStates, indexRoot)
+          if (indexRoot === V4_INDEX_ROOT) index.installationId = this.installationId()
+          await this.saveIndex(index, previousShardStates, opened.root)
           // It would only get older from here, and an old base must not decide a later sync.
           if (opened.stored) await this.adapter.write(`${opened.stored}/index.json`, "{}")
           const recoveredRunId = !result.recoveryRunId
@@ -3085,7 +3261,10 @@ export class V4PluginRuntime {
           if (result.changedFiles === 0 && request.trigger === "manual" && !initializedEmptyBranch) {
             new Notice("GitHub Sync: No changes")
           }
-          if (this.credentialGeneration === runCredentialGeneration) this.fullScanNeeded = false
+          // What was left out is looked at again, also when no change is reported for it.
+          if (this.credentialGeneration === runCredentialGeneration) this.fullScanNeeded = result.skippedFiles.length > 0
+          this.syncedIgnoreRules = attemptSettings.ignorePathRegex
+          this.reportSkippedFiles(result.skippedFiles, request.trigger === "manual")
           this.progressStore.finish(result.changedFiles === 0 && !initializedEmptyBranch ? "no-change" : "success", { lastSyncTime: Date.now() })
           syncConsoleLog(settings, "info", "V4 sync completed", {
             operation: request.operation,
@@ -3101,6 +3280,11 @@ export class V4PluginRuntime {
             const confirmed = await this.confirmThresholdOverride(error, request.operation)
             if (!confirmed) throw new Error("Sync cancelled because the modification threshold was exceeded.")
             request.allowThresholdOverride = true
+            casAttempt--
+            continue
+          }
+          if (error instanceof V4SyncReviewError && request.trigger === "manual" && await askSyncReview(this.plugin.app, error.changes)) {
+            approvedChanges = error.changes
             casAttempt--
             continue
           }
@@ -3169,6 +3353,9 @@ export class V4PluginRuntime {
         this.askUserToReviewRecovery(error, message)
       } else if (error instanceof V4PublishedLocalApplyError) {
         this.askUserToReviewPublishedMerge(error, message)
+      } else if (error instanceof V4SyncReviewError) {
+        // After a manual sync the user has just seen the list and declined.
+        if (request.trigger !== "manual") this.showReviewNotice(error.changes)
       } else {
         new Notice(`GitHub Sync failed: ${message}`)
       }
@@ -3183,6 +3370,41 @@ export class V4PluginRuntime {
         if (this.coordinator.pendingCount > 0 && this.progressStore.snapshot.lifecycle !== "failed") this.beginWaitingRun()
       }
     }
+  }
+
+  /** Files that the last sync left out, with the reason. */
+  get skippedFiles(): readonly V4SkippedFile[] {
+    return this.lastSkippedFiles
+  }
+
+  private reportSkippedFiles(files: V4SkippedFile[], isManual: boolean): void {
+    const known = new Set(this.lastSkippedFiles.map(file => file.path))
+    this.lastSkippedFiles = files
+    if (files.length === 0 || (!isManual && files.every(file => known.has(file.path)))) return
+    const shown = files.slice(0, 5).map(file => `${file.path}: ${file.reason}.`)
+    const more = files.length > shown.length ? [`And ${files.length - shown.length} more.`] : []
+    new Notice([
+      `Sync left out ${files.length} ${files.length === 1 ? "file or folder" : "files or folders"} and kept them unchanged. Everything else is synced.`,
+      ...shown, ...more,
+    ].join("\n"), 15000)
+  }
+
+  /** An automatic sync does not interrupt the user. It stops before the changes and waits here. */
+  private showReviewNotice(changes: V4ReviewedChanges): void {
+    const notice = new Notice(`Sync is waiting for you. It would ${describeV4Review(changes)}. Nothing has been changed yet. Click here to see the files.`, 0)
+    this.reviewNotice = notice
+    notice.messageEl?.addEventListener("click", () => {
+      void askSyncReview(this.plugin.app, changes).then(allowed => {
+        if (!allowed || this.disposed) return
+        this.approvedChanges = changes
+        return this.manualSync()
+      })
+    })
+  }
+
+  private closeReviewNotice(): void {
+    this.reviewNotice?.hide()
+    this.reviewNotice = undefined
   }
 
   private askUserToReviewPublishedMerge(error: V4PublishedLocalApplyError, safeMessage: string): void {

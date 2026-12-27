@@ -18,19 +18,14 @@ test("v4 scope syncs every ordinary vault file type", () => {
   assert.equal(isPathInV4SyncScope("Media/movie.mp4", base), true);
 });
 
-test("v4 .obsidian settings are independent and hard exclusions always win", () => {
-  assert.equal(isPathInV4SyncScope(".obsidian/app.json", base), false);
-  assert.equal(isPathInV4SyncScope(".obsidian/bookmarks.json", { ...base, syncBookmarks: true }), true);
-  assert.equal(isPathInV4SyncScope(".obsidian/plugins/example/main.js", { ...base, syncPlugins: true }), true);
-  assert.equal(isPathInV4SyncScope(".obsidian/community-plugins.json", { ...base, syncPlugins: true }), true);
-  assert.equal(isPathInV4SyncScope(".obsidian/app.json", { ...base, syncObsidianConfig: true }), true);
-  assert.equal(isPathInV4SyncScope(".obsidian/bookmarks.json", { ...base, syncObsidianConfig: true }), false);
-  assert.equal(isPathInV4SyncScope(".obsidian/community-plugins.json", { ...base, syncObsidianConfig: true }), false);
-  assert.equal(isPathInV4SyncScope(".obsidian/workspace.json", { ...base, syncObsidianConfig: true }), false);
-  assert.equal(isPathInV4SyncScope(".obsidian/workspace-mobile.json", { ...base, syncObsidianConfig: true }), false);
-  assert.equal(isPathInV4SyncScope(".obsidian/plugins/encrypted-github-sync-multi-platform/data.json", { ...base, syncPlugins: true }), false);
-  assert.equal(isPathInV4SyncScope(".obsidian/plugins/encrypted-github-sync-multi-platform/github-sync-v4-stage/opaque.bin", { ...base, syncPlugins: true, syncObsidianConfig: true }), false);
-  assert.equal(isPathInV4SyncScope(".obsidian-github-sync-v4/head", { ...base, syncObsidianConfig: true, syncPlugins: true }), false);
+test("v4 scope never includes hidden files or the settings folder, because Obsidian does not list them", () => {
+  const everything = { ...base, syncObsidianConfig: true, syncBookmarks: true, syncPlugins: true };
+  for (const path of [
+    ".obsidian/app.json", ".obsidian/bookmarks.json", ".obsidian/plugins/example/main.js", ".obsidian/plugins/encrypted-github-sync-multi-platform/data.json",
+    ".OBSIDIAN/app.json", ".ob\u017fidian/app.json", ".obsid\u200bian/app.json", ".obsidian-github-sync-v4/head", ".git/config", ".trash/a.md", "Notes/.hidden/a.md",
+  ]) assert.equal(isPathInV4SyncScope(path, everything), false, path);
+  assert.equal(isPathInV4SyncScope("Settings/app.json", { ...everything, configDir: "settings" }), false);
+  for (const path of ["obsidian.md", "Notes/a.b.md", "Notes/OBSIDIAN/a.md"]) assert.equal(isPathInV4SyncScope(path, everything), true, path);
 });
 
 test("v4 scope applies ignore regex to normalized plaintext paths", () => {

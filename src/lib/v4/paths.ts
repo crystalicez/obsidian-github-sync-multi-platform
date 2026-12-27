@@ -28,6 +28,21 @@ export function normalizeV4VaultPath(path: string): string {
   return normalized;
 }
 
+/** Names with the same key are one file on Windows, macOS and Android, so a vault can hold only one of them. */
+export function v4PathKey(path: string): string {
+  return path.normalize("NFC").toLowerCase();
+}
+
+/** Why a file with this name cannot be synced, or undefined when it can. */
+export function v4UnsyncableNameReason(path: string): string | undefined {
+  try {
+    if (normalizeV4VaultPath(path) === path) return undefined;
+  } catch { /* Explained below. */ }
+  return path.split("/").some(segment => utf8ToBytes(segment).byteLength > MAX_PORTABLE_SEGMENT_UTF8_BYTES)
+    ? "its name is too long. Names can have up to 255 bytes, about 84 characters in Thai or Chinese"
+    : "its name is not allowed on every device. Avoid < > : \" | ? * and a space or dot at the end";
+}
+
 async function hmac(keyBytes: Uint8Array, value: string): Promise<Uint8Array> {
   const key = await crypto.subtle.importKey("raw", keyBytes as any, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8ToBytes(value) as any));
