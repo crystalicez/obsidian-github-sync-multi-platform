@@ -3,7 +3,7 @@ import test from "node:test"
 import { Notice, setRequestUrlHandler } from "obsidian"
 import { PluginHost, speedUpTimers } from "../helpers/plugin-host"
 import { waitForCondition } from "../helpers/wait-for"
-import { type Device, withServer } from "./runtime-device"
+import { type Device, onPublish, withServer } from "./runtime-device"
 
 /** A phone with the same storage, and a computer whose whole plugin runs with nothing done by hand. */
 async function withHost(settings: Record<string, unknown>, run: (host: PluginHost, phone: Device) => Promise<void>): Promise<void> {
@@ -145,6 +145,32 @@ test("B1 a wrong passphrase pauses automatic sync and says how to resume", async
     assert.equal(host.requests, requests)
   })
 })
+
+test("B1 a connection lost while publishing pauses automatic sync, and Sync now settles it", () => withServer(async (_server, device) => {
+  let connection: "up" | "lost after publishing" | "down" = "up"
+  const publish = onPublish(async send => {
+    const response = await send()
+    if (connection === "lost after publishing") connection = "down"
+    return response
+  })
+  const a = device("a", { transport: async request => {
+    const response = connection === "down" ? undefined : await publish(request)
+    if (connection === "down" || !response) throw new Error("connection reset")
+    return response
+  } })
+  a.write("note.md", "first")
+  await a.mustSync()
+  connection = "lost after publishing"
+  a.write("note.md", "second")
+  assert.equal(await a.sync(), "failed")
+  assert.equal(connection, "down")
+  assert.equal(a.runtime.progressSnapshot.willRetry, false, "it is unknown whether the storage has the edit")
+  connection = "up"
+  await a.mustSync()
+  const b = device("b")
+  await b.mustSync()
+  assert.equal(b.text["note.md"], "second")
+}))
 
 test("B7 edits made while sync on change is off are sent after it is turned on", async () => {
   await withHost({ syncOnStartup: true, githubOwner: "o" }, async (host, phone) => {
