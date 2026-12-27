@@ -24,6 +24,7 @@ import { askSyncReview } from "../../views/sync-review-modal"
 import { describeV4Review, V4SyncReviewError, type V4ReviewedChanges } from "./sync-review"
 import { assertV4ActiveDestinationBaseline, sameV4ActiveDestinationConfig, assertV4PathLayoutCompatible, V4ChangeGuardError, V4PublishedLocalApplyError, V4RecoveryReplanRequiredError, V4SyncSession, type V4SyncRunState } from "./sync-session"
 import type { V4ConflictResolution } from "./conflicts"
+import { V4SourceChangedError } from "./object-stream"
 import { V4SyncCoordinator, type V4CoordinatorExecutionResult, type V4QueuedChange, type V4SyncRequest } from "./sync-coordinator"
 import { expectedV4PathLayout, V4_FORMAT_VERSION, V4_CONFIG_PATH, V4_HEAD_PATH, type V4RemoteConfig, type V4StorageMode } from "./protocol-types"
 import { V4HistoryNotInitializedError, V4HistoryService } from "./history-service"
@@ -286,6 +287,8 @@ export class V4PluginRuntime {
    * already wrote, so everything is compared until a run in this session has completed.
    */
   private fullScanNeeded = true
+  /** Files to read again, because a program changed them but kept their size and time. */
+  private readonly recheckPaths = new Set<string>()
   private readonly keyringCache = new V4KeyringCache()
   private credentialGeneration = 0
   private debounceRunActive = false
@@ -2842,6 +2845,9 @@ export class V4PluginRuntime {
     const { vault, fileManager } = this.plugin.app
     await trashVaultFileIfExists(vault, fileManager, path)
     if (!this.platformIo.capabilities.recoveryStagedCommit || !await this.platformIo.statFile(path)) return
+    // Obsidian can already list a new spelling that this sync gave to the folder.
+    await trashVaultFileIfExists(vault, fileManager, await this.platformIo.actualPath(path) ?? path)
+    if (!await this.platformIo.statFile(path)) return
     // Obsidian has not noticed this file yet, or could not move it.
     const adapter = vault.adapter as Partial<typeof vault.adapter>
     if (!await adapter.trashSystem?.(path)) await adapter.trashLocal?.(path)
@@ -2865,9 +2871,13 @@ export class V4PluginRuntime {
         // descriptor/IO storm while scanning large vaults.
         const indexed = new Set<string>()
         for (const file of files) indexed.add(await this.pathOnDisk(file.path))
-        for (const path of indexed) this.recentlyStagedPaths.delete(path)
-        const paths = [...indexed, ...[...this.recentlyStagedPaths].filter(path => inScope(path) && !indexed.has(path))]
-        const actual = await boundedMap(paths, 4, async (path): Promise<V4SessionVaultFile | null> => {
+        for (const path of this.recentlyStagedPaths) {
+          // The user can have changed the spelling or removed the file since then.
+          const now = indexed.has(path) ? path : await this.platformIo.actualPath(path).catch(() => path)
+          if (now === null || indexed.has(now)) this.recentlyStagedPaths.delete(path)
+          else if (inScope(now)) indexed.add(now)
+        }
+        const actual = await boundedMap([...indexed], 4, async (path): Promise<V4SessionVaultFile | null> => {
           try {
             const stat = await this.platformIo.statFile(path)
             return stat && { path, ...stat }
@@ -3191,6 +3201,7 @@ export class V4PluginRuntime {
             config,
             keyring,
             ...(indexRoot !== V4_INDEX_ROOT ? { activeDestinationOnly: true as const } : {}),
+            recheckPaths: this.recheckPaths,
             forceFullLocalHash: indexRoot !== V4_INDEX_ROOT && request.trigger === "manual",
             conflictPolicy: attemptSettings.conflictPolicy,
             abortChangePercent: attemptSettings.abortChangePercent,
@@ -3263,6 +3274,7 @@ export class V4PluginRuntime {
           }
           // What was left out is looked at again, also when no change is reported for it.
           if (this.credentialGeneration === runCredentialGeneration) this.fullScanNeeded = result.skippedFiles.length > 0
+          this.recheckPaths.clear()
           this.syncedIgnoreRules = attemptSettings.ignorePathRegex
           this.reportSkippedFiles(result.skippedFiles, request.trigger === "manual")
           this.progressStore.finish(result.changedFiles === 0 && !initializedEmptyBranch ? "no-change" : "success", { lastSyncTime: Date.now() })
@@ -3289,7 +3301,10 @@ export class V4PluginRuntime {
             continue
           }
           const publicationRace = isV4PublicationRaceError(error)
-          const recoveryReplan = error instanceof V4RecoveryReplanRequiredError && request.operation === "normal"
+          if (error instanceof V4LocalTargetChangedError) this.recheckPaths.add(error.path)
+          // A note that was edited during the sync is planned again with its new content.
+          const recoveryReplan = request.operation === "normal" && (error instanceof V4RecoveryReplanRequiredError
+            || error instanceof V4LocalTargetChangedError || error instanceof V4SourceChangedError)
           if (casAttempt === 3 || (!publicationRace && !recoveryReplan)) {
             if (publicationRace && casAttempt === 3) {
               throw new V4PublicationRaceError({

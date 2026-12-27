@@ -10,6 +10,7 @@ import { fetchTransport, startFakeS3, type FakeS3 } from "./fake-s3"
 
 ;(Platform as { isDesktopApp: boolean }).isDesktopApp = true
 
+let lastWrite = Date.now() - 24 * 60 * 60 * 1000
 const PLUGIN_ID = "desktop-test"
 /** Where the runtime keeps its own files, inside the vault. */
 export const PLUGIN_FOLDER = `.obsidian/plugins/${PLUGIN_ID}`
@@ -142,6 +143,9 @@ export class DesktopDevice {
   put(at: string, value: string): void {
     fs.mkdirSync(path.dirname(this.vault.full(at)), { recursive: true })
     fs.writeFileSync(this.vault.full(at), value)
+    // A test writes faster than a user. An edit in the same millisecond as the sync before it would go unnoticed.
+    lastWrite++
+    fs.utimesSync(this.vault.full(at), new Date(lastWrite), new Date(lastWrite))
   }
 
   write(at: string, value: string): void {
@@ -205,7 +209,7 @@ export const lastDialog = (): { contentEl: StubElement } | undefined => (Modal a
 export const dialogText = (): string => lastDialog()!.contentEl.flattenText()
 export const pressInDialog = (button: string): void => {
   const found = lastDialog()!.contentEl.findByText(button)
-  if (!found?.onclick) throw new Error(`No button ${button}`)
+  if (!found?.onclick) throw new Error(`No button ${button} in: ${dialogText()}`)
   found.onclick()
 }
 export const noticeMessages = (): string[] => (Notice as unknown as { messages: string[] }).messages

@@ -105,6 +105,8 @@ export interface V4SyncSessionInput {
   approvedChanges?: V4ReviewedChanges
   /** Manual active-route recovery must hash physical bytes even when stat matches the restored baseline. */
   forceFullLocalHash?: boolean
+  /** Files whose content did not match what their size and time promised. */
+  recheckPaths?: ReadonlySet<string>
   /** A migrated Destination must never bootstrap or reconcile an unrelated Git history. */
   activeDestinationOnly?: true
   github: V4SessionGithub
@@ -130,7 +132,8 @@ export interface V4SyncSessionInput {
 
 export interface V4SyncRunState {
   runId?: string
-  conflictCopies: Map<string, { path: string; fileId: string; includeInSync: boolean }>
+  /** By the ID of the copied file. An older copy of the same file moves to a key with its hash. */
+  conflictCopies: Map<string, { path: string; fileId: string; includeInSync: boolean; originalId: string }>
   conflictCopyStages?: Map<string, { path: string; fileId: string; includeInSync: boolean; stage: V4StageRef }>
 }
 
@@ -395,6 +398,16 @@ function causalIdentities(records: V4IndexFileRecord[], changes: V4QueuedChange[
 }
 
 
+/** True when a change was reported under an older spelling of a known name. Then only the file list shows what is there. */
+function namesOtherSpelling(changes: ReadonlyArray<{ type: string; path: string; oldPath?: string }>, records: readonly V4IndexFileRecord[]): boolean {
+  const paths = new Set(records.map(record => record.path))
+  const unknown = changes.filter(change => !paths.has(change.path)
+    && !(change.oldPath !== undefined && paths.has(change.oldPath) && v4PathKey(change.oldPath) === v4PathKey(change.path)))
+  if (unknown.length === 0) return false
+  const keys = new Set(records.map(record => v4PathKey(record.path)))
+  return unknown.some(change => keys.has(v4PathKey(change.path)))
+}
+
 export class V4SyncSession {
   private readonly codec: V4StorageCodec
   private readonly now: () => number
@@ -412,6 +425,8 @@ export class V4SyncSession {
   private readonly unsyncableById = new Map<string, string>()
   /** Synced files whose current content is not known. */
   private readonly unreadIds = new Set<string>()
+  /** Changed on both sides, while the copy of the remote version could not be written. The next sync decides again. */
+  private readonly unresolvedIds = new Set<string>()
   private readonly packObjectReadsInFlight = new Map<string, Promise<Uint8Array>>()
   private readonly ephemeralStages = new Map<string, Uint8Array>()
   private ephemeralStageSequence = 0
@@ -931,9 +946,15 @@ export class V4SyncSession {
         const differs = conflict.remote?.hash !== conflict.local?.hash
         if (resolution.action === "keep-local-copy-remote" && conflict.remote && remoteRecord && differs) {
           let reservedCopy = this.input.runState?.conflictCopies.get(conflict.fileId)
+          const written = reservedCopy && (localById.get(reservedCopy.fileId) ?? remoteFilesById.get(reservedCopy.fileId))
+          if (reservedCopy && written && written.hash !== conflict.remote.hash) {
+            // An earlier attempt of this run already made a copy of another version. That one stays.
+            this.input.runState?.conflictCopies.set(`${conflict.fileId}:${written.hash}`, reservedCopy)
+            reservedCopy = undefined
+          }
           if (!reservedCopy) {
             const path = await this.conflictCopyPath(conflict.remote.path, "remote")
-            reservedCopy = { path, fileId: await this.newFileId(path), includeInSync: includePath(path) }
+            reservedCopy = { path, fileId: await this.newFileId(path), includeInSync: includePath(path), originalId: conflict.fileId }
             this.input.runState?.conflictCopies.set(conflict.fileId, reservedCopy)
           }
           const copyPath = reservedCopy.path
@@ -1667,7 +1688,7 @@ export class V4SyncSession {
     const pathChanges = changes.filter((change): change is Exclude<V4QueuedChange, { type: "rescan" }> => change.type !== "rescan")
     const hasFolderChange = pathChanges.some(change => change.type === "folderRename" || change.type === "folderDelete")
     if (!this.input.forceFullLocalHash && changes.length > 0 && pathChanges.length === changes.length && !hasFolderChange && baseRecords.length > 0
-      && Object.keys(this.input.index.held ?? {}).length === 0 && this.localIo.stat) {
+      && Object.keys(this.input.index.held ?? {}).length === 0 && this.localIo.stat && !namesOtherSpelling(pathChanges, baseRecords)) {
       // A received file has another time here than in the record, and applying changes compares it with the disk.
       const byPath = new Map(baseRecords.map(record => [record.path, {
         ...logical([record])[0]!, mtime: this.verifiedStat(record)?.[0] ?? record.mtime,
@@ -1768,8 +1789,9 @@ export class V4SyncSession {
       const identity = identityByPath.get(file.path)
       const existing = identity ?? undefined
       const verified = existing && this.verifiedStat(existing)
-      const unchangedStat = !this.input.forceFullLocalHash && existing && existing.size === file.size
-        && (existing.mtime === file.mtime || verified?.[0] === file.mtime)
+      const unchangedStat = !this.input.forceFullLocalHash && !this.input.recheckPaths?.has(file.path) && existing && existing.size === file.size
+        // The time in a received record is that of another device. It says nothing here once the own time is known.
+        && (verified?.[0] ?? existing.mtime) === file.mtime
       // A renamed file keeps what is known about its content.
       if (unchangedStat && verified) this.localStats.set(file.path, verified)
       if (!unchangedStat) this.report({ phase: "hashing", currentPath: file.path, currentDirection: undefined })
@@ -2010,6 +2032,7 @@ export class V4SyncSession {
       if (mutation.kind === "stage-write") stageOwners.set(mutation.stage.stageId, mutation)
     }
     for (const copy of this.input.runState?.conflictCopyStages?.values() ?? []) {
+      if (this.isBlocked(copy.path)) continue
       const existing = stageOwners.get(copy.stage.stageId)
       if (existing) {
         // A carried conflict copy can already be a planned pull. Only that
@@ -2021,17 +2044,15 @@ export class V4SyncSession {
         }
         continue
       }
+      // An earlier attempt of this run already wrote it, and the user can have edited it since.
+      if (await this.localIo.stat?.(copy.path)) continue
       copies.push({ path: copy.path, fileId: copy.fileId, hash: copy.stage.hash, size: copy.stage.size, mtime: copy.stage.mtime })
-      const stat = this.localIo.stat ? await this.localIo.stat(copy.path) : null
-      const precondition: V4LocalTargetPrecondition = stat
-        ? { path: copy.path, exists: true, size: stat.size, mtime: stat.mtime }
-        : { path: copy.path, exists: false }
       mutations.push({
         id: `conflict-copy:${copy.fileId}:write`,
         kind: "stage-write",
         path: copy.path,
         stage: copy.stage,
-        precondition,
+        precondition: { path: copy.path, exists: false },
       })
       stageOwners.set(copy.stage.stageId, { path: copy.path, stage: copy.stage })
     }
@@ -2201,6 +2222,7 @@ export class V4SyncSession {
   private unreadFiles(baseRecords: readonly V4IndexFileRecord[], files: readonly V4LogicalFile[]): V4LogicalFile[] {
     this.unsyncableById.clear()
     this.unreadIds.clear()
+    this.unresolvedIds.clear()
     const ids = new Set(files.map(file => file.fileId))
     const unmatched = new Set(this.unsyncable)
     const missing = baseRecords.filter(record => !ids.has(record.fileId))
@@ -2324,9 +2346,12 @@ export class V4SyncSession {
         return false
       })
     }
-    batch.pushes = batch.pushes.filter(({ change, source, reuseRecord }) => change.kind === "delete"
+    for (const copy of this.input.runState?.conflictCopies.values() ?? []) {
+      if (left.has(copy.fileId)) this.unresolvedIds.add(copy.originalId)
+    }
+    batch.pushes = batch.pushes.filter(({ change, source, reuseRecord }) => !this.unresolvedIds.has(change.fileId) && (change.kind === "delete"
       ? !this.isBlocked(change.path)
-      : !this.unreadIds.has(change.fileId) && !(left.has(change.fileId) && !source && !reuseRecord))
+      : !this.unreadIds.has(change.fileId) && !(left.has(change.fileId) && !source && !reuseRecord)))
     return kept
   }
 
@@ -2689,7 +2714,7 @@ export class V4SyncSession {
     const hold = (fileId: string, file: V4LogicalFile, unsyncablePath?: string): void => {
       held[fileId] = { path: file.path, hash: file.hash, size: file.size, mtime: file.mtime, ...(unsyncablePath ? { unsyncablePath } : {}) }
     }
-    const baseById = new Map(this.unsyncableById.size ? logical(this.receivedRecords(() => true)).map(file => [file.fileId, file]) : [])
+    const baseById = new Map(this.unsyncableById.size + this.unresolvedIds.size > 0 ? logical(this.receivedRecords(() => true)).map(file => [file.fileId, file]) : [])
     this.input.index.shards = {}
     for (const record of records) {
       const bucket = bucketForV4PathId(record.pathId)
@@ -2701,14 +2726,15 @@ export class V4SyncSession {
       if (stat && stat[0] !== record.mtime) (shard.localStats ??= {})[record.pathId] = stat
       if (record.deleted) continue
       const unsyncablePath = this.unsyncableById.get(record.fileId)
-      const before = unsyncablePath ? baseById.get(record.fileId) : undefined
+      const isUnresolved = this.unresolvedIds.has(record.fileId)
+      const before = unsyncablePath || isUnresolved ? baseById.get(record.fileId) : undefined
       const own = byId.get(record.fileId)
       const other = byPath.get(record.path)
       if (!includePath(record.path)) (shard.notReceived ??= []).push(record.pathId)
       else if (inPlace.has(record.fileId)) continue
-      else if (own) hold(record.fileId, own)
+      else if (own && !isUnresolved) hold(record.fileId, own)
       else if (before) hold(record.fileId, before, unsyncablePath)
-      else if (other && inPlace.has(other.fileId)) hold(record.fileId, other)
+      else if (!isUnresolved && other && inPlace.has(other.fileId)) hold(record.fileId, other)
       else (shard.notReceived ??= []).push(record.pathId)
     }
     const recordIds = new Set(records.map(record => record.fileId))

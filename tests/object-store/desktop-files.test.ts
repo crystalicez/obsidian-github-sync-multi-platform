@@ -413,6 +413,103 @@ test("a name that Windows would send to the settings folder is not written", () 
   if (isLink) fs.rmSync(b.vault.full("OBSIDI~1"))
 }))
 
+test("a note changed on both sides is not decided while the other version has no place here", () => withDesktops(async device => {
+  const a = device("a")
+  const b = device("b")
+  a.write("note.md", "1")
+  a.write("n.md", "1")
+  await exchange(a, b)
+  a.rename("note.md", "folder/note.md")
+  a.write("folder/note.md", "from a")
+  await a.mustSync()
+  // On this device the folder is a link, so nothing can be written there.
+  const outside = fs.mkdtempSync(path.join(path.dirname(b.vault.root), "sync-outside-"))
+  try {
+    fs.symlinkSync(outside, b.vault.full("folder"), "junction")
+    b.write("note.md", "from b")
+    await b.mustSync()
+    await b.mustSync()
+    await a.mustSync()
+    assert.equal(a.text["folder/note.md"], "from a")
+    fs.rmSync(b.vault.full("folder"))
+    await exchange(b, a)
+    assert.deepEqual(Object.values(a.text).sort(), ["1", "from a", "from b"])
+  } finally { fs.rmSync(outside, { recursive: true, force: true }) }
+}))
+
+test("two conflicts with the same note in one sync keep every version", () => withDesktops(async device => {
+  let act: (() => void) | undefined
+  const a = device("a")
+  const b = device("b", {
+    transport: async request => {
+      const response = await fetchTransport(request)
+      if (act && request.method === "PUT" && request.url.includes("/heads/")) {
+        const now = act
+        act = undefined
+        now()
+      }
+      return response
+    },
+  })
+  a.write("note.md", "0")
+  a.write("other.md", "0")
+  await exchange(a, b)
+  a.write("note.md", "from a")
+  a.write("other.md", "other from a")
+  await a.mustSync()
+  b.write("note.md", "first from b")
+  act = () => {
+    // Its own upload is now the other version of the note, and the changed target needs a new plan.
+    b.write("note.md", "second from b")
+    b.write("other.md", "other from b")
+  }
+  await b.mustSync()
+  await exchange(b, a)
+  const texts = Object.values(a.text)
+  for (const text of ["from a", "second from b", "other from a", "other from b"]) assert.ok(texts.includes(text), `${text} in ${JSON.stringify(a.text)}`)
+}))
+
+test("a changed file with the size and time of the synced one is not overwritten", () => withDesktops(async device => {
+  const a = device("a")
+  const b = device("b")
+  a.write("note.md", "old")
+  await exchange(a, b)
+  const { mtime } = fs.statSync(b.vault.full("note.md"))
+  b.put("note.md", "own")
+  fs.utimesSync(b.vault.full("note.md"), mtime, mtime)
+  a.write("note.md", "new")
+  await a.mustSync()
+  await b.mustSync()
+  await exchange(b, a)
+  assert.deepEqual(Object.values(a.text).sort(), ["new", "own"])
+}))
+
+test("the time of the file on another device says nothing about the own file", () => withDesktops(async device => {
+  const a = device("a")
+  const b = device("b")
+  a.write("note.md", "one")
+  await exchange(a, b)
+  const { mtime } = fs.statSync(a.vault.full("note.md"))
+  b.put("note.md", "two")
+  fs.utimesSync(b.vault.full("note.md"), mtime, mtime)
+  b.restart()
+  await b.mustSync()
+  await a.mustSync()
+  assert.deepEqual(a.text, { "note.md": "two" })
+}))
+
+test("a change that is reported under an earlier spelling is not a deletion", () => withDesktops(async device => {
+  const a = device("a")
+  const b = device("b")
+  a.write("Folder/note.md", "one")
+  await exchange(a, b)
+  b.put("Folder/note.md", "two")
+  b.runtime.enqueueModify("folder/NOTE.md", Date.now())
+  await b.mustSync()
+  await a.mustSync()
+  assert.deepEqual(a.text, { "Folder/note.md": "two" })
+}))
+
 // B4, B6: files that cannot be synced now.
 test("a file that is in use is left out, reported and synced later", () => withDesktops(async device => {
   const a = device("a")
