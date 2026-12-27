@@ -36,6 +36,14 @@ test("D2: crash after original moved to private backup restores original without
   assert.equal(await exists(backup), false)
 }))
 
+test("a rollback restores the original although its folder is gone", async () => fixture(async ({ io, stage, backup, expected }) => {
+  const target = path.join(path.dirname(stage), "folder", "target.bin")
+  await writeFile(stage, replacement)
+  await writeFile(backup, original)
+  await io.rollbackStage(stage, target, expected)
+  assert.deepEqual(new Uint8Array(await readFile(target)), original)
+}))
+
 test("D2: crashed replacement is rolled back only when target has the exact expected staged SHA", async () => fixture(async ({ io, stage, target, backup, expected }) => {
   await writeFile(target, replacement)
   await writeFile(backup, original)
@@ -44,7 +52,8 @@ test("D2: crashed replacement is rolled back only when target has the exact expe
   assert.equal(await exists(backup), false)
 }))
 
-test("D2: a post-crash user edit leaves original backup and user target byte-for-byte unchanged", async () => fixture(async ({ io, stage, target, backup, expected }) => {
+// The absolute paths of this fixture are no vault paths, so there is no name for a copy next to the note.
+test("D2: a post-crash user edit without a name for a copy leaves original backup and user target unchanged", async () => fixture(async ({ io, stage, target, backup, expected }) => {
   await writeFile(stage, replacement)
   await writeFile(backup, original)
   await writeFile(target, edited)
@@ -81,7 +90,7 @@ test("D2: lost receipt after successful staged rename clears backup only with ve
   assert.equal(await exists(backup), false)
 }))
 
-test("D2: finalization refuses ambiguous target and retains the recovery backup", async () => fixture(async ({ io, stage, target, backup, expected }) => {
+test("D2: finalization without a name for a copy refuses ambiguous target and retains the recovery backup", async () => fixture(async ({ io, stage, target, backup, expected }) => {
   await writeFile(target, edited)
   await writeFile(backup, original)
   await assert.rejects(() => io.finalizeStage(stage, target, expected), /manual|intervention|ambiguous|unsafe/i)

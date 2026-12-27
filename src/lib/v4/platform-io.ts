@@ -1,7 +1,7 @@
 import type { V4ContentSource } from "./content-source"
 import { createV4IncrementalSha256 } from "./incremental-hash"
 import { V4FileUnavailableError, V4LocalTargetChangedError, withV4LockedFileRetry } from "./local-io"
-import { v4PathKey } from "./paths"
+import { v4PathKey, v4UnsyncableNameReason } from "./paths"
 
 export type V4PlatformKind = "desktop" | "mobile" | "other"
 export type V4BoundedIoCapability = "bounded-read" | "bounded-append" | "free-space" | "stage-commit" | "stage-cleanup"
@@ -335,6 +335,19 @@ export function createV4PlatformIo(options: V4PlatformIoOptions): V4PlatformIo {
     return [".target-backup", ".replacement-residue"].some(suffix =>
       !!fsSync.lstatSync(full(stagePath) + suffix, { throwIfNoEntry: false }))
   }
+  /**
+   * The user edited, moved or removed the note after an interrupted run. That stays as it is, and the proven
+   * original becomes a file next to it, so that nothing is lost and the next sync does not have to stop.
+   */
+  const keepOriginalBeside = async (stagePath: string, targetPath: string, reason: string): Promise<void> => {
+    const copyPath = targetPath.replace(/(\.[^./]*)?$/u, `.conflict-local-${Date.now()}$1`)
+    if (v4UnsyncableNameReason(copyPath)) throw new V4ManualRecoveryRequiredError(targetPath, reason)
+    await ensureDesktopParent(full(copyPath))
+    const [fsSync, pathModule] = await Promise.all([desktopFsSync(), desktopPath()])
+    if (options.desktopRootPath) assertRecoveryPathsSync(stagePath, copyPath, fsSync, pathModule)
+    if (fsSync.lstatSync(full(copyPath), { throwIfNoEntry: false })) throw new V4ManualRecoveryRequiredError(targetPath, reason)
+    fsSync.renameSync(full(stagePath) + ".target-backup", full(copyPath))
+  }
   const commitStageOnce = async (stagePath: string, targetPath: string, commitOptions: V4StageCommitOptions): Promise<{ mtime: number }> => {
     if (!desktopReady) throw new V4BoundedIoUnavailableError("stage-commit", targetPath)
     if (options.desktopRootPath) await assertRecoveryPaths(stagePath, targetPath)
@@ -552,7 +565,7 @@ export function createV4PlatformIo(options: V4PlatformIoOptions): V4PlatformIo {
         }
       } else if (await statOrNull(target)) {
         if (await hashFile(target, commitOptions.expectedStageSize) !== commitOptions.expectedStageSha256) {
-          throw new V4ManualRecoveryRequiredError(targetPath, "local target differs from the staged replacement")
+          return keepOriginalBeside(stagePath, targetPath, "local target differs from the staged replacement")
         }
         // Park rather than delete the replacement. A crash during restoration
         // leaves both the original backup and the candidate replacement intact.
@@ -561,6 +574,8 @@ export function createV4PlatformIo(options: V4PlatformIoOptions): V4PlatformIo {
         fsSync.renameSync(target, residue)
       }
       try {
+        // The folder can be gone since the interruption. The original still returns to its place.
+        await ensureDesktopParent(target)
         commitOptions.assertNoOpenEditor?.()
         if (options.desktopRootPath) assertRecoveryPathsSync(stagePath, targetPath, fsSync, pathModule)
         fsSync.renameSync(backup, target)
@@ -597,7 +612,7 @@ export function createV4PlatformIo(options: V4PlatformIoOptions): V4PlatformIo {
         throw new V4ManualRecoveryRequiredError(targetPath, "the backup has no matching original-content hash")
       }
       if (await hashFile(full(targetPath), commitOptions.expectedStageSize) !== commitOptions.expectedStageSha256) {
-        throw new V4ManualRecoveryRequiredError(targetPath, "final target differs from the durable staged receipt")
+        return keepOriginalBeside(stagePath, targetPath, "final target differs from the durable staged receipt")
       }
       // The last async content hash can yield while another process swaps a
       // parent for a junction. Close that avoidable gap before deleting the

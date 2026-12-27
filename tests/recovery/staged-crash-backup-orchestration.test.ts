@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtemp, readFile, rm, writeFile, stat, utimes, rename } from "node:fs/promises"
+import { mkdtemp, readdir, readFile, rm, writeFile, stat, utimes, rename } from "node:fs/promises"
 import path from "node:path"
 import os from "node:os"
 import test from "node:test"
@@ -94,7 +94,7 @@ test("D9 fail-first: Desktop replacement contains no async rename gap after the 
   // import("node:fs/promises").rename is a stable named export and cannot be
   // replaced by patching its CommonJS/default object alone.
   const source = await readFile(path.join(process.cwd(), "src", "lib", "v4", "platform-io.ts"), "utf8")
-  const commitSource = source.split("    async commitStage(stagePath, targetPath, commitOptions) {")[1]
+  const commitSource = source.split("  const commitStageOnce = async (")[1]
   assert.ok(commitSource)
   assert.match(commitSource, /renameSync\(stage, target\)/, "the commit must use a non-yielding metadata rename")
   assert.doesNotMatch(commitSource, /await\s+fs\.rename\(stage,\s*target\)/, "async stage-to-target rename reopens an editor race")
@@ -260,15 +260,23 @@ test("D2 WAL: aborted recovery restores backup-only crash before deleting staged
   assert.equal(await exists(f.stagePath), false)
 }))
 
-test("D2 WAL: ambiguous manual review prevents stage cleanup and preserves user target and backup", async () => fixture(async f => {
+/** A sync must not stop for good because the user kept working after an interruption, so both versions become files. */
+async function assertBothKept(targetPath: string, backupPath: string): Promise<void> {
+  assert.deepEqual(new Uint8Array(await readFile(targetPath)), changed)
+  assert.equal(await exists(backupPath), false)
+  const folder = path.dirname(targetPath)
+  const copies = (await readdir(folder)).filter(name => /^note\.conflict-local-\d+\.md$/u.test(name))
+  assert.equal(copies.length, 1)
+  assert.deepEqual(new Uint8Array(await readFile(path.join(folder, copies[0]!))), original)
+}
+
+test("D2 WAL: an edit after a crash keeps the user target and gives the original a place next to it", async () => fixture(async f => {
   await writeFile(f.backupPath, original)
   await utimes(f.backupPath, new Date(10), new Date(10))
   await writeFile(f.targetPath, changed)
   await writeFile(f.stagePath, remote)
-  await assert.rejects(() => discardV4RecoveryStages(f.snapshot, f.io), /manual|review|ambiguous/i)
-  assert.deepEqual(new Uint8Array(await readFile(f.targetPath)), changed)
-  assert.deepEqual(new Uint8Array(await readFile(f.backupPath)), original)
-  assert.deepEqual(new Uint8Array(await readFile(f.stagePath)), remote)
+  await discardV4RecoveryStages(f.snapshot, f.io)
+  await assertBothKept(f.targetPath, f.backupPath)
 }))
 
 test("D2 WAL: lost receipt after staged rename is durably recorded before clearing verified backup", async () => fixture(async f => {
@@ -282,7 +290,7 @@ test("D2 WAL: lost receipt after staged rename is durably recorded before cleari
   assert.deepEqual(new Uint8Array(await readFile(f.targetPath)), remote)
 }))
 
-test("D2 WAL: a saved completion only finalizes a matching target and retains backup otherwise", async () => fixture(async f => {
+test("D2 WAL: a saved completion only drops the original of a matching target and keeps both files otherwise", async () => fixture(async f => {
   await writeFile(f.backupPath, original)
   await utimes(f.backupPath, new Date(10), new Date(10))
   await writeFile(f.targetPath, changed)
@@ -292,9 +300,17 @@ test("D2 WAL: a saved completion only finalizes a matching target and retains ba
       mutations: f.snapshot.payload!.mutations, completedMutationIds: ["write:note"],
     },
   })
-  await assert.rejects(() => applyV4RecoveryLocalMutations({ store: f.store, snapshot: recorded, io: f.io }), /manual|review|ambiguous/i)
-  assert.deepEqual(new Uint8Array(await readFile(f.targetPath)), changed)
-  assert.deepEqual(new Uint8Array(await readFile(f.backupPath)), original)
+  await applyV4RecoveryLocalMutations({ store: f.store, snapshot: recorded, io: f.io })
+  await assertBothKept(f.targetPath, f.backupPath)
+}))
+
+test("a saved completion keeps the original when the user removed the note", async () => fixture(async f => {
+  await writeFile(f.backupPath, original)
+  await utimes(f.backupPath, new Date(10), new Date(10))
+  await f.io.finalizeStage()
+  assert.equal(await exists(f.targetPath), false)
+  assert.equal(await exists(f.backupPath), false)
+  assert.equal((await readdir(path.dirname(f.targetPath))).filter(name => name.includes(".conflict-local-")).length, 1)
 }))
 
 test("D6 native filesystem: a real small staged commit preserves exact bytes with a durable receipt", async () => fixture(async f => {
@@ -337,14 +353,13 @@ test("D6 native filesystem: small stage swap with missing receipt is recognized 
   assert.deepEqual((await f.store.load())?.payload?.completedMutationIds, ["write:note"])
 }))
 
-test("D6 native filesystem: crash plus user edit keeps candidate and original for manual recovery", async () => fixture(async f => {
+test("D6 native filesystem: crash plus user edit keeps both files", async () => fixture(async f => {
   await writeFile(f.targetPath, original)
   await utimes(f.targetPath, new Date(10), new Date(10))
   await writeFile(f.stagePath, remote)
   await rename(f.targetPath, f.backupPath)
   await rename(f.stagePath, f.targetPath)
   await writeFile(f.targetPath, changed)
-  await assert.rejects(() => discardV4RecoveryStages(f.snapshot, f.io), /manual|review|ambiguous/i)
-  assert.deepEqual(new Uint8Array(await readFile(f.targetPath)), changed)
-  assert.deepEqual(new Uint8Array(await readFile(f.backupPath)), original)
+  await discardV4RecoveryStages(f.snapshot, f.io)
+  await assertBothKept(f.targetPath, f.backupPath)
 }))
