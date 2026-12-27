@@ -102,6 +102,7 @@ export class PluginHost {
   failWrites = false
   offline = false
   requests = 0
+  settingTab: unknown
   plugin!: FastSync & Record<string, any>
   private readonly domEvents = new Map<string, () => void>()
 
@@ -155,7 +156,7 @@ export class PluginHost {
       saveData: async (value: unknown) => {
         if (!this.failWrites) vault.data.set(DATA_PATH, JSON.stringify(value))
       },
-      addSettingTab() {}, registerView() {}, addCommand() {},
+      addSettingTab: (tab: unknown) => { this.settingTab = tab }, registerView() {}, addCommand() {},
       addRibbonIcon: () => new ElementStub(), addStatusBarItem: () => new ElementStub(),
       register: (callback: () => void) => { registered.push(callback) },
       registerEvent: (callback: () => void) => { registered.push(callback) },

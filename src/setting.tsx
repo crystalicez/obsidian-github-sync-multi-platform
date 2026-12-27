@@ -8,6 +8,7 @@ import { V4_CONFIG_PATH, V4_HEAD_PATH, effectiveV4PathLayout, expectedV4PathLayo
 
 import FastSync from "./main";
 import { assertPluginSettingsRuntimeSafe, assertPluginSettingsSavable } from "./lib/plugin-settings-validation";
+import { SettingsFileError } from "./lib/settings-storage";
 import { createDebugPayload } from "./lib/debug";
 import { V4_NETWORK_VAULT_WARNING } from "./lib/v4/network-storage";
 import { V4_DEFAULT_PBKDF2_ITERATIONS, V4_MAX_PBKDF2_ITERATIONS, V4_MIN_NEW_PBKDF2_ITERATIONS } from "./lib/v4/kdf-policy";
@@ -407,9 +408,9 @@ export class SettingTab extends PluginSettingTab {
             }
             this.display()
           }
-        } catch {
-          // Secure-storage and persistence errors can contain credential values.
-          new Notice("GitHub Sync: Settings not saved. Review the values and secure storage before retrying. If Recovery is active, resolve it first.")
+        } catch (error) {
+          // Other secure-storage and persistence errors can contain credential values.
+          new Notice(error instanceof SettingsFileError ? `GitHub Sync: ${error.message}` : "GitHub Sync: Settings not saved. Review the values and secure storage before retrying. If Recovery is active, resolve it first.")
         } finally {
           this.settingsSavePending = false
           this.updateDirtyState()

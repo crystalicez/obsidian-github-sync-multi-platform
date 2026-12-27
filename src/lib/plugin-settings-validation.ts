@@ -1,7 +1,7 @@
 import { assertSafeGitHubBranch, assertSafeGitHubRepositoryCoordinates } from "./github-config"
 import { assertS3Location } from "./object-store/s3-store"
 import { compileV4IgnorePathRegex } from "./v4/ignore"
-import { assertDistinctV4SecretIds } from "./v4/secrets"
+import { assertDistinctV4SecretIds, V4_SECRET_ID_KEYS } from "./v4/secrets"
 import { assertV4Pbkdf2Iterations, V4_MIN_NEW_PBKDF2_ITERATIONS } from "./v4/kdf-policy"
 
 type RuntimeSettings = Record<string, unknown>
@@ -125,20 +125,51 @@ export function assertPluginSettingsRuntimeSafe(value: unknown): void {
   assertPluginSettingsSafe(value, false)
 }
 
+/** Used instead of the default where the default could send notes to another place or without encryption. */
+const REPAIRED_VALUES: RuntimeSettings = { vault: "", githubBranch: "", s3Prefix: "", encryptionMode: "encrypted" }
+
+function repairedValue(key: string, settings: RuntimeSettings, defaults: RuntimeSettings): unknown {
+  const value = settings[key]
+  if (key === "ignorePathRegex") {
+    // Without its rules, private files would be sent. An invalid rule keeps sync off, and the text can be corrected.
+    return typeof value === "string" ? value : "("
+  }
+  if (key === "storageProvider") return settings["s3Endpoint"] && settings["s3Bucket"] ? "s3" : "github"
+  if (key === "abortChangePercent" && value !== null && Number.isFinite(Number(value))) return Math.min(100, Math.max(0, Number(value)))
+  // Nothing runs by itself that the user may have turned off.
+  if (typeof defaults[key] === "boolean") return false
+  return REPAIRED_VALUES[key] ?? defaults[key] ?? ""
+}
+
+/** Replaces only the saved fields that are invalid, so that one of them cannot take the Settings page away. */
+export function repairPluginSettingsOnLoad<T extends object>(value: T, defaults: object): { settings: T; repaired: string[] } {
+  const settings = { ...value } as RuntimeSettings
+  const repaired: string[] = []
+  for (const key of Object.keys(settings)) {
+    try { assertPluginSettingsSafe({ ...defaults, [key]: settings[key] }, true) }
+    catch {
+      settings[key] = repairedValue(key, settings, defaults as RuntimeSettings)
+      repaired.push(key)
+    }
+  }
+  try { assertDistinctV4SecretIds(settings) }
+  catch {
+    // It is unknown which credential the shared ID holds.
+    const shared = V4_SECRET_ID_KEYS.filter(key => settings[key] && V4_SECRET_ID_KEYS.some(other => other !== key && settings[other] === settings[key]))
+    for (const key of shared) settings[key] = ""
+    repaired.push(...shared)
+  }
+  return { settings: settings as T, repaired }
+}
+
 /**
- * Only startup loading may retain malformed legacy routing values for repair.
- * Every other validation remains strict. The caller must disable GitHub client
- * construction and secret migration until explicit repair and Settings Save.
- * Returns true when malformed (not merely missing) saved routing is present.
+ * True when malformed (not merely missing) saved GitHub routing is present. Loading keeps it for the user to
+ * correct; no client may be created and no secret migrated until then.
  */
-export function assertPluginSettingsRepairableOnLoad(value: unknown): boolean {
-  assertPluginSettingsSafe(value, true)
-  const settings = value as RuntimeSettings
+export function hasUnsafeGitHubRouting(settings: { githubOwner: string; githubRepo: string; githubBranch: string }): boolean {
   try {
-    assertSafeGitHubRepositoryCoordinates(
-      settings["githubOwner"] as string, settings["githubRepo"] as string, { allowEmpty: true },
-    )
-    assertSafeGitHubBranch(settings["githubBranch"] as string, true)
+    assertSafeGitHubRepositoryCoordinates(settings.githubOwner, settings.githubRepo, { allowEmpty: true })
+    assertSafeGitHubBranch(settings.githubBranch, true)
     return false
   } catch {
     return true

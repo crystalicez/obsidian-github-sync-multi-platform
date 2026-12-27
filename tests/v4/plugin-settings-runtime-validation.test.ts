@@ -3,7 +3,8 @@ import test from "node:test";
 
 import FastSync from "../../src/main";
 import { DEFAULT_SETTINGS } from "../../src/setting";
-import { assertPluginSettingsRuntimeSafe, assertPluginSettingsSavable } from "../../src/lib/plugin-settings-validation";
+import { hasGitHubSyncConfig } from "../../src/lib/sync-policy";
+import { assertPluginSettingsRuntimeSafe, assertPluginSettingsSavable, repairPluginSettingsOnLoad } from "../../src/lib/plugin-settings-validation";
 
 const valid = { ...DEFAULT_SETTINGS, githubOwner: "safe-org", githubRepo: "repo.test", githubBranch: "feature/safe-test" };
 
@@ -184,15 +185,32 @@ test("D481 malformed legacy saved GitHub routing is repairable without implicit 
   }
 })
 
-test("corrupt non-routing saved settings still reject before startup secret migration side effects", async () => {
-  const writes: string[] = [];
-  const fake = {
-    loadData: async () => ({ settings: { syncEnabled: "not-a-boolean", githubToken: "synthetic-token" } }),
-    app: { secretStorage: { getSecret: () => null, setSecret: (id: string) => { writes.push(id); } } },
-    createSecretId: (prefix: string) => prefix,
-  } as unknown as FastSync;
-  await assert.rejects(() => FastSync.prototype.loadSettings.call(fake), /syncEnabled must be a boolean/iu);
-  assert.deepEqual(writes, [], "invalid persisted configuration must not touch saved secrets");
+test("D4 each invalid saved field is replaced alone, by a value that sends nothing unexpected", () => {
+  const cases: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+    [{ syncEnabled: "yes" }, { syncEnabled: false }],
+    [{ encryptionMode: "none" }, { encryptionMode: "encrypted" }],
+    [{ abortChangePercent: "25" }, { abortChangePercent: 25 }],
+    [{ abortChangePercent: 250 }, { abortChangePercent: 100 }],
+    [{ abortChangePercent: null }, { abortChangePercent: DEFAULT_SETTINGS.abortChangePercent }],
+    [{ conflictPolicy: "mine" }, { conflictPolicy: DEFAULT_SETTINGS.conflictPolicy }],
+    [{ githubBranch: 7 }, { githubBranch: "" }],
+    [{ s3Prefix: null }, { s3Prefix: "" }],
+    [{ storageProvider: "dropbox", s3Endpoint: "https://s3.example.com", s3Bucket: "vault" }, { storageProvider: "s3" }],
+    [{ storageProvider: "dropbox" }, { storageProvider: "github" }],
+    [{ ignorePathRegex: "^Private/(" }, { ignorePathRegex: "^Private/(" }],
+    [{ ignorePathRegex: null }, { ignorePathRegex: "(" }],
+    [{ s3EncryptionPassphraseSecretId: 1 }, { s3EncryptionPassphraseSecretId: "" }],
+    [{ githubTokenSecretId: "same", encryptionPassphraseSecretId: "same" }, { githubTokenSecretId: "", encryptionPassphraseSecretId: "" }],
+  ];
+  for (const [saved, expected] of cases) {
+    const value = { ...valid, ...saved };
+    const { settings, repaired } = repairPluginSettingsOnLoad(value, DEFAULT_SETTINGS);
+    assert.deepEqual(settings, { ...value, ...expected }, JSON.stringify(saved));
+    assert.deepEqual(repaired.sort(), Object.keys(expected).sort(), JSON.stringify(saved));
+    assert.equal(hasGitHubSyncConfig({ ...settings, githubToken: "t", encryptionPassphrase: "p" }),
+      !["githubBranch", "ignorePathRegex", "storageProvider"].some(key => key in expected && expected[key] !== "github"), JSON.stringify(saved));
+  }
+  assert.deepEqual(repairPluginSettingsOnLoad(valid, DEFAULT_SETTINGS), { settings: valid, repaired: [] });
 });
 
 test("invalid pending settings reject before runtime credential generation or secret mutation", async () => {

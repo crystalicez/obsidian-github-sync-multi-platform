@@ -1,4 +1,5 @@
 import { assertS3Location } from "./object-store/s3-store";
+import { compileV4IgnorePathRegex } from "./v4/ignore";
 import { assertSafeGitHubBranch, assertSafeGitHubOwner, assertSafeGitHubRepository } from "./github-config";
 
 export interface SyncPolicySettings {
@@ -15,6 +16,7 @@ export interface SyncPolicySettings {
   s3SecretAccessKey?: string;
   s3EncryptionPassphrase?: string;
   vault?: string;
+  ignorePathRegex?: string;
   encryptionMode?: "plaintext" | "encrypted";
   encryptionPassphrase?: string;
   syncOnStartup?: boolean;
@@ -43,6 +45,8 @@ function hasValidGitHubRoutingField(value: string | undefined, validate: (field:
 /** Fixed field labels only; never include credentials in a first-use Notice. */
 export function missingGitHubSyncConfigFields(settings: SyncPolicySettings): string[] {
   const missing: string[] = []
+  // Rules that cannot be read would let ignored files through.
+  try { compileV4IgnorePathRegex(settings.ignorePathRegex ?? "") } catch { missing.push("a valid regex of paths to ignore") }
   if (settings.storageProvider === "s3") {
     try {
       assertS3Location({ endpoint: settings.s3Endpoint?.trim() ?? "", bucket: settings.s3Bucket?.trim() ?? "", prefix: settings.s3Prefix?.trim() ?? "" })

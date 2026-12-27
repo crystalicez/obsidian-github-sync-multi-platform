@@ -1,0 +1,203 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { Notice } from "obsidian"
+import { DATA_PATH, PluginHost, type HostVault } from "../helpers/plugin-host"
+
+const OFF = { syncOnStartup: false, syncOnLocalChange: false }
+const storage = (settings: Record<string, unknown> = {}) => PluginHost.storage("https://s3.example.com", { ...OFF, ...settings })
+const file = (host: PluginHost) => host.vault.data.get(DATA_PATH) as string
+
+/** Starts, runs and stops hosts, and returns the notices. */
+async function noticesOf(run: () => Promise<void>): Promise<string> {
+  const before = Notice.messages.length
+  await run()
+  return Notice.messages.slice(before).join("\n")
+}
+
+async function using(hosts: PluginHost[], run: () => Promise<void>): Promise<void> {
+  try { await run() } finally { for (const host of hosts) host.stop() }
+}
+
+test("D1 a damaged settings file is never overwritten, and the next start uses it again", async () => {
+  for (const damaged of ["", "{\"settings\": {\"vault\"", "[]", "{\"settings\": 5}"]) {
+    const host = storage()
+    await using([host], async () => {
+      await host.start()
+      const good = file(host)
+      const { vault } = host.plugin.settings
+      host.vault.data.set(DATA_PATH, damaged)
+      const notices = await noticesOf(() => host.restart())
+      assert.match(notices, /saved settings could not be read, so sync is off\. Your notes are safe/u)
+      assert.equal(file(host), damaged, "starting must not write")
+      assert.ok(host.settingTab)
+      assert.equal(host.plugin.githubClient, undefined)
+      assert.match(await noticesOf(async () => host.plugin.runManualSyncFromUi()), /could not be read/u)
+      assert.equal(host.plugin.settings.vault, vault, "this device is still known")
+
+      host.vault.data.set(DATA_PATH, good)
+      await assert.rejects(host.plugin.saveSettings({ ...host.plugin.settings, s3Bucket: "other" }), /can be read again, so nothing was saved/u)
+      assert.equal(file(host), good)
+      await host.restart()
+      assert.equal(host.plugin.settings.s3Bucket, "vault")
+      assert.equal(host.plugin.settings.s3EncryptionPassphrase, "correct horse")
+    })
+  }
+})
+
+test("D1 new settings replace a damaged file only after a copy of it exists", async () => {
+  const host = storage()
+  await using([host], async () => {
+    host.vault.data.set(DATA_PATH, "{damaged")
+    await host.start()
+    const { copy } = host.vault.adapter as unknown as { copy(from: string, to: string): Promise<void> }
+    Object.assign(host.vault.adapter, { copy: async () => { throw new Error("EIO") } })
+    const next = { ...host.plugin.settings, githubOwner: "o", githubRepo: "r" }
+    await assert.rejects(host.plugin.saveSettings(next), /damaged settings file could not be copied first/u)
+    assert.equal(file(host), "{damaged")
+
+    Object.assign(host.vault.adapter, { copy })
+    assert.match(await noticesOf(() => host.plugin.saveSettings(next)), /was kept as \.obsidian\/plugins\/.*data\.damaged-\d+\.json/u)
+    const kept = [...host.vault.data.entries()].filter(([path]) => path.includes(".damaged-"))
+    assert.deepEqual(kept.map(([, value]) => value), ["{damaged"])
+    assert.equal(host.data.settings["githubOwner"], "o")
+    await host.restart()
+    assert.equal(host.plugin.settings.githubRepo, "r")
+  })
+})
+
+test("D1 a file that can be read a moment later is used, and a missing one is a new installation", async () => {
+  const host = storage()
+  await using([host], async () => {
+    const good = file(host)
+    host.vault.data.set(DATA_PATH, "{half written")
+    setTimeout(() => host.vault.data.set(DATA_PATH, good), 100)
+    assert.doesNotMatch(await noticesOf(() => host.start()), /could not be read/u)
+    assert.equal(host.plugin.settings.s3Bucket, "vault")
+  })
+  const fresh = new PluginHost()
+  await using([fresh], async () => {
+    assert.equal(await noticesOf(() => fresh.start()), "")
+    assert.match(fresh.plugin.settings.vault, /^device-/u)
+  })
+})
+
+test("D2 a write that Obsidian only claims to have made keeps the old settings and credentials", async () => {
+  const host = storage()
+  await using([host], async () => {
+    await host.start()
+    const before = file(host)
+    host.failWrites = true
+    await assert.rejects(host.plugin.saveSettings({ ...host.plugin.settings, s3SecretAccessKey: "new", s3EncryptionPassphrase: "new phrase" }),
+      /settings file could not be written\. Check free space/u)
+    assert.equal(host.plugin.settings.s3EncryptionPassphrase, "correct horse")
+    assert.equal(file(host), before)
+    await host.restart()
+    assert.deepEqual([host.plugin.settings.s3SecretAccessKey, host.plugin.settings.s3EncryptionPassphrase], ["test", "correct horse"])
+
+    host.failWrites = false
+    await host.plugin.saveSettings({ ...host.plugin.settings, s3EncryptionPassphrase: "new phrase" })
+    await host.restart()
+    assert.equal(host.plugin.settings.s3EncryptionPassphrase, "new phrase")
+    assert.equal(host.secrets.get("storage-passphrase-1"), "", "the replaced one is cleared once the file is written")
+  })
+})
+
+test("D4 one invalid saved field keeps the Settings page and every other setting", async () => {
+  const host = storage({ syncOnStartup: true, ignorePathRegex: "^Private/(", s3HistoryDays: "many" })
+  await using([host], async () => {
+    const before = file(host)
+    const notices = await noticesOf(() => host.start())
+    assert.match(notices, /settings are damaged: Keep old versions, Regex of path to ignore\..*Sync is off until then/u)
+    assert.ok(host.settingTab)
+    assert.equal(file(host), before, "the file keeps the original values until the user saves")
+    assert.equal(host.plugin.settings.ignorePathRegex, "^Private/(", "the text can be corrected")
+    assert.equal(host.plugin.settings.s3Bucket, "vault")
+    assert.equal(host.plugin.githubClient, undefined, "private files must not be sent without the rule")
+    assert.match(await noticesOf(async () => host.plugin.runManualSyncFromUi()), /Configure a valid regex of paths to ignore/u)
+
+    await host.plugin.saveSettings({ ...host.plugin.settings, ignorePathRegex: "^Private/" })
+    assert.ok(host.plugin.githubClient)
+    assert.equal(await noticesOf(() => host.restart()), "")
+    assert.deepEqual([host.plugin.settings.ignorePathRegex, host.plugin.settings.s3HistoryDays], ["^Private/", 30])
+  })
+})
+
+/** A second computer that receives the vault folder with data.json, but not what Obsidian keeps outside it. */
+const sharing = (vault: HostVault) => new PluginHost({ vault })
+
+test("D5 computers that share data.json keep their own device ID and credentials", async () => {
+  const a = storage()
+  const b = sharing(a.vault)
+  await using([a, b], async () => {
+    await a.start()
+    assert.match(await noticesOf(() => b.start()), /credentials are unavailable.*Re-enter them/u)
+    assert.notEqual(b.plugin.settings.vault, "host")
+    await b.plugin.saveSettings({ ...b.plugin.settings, s3SecretAccessKey: "test", s3EncryptionPassphrase: "correct horse" })
+    const { vault } = b.plugin.settings
+
+    for (let round = 0; round < 2; round++) {
+      for (const [host, id] of [[a, "host"], [b, vault]] as const) {
+        assert.equal(await noticesOf(() => host.restart()), "")
+        assert.deepEqual([host.plugin.settings.vault, host.plugin.settings.s3SecretAccessKey, host.plugin.settings.s3EncryptionPassphrase], [id, "test", "correct horse"])
+        await host.plugin.saveSettings({ ...host.plugin.settings, s3HistoryDays: 40 + round, s3EncryptionPassphrase: "correct horse" })
+      }
+    }
+    await a.plugin.saveSettings({ ...a.plugin.settings, s3EncryptionPassphrase: "rotated" })
+    await b.restart()
+    await a.restart()
+    assert.deepEqual([a.plugin.settings.s3EncryptionPassphrase, b.plugin.settings.s3EncryptionPassphrase], ["rotated", "correct horse"])
+    assert.equal(b.plugin.settings.s3HistoryDays, 41, "all other settings stay shared")
+  })
+})
+
+test("D5 the only computer keeps its credentials without local storage, after it was cleared and after an older version", async () => {
+  const host = storage()
+  await using([host], async () => {
+    const check = async (label: string, passphrase = "correct horse") => {
+      assert.equal(await noticesOf(() => host.restart()), "", label)
+      assert.deepEqual([host.plugin.settings.vault, host.plugin.settings.s3EncryptionPassphrase], ["host", passphrase], label)
+    }
+    host.localStorage = undefined
+    await check("unavailable")
+    await host.plugin.saveSettings({ ...host.plugin.settings, s3EncryptionPassphrase: "second" })
+    await check("saved while unavailable", "second")
+
+    host.localStorage = new Map()
+    await check("empty", "second")
+    assert.equal(host.localStorage.size, 1)
+    host.localStorage.clear()
+    await check("cleared", "second")
+
+    // An older version saves new credentials and knows nothing of the record.
+    host.secrets.set("storage-passphrase-9", "third").set(host.data.settings["s3EncryptionPassphraseSecretId"], "")
+    host.vault.data.set(DATA_PATH, JSON.stringify({ settings: { ...host.data.settings, s3EncryptionPassphraseSecretId: "storage-passphrase-9" } }))
+    await check("saved by an older version", "third")
+    await check("again", "third")
+
+    // A restored backup of data.json names a passphrase that was replaced since.
+    const backup = file(host)
+    await host.plugin.saveSettings({ ...host.plugin.settings, s3EncryptionPassphrase: "fourth" })
+    host.vault.data.set(DATA_PATH, backup)
+    await check("restored backup", "fourth")
+  })
+})
+
+test("D5 credentials from before SecretStorage move there and are remembered for this device", async () => {
+  const host = new PluginHost({ settings: { ...OFF, githubOwner: "o", githubRepo: "r", githubToken: "legacy-token", vault: "old" } })
+  await using([host], async () => {
+    await host.start()
+    assert.equal("githubToken" in host.data.settings, false)
+    assert.equal("s3EncryptionPassphraseSecretId" in host.data.settings, false, "GitHub users get no storage fields")
+    await host.restart()
+    assert.deepEqual([host.plugin.settings.githubToken, host.plugin.settings.vault], ["legacy-token", "old"])
+  })
+  const failing = new PluginHost({ settings: { ...OFF, githubOwner: "o", githubRepo: "r", githubToken: "legacy-token", vault: "old" } })
+  await using([failing], async () => {
+    failing.failWrites = true
+    assert.match(await noticesOf(() => failing.start()), /Settings could not be written to disk/u)
+    assert.equal(failing.plugin.settings.githubToken, "legacy-token")
+    failing.failWrites = false
+    await failing.restart()
+    assert.equal(failing.plugin.settings.githubToken, "legacy-token")
+  })
+})

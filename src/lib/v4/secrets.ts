@@ -20,6 +20,8 @@ export const V4_STORAGE_SECRETS = [
   ["s3EncryptionPassphrase", "s3EncryptionPassphraseSecretId"],
 ] as const
 
+export const V4_SECRET_ID_KEYS = ["githubTokenSecretId", "encryptionPassphraseSecretId", ...V4_STORAGE_SECRETS.map(([, idKey]) => idKey)] as const
+
 export interface SecretMigrationResult<T extends V4SecretBackedSettings> {
   settings: T & {
     githubToken: string

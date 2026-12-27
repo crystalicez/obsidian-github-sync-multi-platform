@@ -246,6 +246,7 @@ test("D65 core settings save never exposes a draft or new key before durable sto
     written = data;
     await barrier;
   };
+  plugin.loadData = async () => written;
   const draft = { ...previous, encryptionPassphrase: "new-pass", newVaultKdfIterations: 900_000 };
   assert.equal(plugin.settingsSaveGeneration, 0, "no Settings save has started yet");
   const running = plugin.saveSettings(draft);
@@ -682,9 +683,12 @@ function d225SettingsAndRuntimeFixture() {
     disableWatch() { f.plugin.isWatchEnabled = false },
   })
   let writes = 0
-  ;(writer as unknown as { saveData(data: unknown): Promise<void> }).saveData = async () => {
+  let disk: unknown = null
+  ;(writer as unknown as { saveData(data: unknown): Promise<void> }).saveData = async data => {
     writes++
+    disk = data
   }
+  writer.loadData = async () => disk
   return {
     f, writer, previous, secrets,
     root: ".obsidian/plugins/test/github-sync-v4-rekey-sync-fence",
@@ -693,6 +697,7 @@ function d225SettingsAndRuntimeFixture() {
       ;(writer as unknown as { saveData(data: unknown): Promise<void> }).saveData = async data => {
         writes++
         await save(data)
+        disk = data
       }
     },
   }
@@ -2334,10 +2339,13 @@ test("D427 a durable Settings Save refreshes open Sync Center history only after
   let writeStarted = false;
   let finishWrite!: () => void;
   const writeBarrier = new Promise<void>(resolve => { finishWrite = resolve; });
-  plugin.saveData = async () => {
+  let written: unknown = null;
+  plugin.saveData = async data => {
     writeStarted = true;
     await writeBarrier;
+    written = data;
   };
+  plugin.loadData = async () => written;
   const view = new V4SyncCenterView(new WorkspaceLeaf(plugin.app), plugin);
   leaves.push({ view });
   try {
