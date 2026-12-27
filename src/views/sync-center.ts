@@ -1,8 +1,8 @@
 import { ItemView, Notice, WorkspaceLeaf, type EventRef } from "obsidian"
 import type FastSync from "../main"
 import { missingGitHubSyncConfigFields } from "../lib/sync-policy"
-import { createV4HistoricalMarkdownCopy } from "../lib/v4/history-recovery"
-import { V4_SYNC_PAUSED_GUIDANCE } from "../lib/v4/status"
+import { createV4HistoricalMarkdownCopy, V4HistoryFileTooLargeError } from "../lib/v4/history-recovery"
+import { V4_SYNC_PAUSED_GUIDANCE, V4_SYNC_STOPPED_GUIDANCE } from "../lib/v4/status"
 import { V4ReencryptionSyncFencedError } from "../lib/v4/reencryption-sync-fence"
 import { V4HistoryNotInitializedError, V4HistoryPreviewLimitError, type V4HistoryChange, type V4HistoryCommit, type V4HistoryService, type V4VersionPreview } from "../lib/v4/history-service"
 import {
@@ -14,6 +14,11 @@ import {
   type V4DirectionalProgress,
   type V4SyncProgressSnapshot,
 } from "../lib/v4/progress"
+
+import { formatLocalTime, remoteName } from "./format"
+import { formatStorageSize } from "./storage-cleanup"
+
+const CHANGE_LABELS: Record<V4HistoryChange["kind"], string> = { create: "Added", modify: "Changed", delete: "Deleted", rename: "Renamed" }
 
 export const V4_SYNC_CENTER_VIEW = "github-sync-v4-center"
 
@@ -54,11 +59,18 @@ export class V4SyncCenterView extends ItemView {
   private currentFilePath: string | undefined
   private fileOpenRef: EventRef | undefined
   private renameRef: EventRef | undefined
+  private layout: HTMLElement | undefined
+  /** The user is reading something from the list; a finished sync must not take it away. */
+  private detailOpen = false
+  private selectedRow: HTMLElement | undefined
+  private newerNote: HTMLElement | undefined
+  private syncButton: HTMLButtonElement | undefined
+  private syncButtonStops: boolean | undefined
   private observedSyncLifecycle: V4SyncProgressSnapshot["lifecycle"] | undefined
 
   constructor(leaf: WorkspaceLeaf, private readonly plugin: FastSync) { super(leaf) }
   getViewType(): string { return V4_SYNC_CENTER_VIEW }
-  getDisplayText(): string { return "GitHub Sync Center" }
+  getDisplayText(): string { return "Sync Center" }
   override getIcon(): string { return "git-compare-arrows" }
 
   override async onOpen(): Promise<void> {
@@ -73,12 +85,10 @@ export class V4SyncCenterView extends ItemView {
       this.renderProgressCard(snapshot)
       if ((previous === "active" || previous === "waiting")
         && (snapshot.lifecycle === "success" || snapshot.lifecycle === "no-change") && this.isOpen) {
-        if (this.historyMode === "file") void this.renderFileMode()
-        else {
-          this.page = 1
-          this.selected = undefined
-          void this.renderCommitMode()
-        }
+        if (this.detailOpen || this.page > 1) {
+          if (snapshot.lifecycle === "success") this.newerNote?.setText("A sync finished after this list was loaded. Select Refresh history to see it.")
+        } else if (this.historyMode === "file") void this.renderFileMode()
+        else void this.renderCommitMode()
       }
     })
     if (this.fileOpenRef) this.app.workspace.offref(this.fileOpenRef)
@@ -179,24 +189,48 @@ export class V4SyncCenterView extends ItemView {
     const actions = header.createDiv({ cls: "github-sync-center__actions" })
     actions.createEl("button", { text: "Commits" }).onclick = () => void this.renderCommitMode()
     actions.createEl("button", { text: "Current file" }).onclick = () => void this.renderFileMode()
-    actions.createEl("button", { text: "Sync now", cls: "mod-cta" }).onclick = () => this.plugin.runManualSyncFromUi()
     this.clearProgressElements()
+    const sync = this.syncButton = actions.createEl("button", { text: "Sync now", cls: "mod-cta" })
+    this.syncButtonStops = false
+    sync.onclick = () => {
+      if (!this.syncButtonStops) this.plugin.runManualSyncFromUi()
+      else if (this.plugin.v4Runtime.cancelSync()) {
+        sync.disabled = true
+        sync.setText("Stopping…")
+      }
+    }
     this.progressCard = this.contentEl.createDiv({ cls: "github-sync-center__progress" })
     const progressHeading = this.progressCard.createDiv({ cls: "github-sync-center__progress-heading" })
-    this.progressLive = progressHeading.createEl("strong", { cls: "github-sync-center__progress-live" })
+    this.progressLive = progressHeading.createEl("strong")
     this.progressLive.setAttribute("role", "status")
     this.progressLive.setAttribute("aria-live", "polite")
     this.progressLive.setAttribute("aria-atomic", "true")
     this.progressContext = progressHeading.createEl("span", { cls: "github-sync-center__muted" })
-    this.progressDetails = this.progressCard.createDiv({ cls: "github-sync-center__progress-details" })
-    this.progressTimings = this.progressCard.createDiv({ cls: "github-sync-center__timings" })
-    this.progressDiagnostics = this.progressCard.createDiv({ cls: "github-sync-center__diagnostics" })
+    this.progressDetails = this.progressCard.createDiv()
+    const technical = this.progressCard.createEl("details", { cls: "github-sync-center__technical" })
+    technical.createEl("summary", { text: "Technical details" })
+    this.progressTimings = technical.createDiv()
+    this.progressDiagnostics = technical.createDiv()
     this.renderProgressCard(this.plugin.v4Runtime.progressSnapshot)
-    const layout = this.contentEl.createDiv({ cls: "github-sync-center__layout" })
-    return {
-      body: layout.createDiv({ cls: "github-sync-center__master" }),
-      detail: layout.createDiv({ cls: "github-sync-center__detail" }),
+    this.detailOpen = false
+    const layout = this.layout = this.contentEl.createDiv({ cls: "github-sync-center__layout" })
+    const body = layout.createDiv({ cls: "github-sync-center__master" })
+    const pane = layout.createDiv({ cls: "github-sync-center__detail" })
+    // Shown only where the list and the detail do not fit side by side.
+    pane.createEl("button", { text: "Back to list", cls: "github-sync-center__back" }).onclick = () => {
+      this.detailOpen = false
+      layout.removeClass("is-detail-open")
     }
+    return { body, detail: pane.createDiv() }
+  }
+
+  private openDetail(row?: HTMLElement): void {
+    this.detailOpen = true
+    this.layout?.addClass("is-detail-open")
+    if (!row) return
+    this.selectedRow?.removeClass("is-selected")
+    row.addClass("is-selected")
+    this.selectedRow = row
   }
 
   private renderProgressCard(snapshot: V4SyncProgressSnapshot): void {
@@ -212,6 +246,13 @@ export class V4SyncCenterView extends ItemView {
       if (this.progressLifecycle) card.removeClass(`is-${this.progressLifecycle}`)
       card.addClass(`is-${snapshot.lifecycle}`)
       this.progressLifecycle = snapshot.lifecycle
+    }
+
+    const stops = snapshot.lifecycle === "active" && snapshot.phase !== "debouncing"
+    if (this.syncButton && stops !== this.syncButtonStops) {
+      this.syncButtonStops = stops
+      this.syncButton.disabled = false
+      this.syncButton.setText(stops ? "Stop sync" : "Sync now")
     }
 
     const heading = this.progressHeading(snapshot)
@@ -276,15 +317,14 @@ export class V4SyncCenterView extends ItemView {
   private renderDiagnostics(container: HTMLElement, snapshot: V4SyncProgressSnapshot): void {
     const d = snapshot.diagnostics
     if (!d) return
-    const bytes = (count: number) => count >= 1048576 ? `${(count / 1048576).toFixed(1)} MiB`
-      : count >= 1024 ? `${(count / 1024).toFixed(1)} KiB` : `${count} B`
+    const bytes = formatStorageSize
     const rate = (count: number) => snapshot.totalElapsedMs > 0
       ? `${bytes(count * 1000 / snapshot.totalElapsedMs)}/s` : "not measured"
-    this.renderTiming(container, "Upload API", `${bytes(d.uploadBytes)} · run avg ${rate(d.uploadBytes)}`)
-    this.renderTiming(container, "Download API", `${bytes(d.downloadBytes)} · run avg ${rate(d.downloadBytes)}`)
-    this.renderTiming(container, "GitHub API", `${d.apiRequests} requests · ${d.apiFailures} network/server errors · ${formatV4Duration(d.apiLatencyMs)} cumulative latency`)
-    this.renderTiming(container, "GitHub in flight", `${d.inFlightApiRequests} requests · oldest ${Math.round(d.oldestInFlightApiMs)}ms`)
-    this.renderTiming(container, "Peak renderer RAM", d.peakRendererRssBytes === undefined ? "unavailable" : bytes(d.peakRendererRssBytes))
+    this.renderTiming(container, "Uploaded", `${bytes(d.uploadBytes)} · run avg ${rate(d.uploadBytes)}`)
+    this.renderTiming(container, "Downloaded", `${bytes(d.downloadBytes)} · run avg ${rate(d.downloadBytes)}`)
+    this.renderTiming(container, "Requests", `${d.apiRequests} requests · ${d.apiFailures} network/server errors · ${formatV4Duration(d.apiLatencyMs)} cumulative latency`)
+    this.renderTiming(container, "Requests in progress", `${d.inFlightApiRequests} requests · oldest ${Math.round(d.oldestInFlightApiMs)}ms`)
+    this.renderTiming(container, "Peak memory", d.peakRendererRssBytes === undefined ? "unavailable" : bytes(d.peakRendererRssBytes))
     this.renderTiming(container, "Hashing", d.hashingMs === undefined ? "not measured" : formatV4Duration(d.hashingMs))
     this.renderTiming(container, "Encryption", d.encryptionMs === undefined ? "not measured" : formatV4Duration(d.encryptionMs))
     this.renderTiming(container, "Decryption", d.decryptionMs === undefined ? "not measured" : formatV4Duration(d.decryptionMs))
@@ -299,6 +339,8 @@ export class V4SyncCenterView extends ItemView {
       failure.createDiv({ text: V4_SYNC_PAUSED_GUIDANCE, cls: "github-sync-center__muted" })
     }
 
+    if (snapshot.lifecycle === "stopped") container.createDiv({ text: V4_SYNC_STOPPED_GUIDANCE, cls: "github-sync-center__muted" })
+
     if (snapshot.lifecycle !== "idle") {
       const directions = container.createDiv({ cls: "github-sync-center__progress-directions" })
       this.renderDirection(directions, "Pull", snapshot.pull)
@@ -310,7 +352,7 @@ export class V4SyncCenterView extends ItemView {
     }
 
     if (snapshot.lastSyncTime > 0) {
-      container.createDiv({ text: `Completed ${new Date(snapshot.lastSyncTime).toLocaleString()}`, cls: "github-sync-center__progress-completed github-sync-center__muted" })
+      container.createDiv({ text: `Last sync: ${formatLocalTime(snapshot.lastSyncTime) ?? ""}`, cls: "github-sync-center__progress-completed github-sync-center__muted" })
     }
   }
 
@@ -327,6 +369,11 @@ export class V4SyncCenterView extends ItemView {
     this.progressDetailsSignature = undefined
     this.progressTimingsSignature = undefined
     this.progressDiagnosticsSignature = undefined
+    this.syncButton = undefined
+    this.syncButtonStops = undefined
+    this.newerNote = undefined
+    this.selectedRow = undefined
+    this.layout = undefined
   }
 
   private renderTiming(container: HTMLElement, label: string, duration: string, total = false): void {
@@ -337,6 +384,7 @@ export class V4SyncCenterView extends ItemView {
 
   private progressHeading(snapshot: V4SyncProgressSnapshot): string {
     if (snapshot.lifecycle === "failed") return "Failed · Auto-Sync paused"
+    if (snapshot.lifecycle === "stopped") return "Stopped"
     if (snapshot.lifecycle === "success") return "Success"
     if (snapshot.lifecycle === "no-change") return "No changes"
     if (snapshot.lifecycle === "idle") return "Idle"
@@ -435,12 +483,14 @@ export class V4SyncCenterView extends ItemView {
         this.selected = undefined
         void this.renderCommitMode()
       }
+      this.newerNote = body.createDiv({ cls: "github-sync-center__muted" })
       if (page.items.length === 0) body.createEl("p", { text: "No commits found." })
       for (const commit of page.items) {
         const row = body.createEl("button", { cls: "github-sync-center__row" })
-        row.createDiv({ text: commit.message.split("\n", 1)[0] ?? "", cls: "github-sync-center__row-title" })
-        row.createDiv({ text: `${commit.source === "plugin" ? "Synced" : "External"} · ${commit.authoredAt || commit.sha.slice(0, 8)}`, cls: "github-sync-center__muted" })
-        row.onclick = () => void this.renderCommitDetail(commit, detail)
+        const { title, note } = describeCommit(commit)
+        row.createDiv({ text: title, cls: "github-sync-center__row-title" })
+        row.createDiv({ text: note, cls: "github-sync-center__muted" })
+        row.onclick = () => void this.renderCommitDetail(commit, detail, row)
       }
       if (this.selected) {
         await this.renderCommitDetail(this.selected, detail)
@@ -455,13 +505,15 @@ export class V4SyncCenterView extends ItemView {
     }
   }
 
-  private async renderCommitDetail(commit: V4HistoryCommit, detail: HTMLElement): Promise<void> {
+  private async renderCommitDetail(commit: V4HistoryCommit, detail: HTMLElement, row?: HTMLElement): Promise<void> {
     const generation = this.beginRender()
     if (!generation) return
     this.selected = commit
+    this.openDetail(row)
     this.releaseObjectUrl()
     detail.empty()
-    detail.createEl("h4", { text: commit.message.split("\n", 1)[0] ?? "" })
+    const { title } = describeCommit(commit)
+    detail.createEl("h4", { text: title })
     detail.createEl("p", { text: "Loading changes…", cls: "github-sync-center__muted" })
     try {
       const service = await this.ensureService()
@@ -469,14 +521,21 @@ export class V4SyncCenterView extends ItemView {
       const changes = await service.getCommitChanges(commit)
       if (!this.isCurrent(generation)) return
       detail.empty()
-      detail.createEl("h4", { text: `${changes.length} changed file${changes.length === 1 ? "" : "s"}` })
-      const list = detail.createDiv({ cls: "github-sync-center__changes" })
+      detail.createEl("h4", { text: title })
+      detail.createEl("p", { text: `${changes.length} changed file${changes.length === 1 ? "" : "s"}`, cls: "github-sync-center__muted" })
+      const list = detail.createDiv()
       const preview = detail.createDiv({ cls: "github-sync-center__preview" })
+      let shown: HTMLElement | undefined
       for (const change of changes) {
         const row = list.createEl("button", { cls: "github-sync-center__change" })
-        row.createEl("span", { text: change.kind.toUpperCase(), cls: `github-sync-center__badge is-${change.kind}` })
+        row.createEl("span", { text: CHANGE_LABELS[change.kind], cls: "github-sync-center__badge" })
         row.createEl("span", { text: change.previousPath ? `${change.previousPath} → ${change.path}` : change.path })
-        row.onclick = () => void this.renderPreview(commit, change, preview)
+        row.onclick = () => {
+          shown?.removeClass("is-selected")
+          row.addClass("is-selected")
+          shown = row
+          void this.renderPreview(commit, change, preview).then(() => preview.scrollIntoView?.({ block: "nearest" }))
+        }
       }
     } catch (error) { if (this.isCurrent(generation)) this.renderError(detail, error) }
   }
@@ -495,18 +554,22 @@ export class V4SyncCenterView extends ItemView {
     try {
       const fileId = await this.plugin.v4Runtime.fileIdForPath(active.path)
       if (!this.isCurrent(generation)) return
-      if (!fileId) { body.empty(); body.createEl("p", { text: "This file has not been synced by V4 yet." }); return }
+      if (!fileId) { body.empty(); body.createEl("p", { text: "This file has not been synced yet." }); return }
       const service = await this.ensureService()
       if (!this.isCurrent(generation)) return
       const versions = await service.getFileVersions(fileId, 20, () => this.isCurrent(generation))
       if (!this.isCurrent(generation)) return
       body.empty()
       this.appendHistoryRefresh(body.createDiv({ cls: "github-sync-center__pager" }), generation, listGeneration)
+      this.newerNote = body.createDiv({ cls: "github-sync-center__muted" })
       for (const version of [...versions].reverse()) {
         const row = body.createEl("button", { cls: "github-sync-center__row" })
-        row.createDiv({ text: `${version.change.kind.toUpperCase()} · ${version.change.path}`, cls: "github-sync-center__row-title" })
-        row.createDiv({ text: version.commit.authoredAt || version.commit.sha.slice(0, 8), cls: "github-sync-center__muted" })
-        row.onclick = () => void this.renderPreview(version.commit, version.change, detail)
+        row.createDiv({ text: formatLocalTime(version.commit.authoredAt) ?? version.commit.sha.slice(0, 8), cls: "github-sync-center__row-title" })
+        row.createDiv({ text: `${CHANGE_LABELS[version.change.kind]} · ${version.change.path}`, cls: "github-sync-center__muted" })
+        row.onclick = () => {
+          this.openDetail(row)
+          void this.renderPreview(version.commit, version.change, detail)
+        }
       }
       if (versions.length === 0) body.createEl("p", { text: "No versions found in the loaded history." })
     } catch (error) {
@@ -532,7 +595,50 @@ export class V4SyncCenterView extends ItemView {
       container.empty()
       container.createEl("h4", { text: change.path })
       this.appendPreview(container, preview, generation, commit, change)
-    } catch (error) { if (this.isCurrent(generation)) this.renderError(container, error) }
+    } catch (error) {
+      if (!this.isCurrent(generation)) return
+      this.renderError(container, error)
+      // Only showing it is limited.
+      if (error instanceof V4HistoryPreviewLimitError) this.appendSaveCopy(container.createDiv({ cls: "github-sync-center__actions" }), generation, commit, change)
+    }
+  }
+
+  /** Saving continues when the user looks at something else, so its result is also a notice. */
+  private appendSaveCopy(actions: HTMLElement, generation: V4ViewRenderGeneration, commit: V4HistoryCommit, change: V4HistoryChange): void {
+    if (!change.after && !change.before) return
+    const { v4Runtime: runtime } = this.plugin
+    const save = actions.createEl("button", { text: "Save this version as a copy" })
+    const status = actions.createEl("span", { cls: "github-sync-center__muted", attr: { role: "status" } })
+    save.onclick = () => {
+      if (save.disabled || !this.isCurrent(generation)) return
+      save.disabled = true
+      status.setText("Saving…")
+      const controller = new AbortController()
+      const cancel = actions.createEl("button", { text: "Cancel" })
+      cancel.onclick = () => controller.abort()
+      void (async () => {
+        try {
+          const service = await this.ensureService()
+          const path = await runtime.saveHistoryVersion(service, commit, change, {
+            signal: controller.signal,
+            onProgress: (done, total) => status.setText(`Saving ${formatStorageSize(done)} of ${formatStorageSize(total)}`),
+          })
+          status.setText(`Saved as ${path}`)
+          new Notice(`Sync Center: Saved as ${path}. The current file was not changed.`)
+          actions.createEl("button", { text: "Open copy" }).onclick = () => {
+            void this.app.workspace.openLinkText(path, "", true).catch(() => new Notice(`Sync Center: Could not open ${path}. It is in the main folder of your vault.`))
+          }
+        } catch (error) {
+          save.disabled = false
+          // Other errors can contain text from the server.
+          const message = controller.signal.aborted ? "Cancelled. Nothing was saved."
+            : error instanceof V4HistoryFileTooLargeError ? error.message
+              : `Could not save this version. Your files were not changed. Check the connection to ${remoteName(this.plugin.settings)} and try again.`
+          status.setText(message)
+          if (!controller.signal.aborted) new Notice(`Sync Center: ${message}`)
+        } finally { cancel.remove() }
+      })()
+    }
   }
 
   private appendPreview(container: HTMLElement, preview: V4VersionPreview, generation: V4ViewRenderGeneration, commit: V4HistoryCommit, change: V4HistoryChange): void {
@@ -548,10 +654,10 @@ export class V4SyncCenterView extends ItemView {
               throw new Error("Clipboard is unavailable.")
             }
             await navigator.clipboard.writeText(preview.text)
-            if (this.isCurrent(generation)) new Notice("GitHub Sync Center: Version text copied.")
+            if (this.isCurrent(generation)) new Notice("Sync Center: Version text copied.")
           } catch {
             if (this.isCurrent(generation)) {
-              new Notice("GitHub Sync Center: Could not copy version text. Select the preview text manually.")
+              new Notice("Sync Center: Could not copy version text. Select the preview text manually.")
             }
           }
         })()
@@ -567,7 +673,7 @@ export class V4SyncCenterView extends ItemView {
             try {
               const path = await createV4HistoricalMarkdownCopy(this.app.vault, change.path, commit.sha, preview.bytes)
               if (this.isCurrent(generation)) {
-                new Notice(`GitHub Sync Center: Recovered note saved as ${path}. Original note untouched.`)
+                new Notice(`Sync Center: Recovered note saved as ${path}. Original note untouched.`)
                 const open = actions.createEl("button", { text: "Open recovered note" })
                 let opening = false
                 open.onclick = () => {
@@ -581,7 +687,7 @@ export class V4SyncCenterView extends ItemView {
                       if (this.isCurrent(generation)) {
                         opening = false
                         open.disabled = false
-                        new Notice("GitHub Sync Center: Could not open recovered note. Find the saved file in the Vault file explorer.")
+                        new Notice("Sync Center: Could not open recovered note. Find the saved file in the Vault file explorer.")
                       }
                     }
                   })()
@@ -589,37 +695,38 @@ export class V4SyncCenterView extends ItemView {
               }
             } catch {
               if (this.isCurrent(generation)) {
-                new Notice("GitHub Sync Center: Could not confirm recovery. Check the Vault for a recovered note before reopening the preview to retry.")
+                new Notice("Sync Center: Could not confirm recovery. Check the Vault for a recovered note before reopening the preview to retry.")
               }
             }
           })()
         }
-      }
+      } else this.appendSaveCopy(actions, generation, commit, change)
       container.createEl("pre", { text: preview.text, cls: "github-sync-center__text-preview" })
       return
     }
     if (preview.kind === "image") {
+      this.appendSaveCopy(container.createDiv({ cls: "github-sync-center__actions" }), generation, commit, change)
       this.objectUrl = URL.createObjectURL(new Blob([preview.bytes as BlobPart], { type: preview.mime }))
       container.createEl("img", { attr: { src: this.objectUrl, alt: "Historical version preview" } })
       return
     }
     if (/\.md$/iu.test(change.path)) {
       container.createEl("p", {
-        text: "This Markdown version is not readable as UTF-8. Text copy and restore are unavailable to avoid changing the original bytes.",
+        text: "This Markdown version is not readable as UTF-8, so its text cannot be shown or copied.",
         cls: "github-sync-center__muted",
       })
-      return
-    }
-    container.createEl("p", { text: `Binary file · ${preview.bytes.byteLength.toLocaleString()} bytes` })
+    } else container.createEl("p", { text: `No preview for this file type · ${formatStorageSize(preview.bytes.byteLength)}` })
+    this.appendSaveCopy(container.createDiv({ cls: "github-sync-center__actions" }), generation, commit, change)
   }
 
   private showMissingHistoryConfiguration(container: HTMLElement): boolean {
     const missing = missingGitHubSyncConfigFields(this.plugin.settings)
     if (missing.length === 0) return false
+    const objectStorage = this.plugin.settings.storageProvider === "s3"
     container.empty()
     container.createEl("p", {
       // Use fixed policy field labels only. Never display credentials or unsaved drafts.
-      text: `GitHub Sync is not configured. Open Obsidian Settings → Encrypted GitHub Sync (Multi-Platform), correct ${missing.join(", ")}, then Save changes. Sync Center will check the saved branch.`,
+      text: `GitHub Sync is not configured. Open Obsidian Settings → Encrypted GitHub Sync (Multi-Platform), correct ${missing.join(", ")}, then Save changes. Sync Center will check the saved ${objectStorage ? "storage" : "branch"}.`,
       cls: "github-sync-center__muted",
     })
     return true
@@ -636,24 +743,33 @@ export class V4SyncCenterView extends ItemView {
       return
     }
     if (error instanceof V4HistoryPreviewLimitError) {
-      const message = "This version cannot be previewed: decoded content is limited to 5 MiB and encrypted Pack archives to 8 MiB. The file or its remote size metadata exceeds a safe preview limit. No Vault or GitHub files were changed."
       container.empty()
-      container.createEl("p", { text: message, cls: "github-sync-center__muted" })
-      new Notice(`GitHub Sync Center: ${message}`)
+      container.createEl("p", { text: "This version is too large to show here. The limit is 5 MiB. You can save it as a copy.", cls: "github-sync-center__muted" })
       return
     }
     if (error instanceof V4HistoryNotInitializedError) {
       container.empty()
       container.createEl("p", {
-        text: "No V4 Sync history on this branch yet. If this is a new empty branch, select Sync now to initialize it. If this branch already has existing files or unrelated history, use a new empty branch in Settings.",
+        text: this.plugin.settings.storageProvider === "s3"
+          ? "Nothing was synced to this storage folder yet. Select Sync now to start."
+          : "No V4 Sync history on this branch yet. If this is a new empty branch, select Sync now to initialize it. If this branch already has existing files or unrelated history, use a new empty branch in Settings.",
         cls: "github-sync-center__muted",
       })
       return
     }
     // External history adapters can throw arbitrary values or credential-bearing errors.
-    const message = "Could not load history. Check the GitHub connection and retry using Commits or Current file."
+    const message = `Could not load history. Check the ${this.plugin.settings.storageProvider === "s3" ? "storage" : "GitHub"} connection and retry using Commits or Current file.`
     container.empty()
     container.createEl("p", { text: message, cls: "github-sync-center__error" })
-    new Notice(`GitHub Sync Center: ${message}`)
+    new Notice(`Sync Center: ${message}`)
   }
+}
+
+function describeCommit(commit: V4HistoryCommit): { title: string; note: string } {
+  const time = formatLocalTime(commit.authoredAt) ?? commit.sha.slice(0, 8)
+  const message = commit.message.split("\n", 1)[0] ?? ""
+  // The plugin's own message only holds an internal ID.
+  return message.startsWith("obsidian-sync-v4:")
+    ? { title: time, note: "Sync" }
+    : { title: message, note: `${commit.source === "plugin" ? "Sync" : "Made outside this plugin"} · ${time}` }
 }

@@ -38,6 +38,9 @@ export class ElementStub {
   text = "";
   title = "";
   disabled = false;
+  value = "";
+  checked = false;
+  oninput?: () => void;
   onclick?: () => void;
   onpointerdown?: (event: PointerEvent) => void;
   onpointermove?: (event: PointerEvent) => void;

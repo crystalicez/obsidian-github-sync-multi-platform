@@ -188,6 +188,10 @@
   gap: var(--size-4-2);
 }
 
+.github-sync-conflict__all {
+  flex: 0 0 auto;
+}
+
 .github-sync-conflict .modal-button-container {
   flex-wrap: wrap;
 }

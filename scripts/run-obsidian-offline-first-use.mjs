@@ -467,24 +467,23 @@ async function performNativeForceChangeRefusal() {
         step="open-"+operation+"-"+scenario.name;
         const pending=plugin.showForceConfirm(operation);
         const start=Date.now();
-        let slider,button;
+        let input,button;
         const label=operation==="forcePush"?"Force push":"Force pull";
         while(Date.now()-start<6000) {
-          slider=document.querySelector(".github-sync-force-confirm-slider");
-          button=slider?.closest(".modal")&&[...slider.closest(".modal").querySelectorAll("button")]
+          input=document.querySelector(".github-sync-force-confirm__input");
+          button=input?.closest(".modal")&&[...input.closest(".modal").querySelectorAll("button")]
             .find(node=>node.textContent.trim()===label);
-          if(slider&&button)break;
+          if(input&&button)break;
           await new Promise(resolve=>setTimeout(resolve,80));
         }
-        if(!slider||!button)throw Error("Native Force dialog unavailable");
-        activeModal=slider.closest(".modal");
+        if(!input||!button)throw Error("Native Force dialog unavailable");
+        activeModal=input.closest(".modal");
         step="unlock-"+operation;
-        const rect=slider.getBoundingClientRect();
-        if(rect.width<=0)throw Error("Native slider has no width");
-        // Drive the actual UI handler while avoiding synthetic pointer capture.
-        slider.setPointerCapture=()=>{};
-        slider.onpointerdown?.({pointerId:9,clientX:rect.right});
-        if(button.style.display==="none")throw Error("Force action did not unlock");
+        if(input.getBoundingClientRect().width<=0)throw Error("Force confirmation field is not visible");
+        if(!button.disabled)throw Error("Force action is unlocked before confirmation");
+        input.value=label.toLowerCase();
+        input.dispatchEvent(new Event("input"));
+        if(button.disabled)throw Error("Force action did not unlock");
         step="invalidate-"+operation;
         const size=note.stat.size,mtime=note.stat.mtime;
         if(scenario.name==="runtime-replaced") {

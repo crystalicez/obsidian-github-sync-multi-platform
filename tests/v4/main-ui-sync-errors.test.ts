@@ -103,6 +103,17 @@ function setupUi() {
 
 const tick = () => new Promise<void>(resolve => setImmediate(resolve))
 
+/** What a person does with the keyboard before the action button accepts a click. */
+function typeConfirmation(input: ElementStub): void {
+  const word = /“(force p\w+)”/u.exec(Modal.lastCreated!.contentEl.flattenText())![1]!
+  input.value = word.slice(0, -1)
+  input.oninput?.()
+  assert.equal(modalButtons.at(-1)!.text.toLowerCase(), word)
+  assert.equal(Modal.lastCreated!.contentEl.findByText(modalButtons.at(-1)!.text)!.disabled, true, "an incomplete word must not unlock the action")
+  input.value = word.toUpperCase()
+  input.oninput?.()
+}
+
 test("D522 installed Recovery command distinguishes active route from damaged active cache without mutation", async () => {
   const ui = setupUi()
   try {
@@ -1115,7 +1126,7 @@ test("D156 unexpected synchronous executor throw stays within UI event and unloa
 })
 
 
-test("D156 after deliberate slider confirmation Force Push/Pull failures are contained without duplicate remote operations", async () => {
+test("D156 after deliberate typed confirmation Force Push/Pull failures are contained without duplicate remote operations", async () => {
   const ui = setupUi()
   resetModalTestState()
   Notice.messages.length = 0
@@ -1125,11 +1136,11 @@ test("D156 after deliberate slider confirmation Force Push/Pull failures are con
       resetModalTestState()
       const dialog = ui.plugin.showForceConfirm(kind)
       const confirm = modalButtons.find(b => b.text === (kind === "forcePush" ? "Force push" : "Force pull"))
-      const slider = Modal.lastCreated?.contentEl.findByClass("github-sync-force-confirm-slider")
-      assert.ok(confirm && slider)
+      const input = Modal.lastCreated?.contentEl.findByClass("github-sync-force-confirm__input")
+      assert.ok(confirm && input)
       confirm.click()
       assert.equal(ui.attempts.length, kind === "forcePush" ? 0 : 1)
-      slider.onpointerdown?.({ pointerId: 1, clientX: 300 } as PointerEvent)
+      typeConfirmation(input)
       confirm.click()
       confirm.click()
       await dialog
@@ -1189,10 +1200,10 @@ test("D451 Force confirmation expires when a same-path local note changes before
         resetModalTestState()
         const pending = ui.plugin.showForceConfirm(kind)
         const confirm = modalButtons.find(button => button.text === label)
-        const slider = Modal.lastCreated?.contentEl.findByClass("github-sync-force-confirm-slider")
-        assert.ok(confirm && slider)
-        assert.match(Modal.lastCreated!.contentEl.flattenText(), /Local vault files: 1/u)
-        slider.onpointerdown?.({ pointerId: 1, clientX: 300 } as PointerEvent)
+        const input = Modal.lastCreated?.contentEl.findByClass("github-sync-force-confirm__input")
+        assert.ok(confirm && input)
+        assert.match(Modal.lastCreated!.contentEl.flattenText(), /(?:has|Up to) 1 files?\b/u)
+        typeConfirmation(input)
         saved = edited
         confirm.click()
         await pending
@@ -1203,9 +1214,9 @@ test("D451 Force confirmation expires when a same-path local note changes before
       resetModalTestState()
       const valid = ui.plugin.showForceConfirm(kind)
       const confirm = modalButtons.find(button => button.text === label)
-      const slider = Modal.lastCreated?.contentEl.findByClass("github-sync-force-confirm-slider")
-      assert.ok(confirm && slider)
-      slider.onpointerdown?.({ pointerId: 1, clientX: 300 } as PointerEvent)
+      const input = Modal.lastCreated?.contentEl.findByClass("github-sync-force-confirm__input")
+      assert.ok(confirm && input)
+      typeConfirmation(input)
       confirm.click()
       await valid
       await tick()
@@ -1250,9 +1261,9 @@ test("D482 Force confirmation expires on Vault file events even when path, size 
         resetModalTestState()
         const pending = ui.plugin.showForceConfirm(kind)
         const action = modalButtons.find(button => button.text === label)
-        const slider = Modal.lastCreated?.contentEl.findByClass("github-sync-force-confirm-slider")
-        assert.ok(action && slider)
-        slider.onpointerdown?.({ pointerId: 1, clientX: 300 } as PointerEvent)
+        const input = Modal.lastCreated?.contentEl.findByClass("github-sync-force-confirm__input")
+        assert.ok(action && input)
+        typeConfirmation(input)
         return { pending, action }
       }
 
@@ -1325,9 +1336,9 @@ test("D483 Force approval tracks explicitly synchronized Obsidian config, bookma
         resetModalTestState()
         const pending = ui.plugin.showForceConfirm(kind)
         const action = modalButtons.find(button => button.text === label)
-        const slider = Modal.lastCreated?.contentEl.findByClass("github-sync-force-confirm-slider")
-        assert.ok(action && slider)
-        slider.onpointerdown?.({ pointerId: 1, clientX: 300 } as PointerEvent)
+        const input = Modal.lastCreated?.contentEl.findByClass("github-sync-force-confirm__input")
+        assert.ok(action && input)
+        typeConfirmation(input)
         return { pending, action }
       }
 
@@ -1344,7 +1355,7 @@ test("D483 Force approval tracks explicitly synchronized Obsidian config, bookma
         ui.plugin.app.vault.getFiles = () => [trackedPath("Notes/readme.md"), trackedPath(scenario.path)]
         const before = ui.attempts.length
         const { pending, action } = launch()
-        assert.match(Modal.lastCreated!.contentEl.flattenText(), /Local vault files: 2/u,
+        assert.match(Modal.lastCreated!.contentEl.flattenText(), /(?:has|Up to) 2 files?\b/u,
           `Force confirmation must show the synchronized ${scenario.path} in its inventory`)
         if (scenario.event === "rename") emit("rename", trackedPath(".obsidian/new-file.md"), scenario.path)
         else emit(scenario.event, trackedPath(scenario.path))
@@ -1365,7 +1376,7 @@ test("D483 Force approval tracks explicitly synchronized Obsidian config, bookma
         trackedPath(".obsidian/bookmarks.json"), trackedPath(".obsidian/hotkeys.json"),
       ]
       const unaffected = launch()
-      assert.match(Modal.lastCreated!.contentEl.flattenText(), /Local vault files: 1/u,
+      assert.match(Modal.lastCreated!.contentEl.flattenText(), /(?:has|Up to) 1 files?\b/u,
         "only files eligible for Sync should appear in Force's count")
       for (const path of ["Ignored/log.md", ".obsidian/bookmarks.json", ".obsidian/hotkeys.json",
         ".obsidian/workspace.json", ".obsidian/plugins/test/data.json"]) {
@@ -1400,9 +1411,9 @@ test("D158 Force confirmation refuses a swapped GitHub client or a changed visib
         resetModalTestState()
         const done = ui.plugin.showForceConfirm(kind)
         const action = modalButtons.find(button => button.text === actionLabel)
-        const slider = Modal.lastCreated?.contentEl.findByClass("github-sync-force-confirm-slider")
-        assert.ok(action && slider)
-        slider.onpointerdown?.({ pointerId: 1, clientX: 300 } as PointerEvent)
+        const input = Modal.lastCreated?.contentEl.findByClass("github-sync-force-confirm__input")
+        assert.ok(action && input)
+        typeConfirmation(input)
         return { done, action }
       }
 
@@ -1427,7 +1438,7 @@ test("D158 Force confirmation refuses a swapped GitHub client or a changed visib
       // Even a same-count rename is a distinct visible vault inventory.
       ui.plugin.app.vault.getFiles = () => withStats("original.md")
       const changedPaths = startDialog()
-      assert.match(Modal.lastCreated!.contentEl.flattenText(), /Local vault files: 1/u)
+      assert.match(Modal.lastCreated!.contentEl.flattenText(), /(?:has|Up to) 1 files?\b/u)
       ui.plugin.app.vault.getFiles = () => withStats("renamed.md")
       changedPaths.action.click()
       await changedPaths.done
@@ -1491,9 +1502,9 @@ test("D484 Force approval pins Runtime, Vault and settings save generation and c
         resetModalTestState()
         const done = ui.plugin.showForceConfirm(kind)
         const action = modalButtons.find(button => button.text === actionLabel)
-        const slider = Modal.lastCreated?.contentEl.findByClass("github-sync-force-confirm-slider")
-        assert.ok(action && slider)
-        slider.onpointerdown?.({ pointerId: 1, clientX: 300 } as PointerEvent)
+        const input = Modal.lastCreated?.contentEl.findByClass("github-sync-force-confirm__input")
+        assert.ok(action && input)
+        typeConfirmation(input)
         return { done, action }
       }
       const scenarios = [
@@ -1582,11 +1593,11 @@ test("D157 stale Force confirmation cannot switch repository, branch, credential
         const dialog = ui.plugin.showForceConfirm(kind)
         const modal = Modal.lastCreated!
         const action = modalButtons.find(b => b.text === (kind === "forcePush" ? "Force push" : "Force pull"))
-        const slider = modal.contentEl.findByClass("github-sync-force-confirm-slider")
-        assert.ok(action && slider, scenario.name)
+        const input = modal.contentEl.findByClass("github-sync-force-confirm__input")
+        assert.ok(action && input, scenario.name)
         assert.match(modal.contentEl.flattenText(), /Repository: owner\/vault/)
         assert.match(modal.contentEl.flattenText(), /Branch: main/)
-        slider.onpointerdown?.({ pointerId: 1, clientX: 300 } as PointerEvent)
+        typeConfirmation(input)
         ui.plugin.settings = scenario.apply(ui.plugin.settings)
         action.click()
         await dialog
@@ -1602,9 +1613,9 @@ test("D157 stale Force confirmation cannot switch repository, branch, credential
       resetModalTestState()
       const valid = ui.plugin.showForceConfirm(kind)
       const action = modalButtons.find(b => b.text === (kind === "forcePush" ? "Force push" : "Force pull"))
-      const slider = Modal.lastCreated?.contentEl.findByClass("github-sync-force-confirm-slider")
-      assert.ok(action && slider)
-      slider.onpointerdown?.({ pointerId: 1, clientX: 300 } as PointerEvent)
+      const input = Modal.lastCreated?.contentEl.findByClass("github-sync-force-confirm__input")
+      assert.ok(action && input)
+      typeConfirmation(input)
       ui.plugin.settings.lastSyncTime += 1
       ui.plugin.settings.statusBarStatusEnabled = !ui.plugin.settings.statusBarStatusEnabled
       action.click()
@@ -1630,9 +1641,9 @@ test("D157 closing or cancelling an unlocked Force confirmation revokes stale bu
       resetModalTestState()
       const dialog = ui.plugin.showForceConfirm("forcePull")
       const action = modalButtons.find(b => b.text === "Force pull")
-      const slider = Modal.lastCreated?.contentEl.findByClass("github-sync-force-confirm-slider")
-      assert.ok(action && slider)
-      slider.onpointerdown?.({ pointerId: 1, clientX: 300 } as PointerEvent)
+      const input = Modal.lastCreated?.contentEl.findByClass("github-sync-force-confirm__input")
+      assert.ok(action && input)
+      typeConfirmation(input)
       if (mode === "cancel") {
         modalButtons.find(b => b.text === "Cancel")!.click()
       } else {
