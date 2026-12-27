@@ -1,6 +1,6 @@
 import { randomBytes, toHex } from "../../src/lib/bytes"
 import { createRepositoryKeys, openRepositoryKeys } from "../../src/lib/object-store/envelope"
-import { assertConditionalWrites } from "../../src/lib/object-store/probe"
+import { assertAtomicCreate } from "../../src/lib/object-store/probe"
 import { S3ObjectStore, type HttpTransport, type S3StoreConfig } from "../../src/lib/object-store/s3-store"
 import { SnapshotRepository, type SnapshotPut } from "../../src/lib/object-store/snapshot-repository"
 import { boundedMap } from "../../src/lib/v4/bounded-map"
@@ -64,7 +64,7 @@ export async function runBenchmark(input: BenchmarkInput): Promise<BenchmarkStep
   const storeA = device()
   const cleaner = device()
   try {
-    await measure("Provider safety check", storeA, () => assertConditionalWrites(storeA))
+    await measure("Provider safety check", storeA, () => assertAtomicCreate(storeA))
     const keys = await measure("Create repository", storeA, () => createRepositoryKeys(storeA, passphrase))
     const a = new SnapshotRepository(storeA, keys)
     await measure(`First push, ${input.notes} notes`, storeA, () => a.commit({

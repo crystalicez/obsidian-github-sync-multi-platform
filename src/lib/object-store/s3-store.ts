@@ -2,12 +2,10 @@ import { encodeS3Component, signS3Request, type S3Credentials } from "./sigv4"
 import {
   ObjectStoreHttpError,
   ObjectStoreOutcomeUnknownError,
-  type ConditionalPutResult,
   type ObjectGetOptions,
   type ObjectGetResult,
   type ObjectListEntry,
   type ObjectStore,
-  type ObjectWriteCondition,
 } from "./types"
 
 export interface HttpRequest {
@@ -27,7 +25,10 @@ export interface HttpResponse {
 export type HttpTransport = (request: HttpRequest) => Promise<HttpResponse>
 
 export interface S3StoreConfig {
-  /** Origin only, for example https://<account>.r2.cloudflarestorage.com */
+  /**
+   * https://<account>.r2.cloudflarestorage.com or
+   * https://<project>.storage.supabase.co/storage/v1/s3
+   */
   endpoint: string
   bucket: string
   region: string
@@ -58,9 +59,10 @@ function parseEndpoint(value: string): URL {
   if (url.protocol !== "https:" && !(url.protocol === "http:" && LOCAL_HOSTS.has(url.hostname))) {
     throw new Error("Object store endpoint must use HTTPS.")
   }
-  if (url.pathname !== "/" || url.search || url.hash || url.username || url.password) {
-    throw new Error("Object store endpoint must be an origin without path, query or credentials.")
+  if (url.search || url.hash || url.username || url.password) {
+    throw new Error("Object store endpoint must not contain a query, fragment or credentials.")
   }
+  url.pathname = url.pathname.replace(/\/+$/u, "")
   return url
 }
 
@@ -100,7 +102,6 @@ export class S3ObjectStore implements ObjectStore {
 
   async get(key: string, options: ObjectGetOptions = {}): Promise<ObjectGetResult> {
     const headers: Record<string, string> = {}
-    if (options.ifNoneMatch) headers["if-none-match"] = options.ifNoneMatch
     if (options.range) {
       const { offset, length } = options.range
       if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 1) throw new RangeError("Invalid object range.")
@@ -108,11 +109,10 @@ export class S3ObjectStore implements ObjectStore {
     }
     const response = await this.retrying("GET", this.objectUrl(key), headers)
     if (response.status === 404) return { status: "missing" }
-    if (response.status === 304 && options.ifNoneMatch) return { status: "not-modified" }
     if (response.status !== (options.range ? 206 : 200)) throw this.httpError("GET", response)
     const bytes = new Uint8Array(response.body)
     if (options.range && bytes.byteLength !== options.range.length) throw new Error("Object store returned a truncated range.")
-    return { status: "found", bytes, etag: this.etagOf(response) }
+    return { status: "found", bytes }
   }
 
   async put(key: string, bytes: Uint8Array): Promise<void> {
@@ -120,38 +120,35 @@ export class S3ObjectStore implements ObjectStore {
     if (response.status !== 200) throw this.httpError("PUT", response)
   }
 
-  async putIf(key: string, bytes: Uint8Array, condition: ObjectWriteCondition): Promise<ConditionalPutResult> {
-    const headers: Record<string, string> = condition.type === "absent"
-      ? { "if-none-match": "*" }
-      : { "if-match": condition.etag }
+  async create(key: string, bytes: Uint8Array): Promise<"created" | "exists"> {
     for (let attempt = 1; ; attempt++) {
       let response: HttpResponse
       try {
-        response = await this.send("PUT", this.objectUrl(key), headers, bytes)
+        response = await this.send("PUT", this.objectUrl(key), { "if-none-match": "*" }, bytes)
       } catch {
-        throw new ObjectStoreOutcomeUnknownError("conditional PUT")
+        throw new ObjectStoreOutcomeUnknownError("create")
       }
-      if (response.status === 200) return { status: "written", etag: this.etagOf(response) }
-      if (response.status === 412) return { status: "precondition-failed" }
-      // 429 is a definitive rejection (R2: one write per second per key), so repeating is safe.
+      if (response.status === 200) return "created"
+      if (response.status === 412) return "exists"
+      // 429 is a definitive rejection, so repeating is safe.
       if (response.status === 429 && attempt < this.maxAttempts) {
         await this.backoff(attempt, response)
         continue
       }
       // S3 answers 409 when a competing conditional write is in progress.
-      if (response.status === 409 || response.status >= 500) throw new ObjectStoreOutcomeUnknownError("conditional PUT")
-      throw this.httpError("conditional PUT", response)
+      if (response.status === 409 || response.status >= 500) throw new ObjectStoreOutcomeUnknownError("create")
+      throw this.httpError("create", response)
     }
   }
 
-  async list(prefix: string): Promise<ObjectListEntry[]> {
+  async list(prefix: string, limit = Number.POSITIVE_INFINITY): Promise<ObjectListEntry[]> {
     const entries: ObjectListEntry[] = []
     let token: string | undefined
     do {
-      const url = new URL(this.endpoint)
-      url.pathname = `/${this.config.bucket}`
+      const url = this.bucketUrl("")
       url.searchParams.set("list-type", "2")
       url.searchParams.set("prefix", `${this.root}${prefix}`)
+      if (limit < 1_000) url.searchParams.set("max-keys", String(limit))
       if (token) url.searchParams.set("continuation-token", token)
       const response = await this.retrying("GET", url, {})
       if (response.status !== 200) throw this.httpError("LIST", response)
@@ -166,8 +163,8 @@ export class S3ObjectStore implements ObjectStore {
       const next = xmlValue(xml, "IsTruncated") === "true" ? xmlValue(xml, "NextContinuationToken") : undefined
       if (xmlValue(xml, "IsTruncated") === "true" && (!next || next === token)) throw new Error("Object store returned an invalid listing page.")
       token = next
-    } while (token)
-    return entries
+    } while (token && entries.length < limit)
+    return entries.slice(0, limit)
   }
 
   async delete(key: string): Promise<void> {
@@ -179,8 +176,12 @@ export class S3ObjectStore implements ObjectStore {
     if (!/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/u.test(key) || key.split("/").some(part => part === "." || part === "..")) {
       throw new Error("Invalid object store key.")
     }
+    return this.bucketUrl(`/${`${this.root}${key}`.split("/").map(encodeS3Component).join("/")}`)
+  }
+
+  private bucketUrl(suffix: string): URL {
     const url = new URL(this.endpoint)
-    url.pathname = `/${this.config.bucket}/${`${this.root}${key}`.split("/").map(encodeS3Component).join("/")}`
+    url.pathname = `${this.endpoint.pathname.replace(/\/$/u, "")}/${this.config.bucket}${suffix}`
     return url
   }
 
@@ -208,7 +209,7 @@ export class S3ObjectStore implements ObjectStore {
 
   private async send(method: string, url: URL, headers: Record<string, string>, body: Uint8Array = new Uint8Array()): Promise<HttpResponse> {
     const signed = await signS3Request({
-      method, url, headers, body, region: this.config.region, credentials: this.config.credentials, now: new Date(this.now()),
+      method, url, body, headers: method === "PUT" ? { ...headers, "content-type": "application/octet-stream" } : headers, region: this.config.region, credentials: this.config.credentials, now: new Date(this.now()),
     })
     this.metrics.requests++
     if (method === "PUT" || method === "DELETE") this.metrics.writes++
@@ -224,13 +225,6 @@ export class S3ObjectStore implements ObjectStore {
       ...response,
       headers: Object.fromEntries(Object.entries(response.headers).map(([name, value]) => [name.toLowerCase(), value])),
     }
-  }
-
-  private etagOf(response: HttpResponse): string {
-    const etag = response.headers["etag"]
-    // Weak validators never satisfy If-Match, so they cannot guard publication.
-    if (!etag || etag.startsWith("W/")) throw new Error("Object store did not return a strong ETag.")
-    return etag
   }
 
   private httpError(operation: string, response: HttpResponse): ObjectStoreHttpError {

@@ -11,13 +11,14 @@ const transport: HttpTransport = async request => {
 class BenchmarkModal extends Modal {
   private endpoint = ""
   private bucket = ""
+  private region = "auto"
   private accessKeyId = ""
   private secretAccessKey = ""
 
   constructor(app: App) { super(app) }
 
   override onOpen(): void {
-    this.setTitle("R2/S3 sync benchmark")
+    this.setTitle("S3 sync benchmark (Supabase, R2)")
     this.contentEl.createEl("p", {
       text: "Uses synthetic files only. Uploads and downloads about 25 MB each way, then deletes its own test objects. Credentials are not saved.",
     })
@@ -27,8 +28,9 @@ class BenchmarkModal extends Modal {
         if (secret) text.inputEl.type = "password"
       })
     }
-    field("Endpoint", "https://<account>.r2.cloudflarestorage.com", value => { this.endpoint = value })
+    field("Endpoint", "https://<project>.storage.supabase.co/storage/v1/s3", value => { this.endpoint = value })
     field("Bucket", "obsidian-sync-spike", value => { this.bucket = value })
+    field("Region", "Supabase project region; auto for R2", value => { this.region = value || "auto" })
     field("Access key ID", "", value => { this.accessKeyId = value })
     field("Secret access key", "", value => { this.secretAccessKey = value }, true)
     const output = this.contentEl.createEl("pre")
@@ -39,7 +41,7 @@ class BenchmarkModal extends Modal {
         button.setDisabled(true)
         try {
           const steps = await runBenchmark({
-            target: { endpoint: this.endpoint, bucket: this.bucket, region: "auto", credentials: { accessKeyId: this.accessKeyId, secretAccessKey: this.secretAccessKey } },
+            target: { endpoint: this.endpoint, bucket: this.bucket, region: this.region, credentials: { accessKeyId: this.accessKeyId, secretAccessKey: this.secretAccessKey } },
             transport, notes: 1_000, noteBytes: 2_048, media: 10, mediaBytes: 2 * 1_024 * 1_024,
             onStep: name => output.setText(`${name}…`),
           })

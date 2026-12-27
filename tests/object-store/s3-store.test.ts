@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { assertConditionalWrites } from "../../src/lib/object-store/probe"
+import { newestNumber, numberedKey } from "../../src/lib/object-store/numbered"
+import { assertAtomicCreate } from "../../src/lib/object-store/probe"
 import { S3ObjectStore, type HttpTransport } from "../../src/lib/object-store/s3-store"
 import { signS3Request } from "../../src/lib/object-store/sigv4"
 import { ObjectStoreHttpError, ObjectStoreOutcomeUnknownError } from "../../src/lib/object-store/types"
@@ -29,38 +30,56 @@ test("SigV4 matches the AWS published S3 examples", async () => {
   assert.equal("host" in object, false)
 })
 
-test("S3 store covers get, range, conditional get, paged list and confined delete", async () => {
-  const server = await startFakeS3({ pageSize: 2 })
+for (const basePath of ["", "/storage/v1/s3"]) {
+  test(`S3 store covers get, range, create, list and confined delete at "${basePath || "/"}"`, async () => {
+    const server = await startFakeS3({ pageSize: 2, basePath })
+    try {
+      const store = open(server.endpoint)
+      assert.deepEqual(await store.get("missing"), { status: "missing" })
+      for (const key of ["objects/1", "objects/2", "objects/3", "objects/4", "objects/5"]) await store.put(key, bytes("0123456789"))
+      server.objects.set("run/ab/other", { bytes: Buffer.from("x") })
+      const range = await store.get("objects/1", { range: { offset: 2, length: 3 } })
+      assert.equal(range.status === "found" && new TextDecoder().decode(range.bytes), "234")
+      await assert.rejects(store.get("objects/1", { range: { offset: 8, length: 9 } }), /truncated/u)
+      assert.equal(await store.create("new", bytes("a")), "created")
+      assert.equal(await store.create("new", bytes("b")), "exists")
+      await store.delete("new")
+      assert.deepEqual((await store.list("")).map(entry => entry.key), ["objects/1", "objects/2", "objects/3", "objects/4", "objects/5"])
+      assert.deepEqual((await store.list("objects/", 1)).map(entry => entry.key), ["objects/1"])
+      await store.delete("objects/1")
+      assert.equal((await store.list("objects/")).length, 4)
+      assert.ok(server.objects.has("run/ab/other"))
+      for (const key of ["../escape", "a/../b", "", "/a", "a?b"]) await assert.rejects(store.get(key), /Invalid object store key/u)
+    } finally { await server.close() }
+  })
+}
+
+test("provider probe rejects services that ignore the condition or do not enforce it atomically", async () => {
+  const good = await startFakeS3()
+  const ignoring = await startFakeS3({ ignoreWriteConditions: true })
+  const racy = await startFakeS3({ racyWriteConditions: true, latencyMs: 50 })
+  try {
+    await assertAtomicCreate(open(good.endpoint))
+    await assert.rejects(assertAtomicCreate(open(ignoring.endpoint)), /overwrite was accepted/u)
+    await assert.rejects(assertAtomicCreate(open(racy.endpoint)), /concurrent create/u)
+    for (const server of [good, ignoring, racy]) assert.equal(server.objects.size, 0)
+  } finally { await Promise.all([good.close(), ignoring.close(), racy.close()]) }
+})
+
+test("numbered keys list newest first and reject foreign keys", async () => {
+  const server = await startFakeS3()
   try {
     const store = open(server.endpoint)
-    assert.deepEqual(await store.get("missing"), { status: "missing" })
-    for (const key of ["objects/1", "objects/2", "objects/3", "objects/4", "objects/5"]) await store.put(key, bytes("0123456789"))
-    server.objects.set("run/ab/other", { bytes: Buffer.from("x"), etag: "\"x\"" })
-    const range = await store.get("objects/1", { range: { offset: 2, length: 3 } })
-    assert.equal(range.status === "found" && new TextDecoder().decode(range.bytes), "234")
-    const full = await store.get("objects/1")
-    assert.ok(full.status === "found")
-    assert.deepEqual(await store.get("objects/1", { ifNoneMatch: full.etag }), { status: "not-modified" })
-    await assert.rejects(store.get("objects/1", { range: { offset: 8, length: 9 } }), /truncated/u)
-    assert.deepEqual((await store.list("")).map(entry => entry.key), ["objects/1", "objects/2", "objects/3", "objects/4", "objects/5"])
-    await store.delete("objects/1")
-    assert.equal((await store.list("objects/")).length, 4)
-    for (const key of ["../escape", "a/../b", "", "/a", "a?b"]) await assert.rejects(store.get(key), /Invalid object store key/u)
+    assert.equal(await newestNumber(store, "heads"), 0)
+    for (const number of [1, 2, 9, 10, 11]) await store.put(numberedKey("heads", number), bytes("x"))
+    assert.equal(await newestNumber(store, "heads"), 11)
+    await store.put("heads/0-foreign", bytes("x"))
+    await assert.rejects(newestNumber(store, "heads"), /invalid sequence key/u)
+    for (const number of [0, -1, 1.5, 10 ** 12]) assert.throws(() => numberedKey("heads", number), RangeError)
   } finally { await server.close() }
 })
 
-test("provider probe accepts atomic conditions and rejects a provider that ignores them", async () => {
-  const good = await startFakeS3()
-  const bad = await startFakeS3({ ignoreWriteConditions: true })
-  try {
-    await assertConditionalWrites(open(good.endpoint))
-    await assert.rejects(assertConditionalWrites(open(bad.endpoint)), /does not enforce conditional writes/u)
-    assert.equal(good.objects.size, 0)
-    assert.equal(bad.objects.size, 0)
-  } finally { await good.close(); await bad.close() }
-})
-
-test("idempotent requests retry; a conditional write with a lost response does not", async () => {
+test("idempotent requests retry; a create with a lost response does not", async () => {
   const server = await startFakeS3()
   try {
     let failures = 2
@@ -78,21 +97,16 @@ test("idempotent requests retry; a conditional write with a lost response does n
       await fetchTransport(request)
       throw new Error("response lost")
     })
-    await assert.rejects(lost.putIf("head", bytes("1"), { type: "absent" }), ObjectStoreOutcomeUnknownError)
+    await assert.rejects(lost.create("head", bytes("1")), ObjectStoreOutcomeUnknownError)
     assert.equal(calls, 1)
   } finally { await server.close() }
 })
 
-test("same-key throttling waits at least one second and then succeeds", async () => {
-  const server = await startFakeS3({ sameKeyWriteIntervalMs: 60_000 })
+test("a throttled create waits at least one second and then succeeds", async () => {
+  const server = await startFakeS3({ throttledWrites: 1 })
   try {
     const sleeps: number[] = []
-    const store = new S3ObjectStore({ endpoint: server.endpoint, bucket: "vault", region: "auto", prefix: "run/a", credentials }, fetchTransport, {
-      sleep: async milliseconds => { sleeps.push(milliseconds); server.options.sameKeyWriteIntervalMs = 0 },
-    })
-    const first = await store.putIf("head", bytes("1"), { type: "absent" })
-    assert.ok(first.status === "written")
-    assert.equal((await store.putIf("head", bytes("2"), { type: "match", etag: first.etag })).status, "written")
+    assert.equal(await open(server.endpoint, fetchTransport, sleeps).create("head", bytes("1")), "created")
     assert.equal(sleeps.length, 1)
     assert.ok((sleeps[0] ?? 0) >= 1_000)
   } finally { await server.close() }
@@ -108,4 +122,5 @@ test("errors never contain credentials or response text", async () => {
     return true
   })
   assert.throws(() => open("http://example.com"), /HTTPS/u)
+  assert.throws(() => open("https://user:pass@example.com"), /credentials/u)
 })

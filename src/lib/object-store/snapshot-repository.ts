@@ -3,10 +3,11 @@ import { boundedMap } from "../v4/bounded-map"
 import { decryptV4Payload, encryptV4Payload, V4_ENCRYPTED_PAYLOAD_OVERHEAD_BYTES } from "../v4/crypto"
 import { normalizeV4VaultPath } from "../v4/paths"
 import type { RepositoryKeys } from "./envelope"
-import { ObjectStoreOutcomeUnknownError, type ObjectStore } from "./types"
+import { newestNumber, numberedKey } from "./numbered"
+import { ObjectStoreOutcomeUnknownError, type ObjectGetResult, type ObjectStore } from "./types"
 
 const FORMAT_VERSION = 1
-const HEAD_KEY = "head"
+const HEAD_FOLDER = "heads"
 export const CHUNK_BYTES = 4 * 1024 * 1024
 export const PACK_BYTES = 8 * 1024 * 1024
 export const MAX_DELTAS = 32
@@ -58,6 +59,7 @@ interface Head {
   commitId: string
   base: string | null
   deltas: string[]
+  /** Newest first; `recent[n]` is the commit n generations back. */
   recent: string[]
 }
 
@@ -95,15 +97,15 @@ function assertRecord(record: SnapshotRecord): void {
 }
 
 /**
- * Snapshot store over immutable objects plus one compare-and-swap `head`.
+ * Snapshot store in which no object is ever overwritten.
  *
- * Every pack and index segment has a unique random key and is uploaded before `head` moves, so a
- * reader sees either the old or the new snapshot, never a mix. `head` lists one base segment and a
- * short run of delta segments; a small edit therefore costs one pack, one delta and one head write.
+ * Every pack and index segment has a unique random key and is uploaded before the head that refers
+ * to it, so a reader sees either the old or the new snapshot, never a mix. Generation N lives at a key
+ * derived from N; atomic create-if-absent lets exactly one device publish each generation. A head
+ * lists one base segment and a short run of deltas, so a small edit costs three writes.
  */
 export class SnapshotRepository {
   private head: Head | null = null
-  private headEtag: string | undefined
   private files = new Map<string, SnapshotRecord>()
 
   constructor(private readonly store: ObjectStore, private readonly keys: RepositoryKeys, private readonly concurrency = 6) {}
@@ -111,18 +113,27 @@ export class SnapshotRepository {
   get records(): ReadonlyMap<string, SnapshotRecord> { return this.files }
   get generation(): number { return this.head?.generation ?? 0 }
 
-  /** Returns false when the remote head is unchanged; that costs a single request. */
+  /** Returns false when nothing newer exists; that costs a single request. */
   async refresh(): Promise<boolean> {
-    const result = await this.store.get(HEAD_KEY, this.headEtag ? { ifNoneMatch: this.headEtag } : {})
-    if (result.status === "not-modified") return false
-    if (result.status === "missing") {
-      if (this.head) throw new Error("Remote snapshot head disappeared.")
-      return false
-    }
-    const next = await this.decodeHead(result.bytes)
     const known = this.head
-    if (known && (next.generation < known.generation || (next.generation === known.generation && next.commitId !== known.commitId))) {
-      throw new Error("Remote snapshot head was rolled back.")
+    let result: ObjectGetResult = { status: "missing" }
+    let generation = this.generation + 1
+    if (known) {
+      result = await this.store.get(numberedKey(HEAD_FOLDER, generation))
+      if (result.status === "missing") return false
+    }
+    const newest = await newestNumber(this.store, HEAD_FOLDER)
+    if (!known && newest === 0) return false
+    // A stale listing is harmless: publishing finds the generation taken and refreshes again.
+    if (newest > generation || !known) {
+      generation = newest
+      result = await this.store.get(numberedKey(HEAD_FOLDER, generation))
+    }
+    if (result.status !== "found") throw new Error("Remote snapshot head disappeared.")
+    const next = await this.decodeHead(result.bytes, generation)
+    const distance = known ? next.generation - known.generation : 0
+    if (known && distance < next.recent.length && next.recent[distance] !== known.commitId) {
+      throw new Error("Remote snapshot history diverged from this device.")
     }
     const incremental = known !== null && next.base === known.base
       && known.deltas.every((id, index) => next.deltas[index] === id)
@@ -133,7 +144,6 @@ export class SnapshotRepository {
     for (const segment of segments) applySegment(files, segment)
     this.files = files
     this.head = next
-    this.headEtag = result.etag
     return true
   }
 
@@ -181,7 +191,7 @@ export class SnapshotRepository {
   }
 
   /**
-   * Moves `head` atomically. Independent changes from other devices are rebased without uploading
+   * Publishes the next generation atomically. Independent changes from other devices are rebased without uploading
    * content again; overlapping changes throw SnapshotPathConflictError with nothing published.
    */
   async publish(commit: PreparedCommit): Promise<void> {
@@ -212,20 +222,18 @@ export class SnapshotRepository {
         deltas: compact ? [] : [...(this.head?.deltas ?? []), segment],
         recent: [commit.commitId, ...(this.head?.recent ?? [])].slice(0, MAX_RECENT_COMMITS),
       }
-      const bytes = await encryptV4Payload(this.keys.indexKey, utf8ToBytes(JSON.stringify(next)), this.headContext())
+      const bytes = await encryptV4Payload(this.keys.indexKey, utf8ToBytes(JSON.stringify(next)), this.headContext(next.generation))
       try {
-        const result = await this.store.putIf(HEAD_KEY, bytes, this.headEtag ? { type: "match", etag: this.headEtag } : { type: "absent" })
-        if (result.status === "written") {
+        if (await this.store.create(numberedKey(HEAD_FOLDER, next.generation), bytes) === "created") {
           this.files = files
           this.head = next
-          this.headEtag = result.etag
           return
         }
       } catch (error) {
         if (!(error instanceof ObjectStoreOutcomeUnknownError)) throw error
       }
       // Lost the race, or the response was lost. The authenticated head tells which. Repeating is safe:
-      // a delayed first write needs the old ETag, so it and a later write can never both apply.
+      // a delayed first write and the retry target the same absent key, so only one can apply.
       await this.refresh()
       if (this.head?.recent.includes(commit.commitId)) return
     }
@@ -281,8 +289,8 @@ export class SnapshotRepository {
     return { kind: "part" as const, aad: `object-store:${this.keys.repoId}:${record.version}:${index}` }
   }
 
-  private headContext() {
-    return { kind: "head" as const, aad: `object-store:${this.keys.repoId}` }
+  private headContext(generation: number) {
+    return { kind: "head" as const, aad: `object-store:${this.keys.repoId}:${generation}` }
   }
 
   private segmentContext(id: string) {
@@ -306,13 +314,14 @@ export class SnapshotRepository {
     return segment
   }
 
-  private async decodeHead(bytes: Uint8Array): Promise<Head> {
-    const plaintext = await decryptV4Payload(this.keys.indexKey, bytes, this.headContext())
+  private async decodeHead(bytes: Uint8Array, generation: number): Promise<Head> {
+    const plaintext = await decryptV4Payload(this.keys.indexKey, bytes, this.headContext(generation))
     const head = JSON.parse(new TextDecoder().decode(plaintext)) as Head
     const ids = (value: unknown, maximum: number): boolean => Array.isArray(value) && value.length <= maximum
       && value.every(id => typeof id === "string" && ID.test(id))
-    if (head?.version !== FORMAT_VERSION || !isNonNegativeInteger(head.generation) || !ids([head.commitId], 1)
-      || !(head.base === null || ids([head.base], 1)) || !ids(head.deltas, MAX_DELTAS) || !ids(head.recent, MAX_RECENT_COMMITS)) {
+    if (head?.version !== FORMAT_VERSION || head.generation !== generation || !ids([head.commitId], 1)
+      || !(head.base === null || ids([head.base], 1)) || !ids(head.deltas, MAX_DELTAS) || !ids(head.recent, MAX_RECENT_COMMITS)
+      || head.recent[0] !== head.commitId || head.recent.length !== Math.min(generation, MAX_RECENT_COMMITS)) {
       throw new Error("Invalid snapshot head.")
     }
     return head

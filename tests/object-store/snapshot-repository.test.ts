@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { changeRepositoryPassphrase, createRepositoryKeys, openRepositoryKeys } from "../../src/lib/object-store/envelope"
+import { newestNumber, numberedKey } from "../../src/lib/object-store/numbered"
 import { S3ObjectStore, type HttpTransport } from "../../src/lib/object-store/s3-store"
 import { CHUNK_BYTES, MAX_DELTAS, PACK_BYTES, SnapshotPathConflictError, SnapshotRepository, type SnapshotPut } from "../../src/lib/object-store/snapshot-repository"
 import { fetchTransport, startFakeS3, type FakeS3 } from "./fake-s3"
@@ -97,7 +98,7 @@ test("lost head response is reconciled whether or not the write was applied", ()
   for (const applied of [true, false]) {
     let armed = true
     const device = new SnapshotRepository(storeFor(server, async request => {
-      if (armed && request.method === "PUT" && request.url.endsWith("/head")) {
+      if (armed && request.method === "PUT" && request.url.includes("/heads/")) {
         armed = false
         if (applied) await fetchTransport(request)
         throw new Error("connection reset")
@@ -120,7 +121,7 @@ test("failed upload publishes nothing and leaves the snapshot usable", () => wit
     return fetchTransport(request)
   }), keys)
   await assert.rejects(device.commit({ puts: [text("a.md", "A")] }), /offline/u)
-  assert.equal([...server.objects.keys()].some(key => key.endsWith("/head")), false)
+  assert.equal([...server.objects.keys()].some(key => key.includes("/heads/")), false)
   broken = false
   await device.commit({ puts: [text("a.md", "A")] })
   assert.deepEqual(await readText(device), { "a.md": "A" })
@@ -138,7 +139,7 @@ test("compaction bounds the delta chain for new, caught-up and stale readers", (
   const coldStore = storeFor(server)
   const cold = new SnapshotRepository(coldStore, keys)
   await cold.refresh()
-  assert.ok(coldStore.metrics.requests <= MAX_DELTAS + 2)
+  assert.ok(coldStore.metrics.requests <= MAX_DELTAS + 3)
   const expected = { "keep.md": "keep", "edit.md": `${MAX_DELTAS + 2}` }
   for (const reader of [writer, stale, cold]) assert.deepEqual(await readText(reader), expected)
 }))
@@ -156,12 +157,11 @@ test("files larger than a pack round-trip in bounded objects", () => withServer(
   assert.deepEqual(await readText(repository, ["small.md"]), { "small.md": "small" })
 }))
 
-test("tampering, object swapping and head rollback are rejected", () => withServer(async server => {
+test("tampering, object swapping and forked history are rejected", () => withServer(async server => {
   const store = storeFor(server)
   const keys = await createRepositoryKeys(store, "pass", ITERATIONS)
   const repository = new SnapshotRepository(store, keys)
   await repository.commit({ puts: [text("a.md", "A")] })
-  const oldHead = server.objects.get("repo/head")!
   const [chunk] = repository.records.get("a.md")!.chunks
   await repository.commit({ puts: [text("b.md", "B")] })
   const [other] = repository.records.get("b.md")!.chunks
@@ -170,19 +170,47 @@ test("tampering, object swapping and head rollback are rejected", () => withServ
   await assert.rejects(readText(repository, ["a.md"]))
   server.objects.set(`repo/objects/${chunk!.object}`, original)
   assert.deepEqual(await readText(repository, ["a.md"]), { "a.md": "A" })
-  server.objects.set("repo/head", oldHead)
-  await assert.rejects(repository.refresh(), /rolled back/u)
-  server.objects.delete("repo/head")
-  await assert.rejects(repository.refresh(), /disappeared/u)
+
+  // An old head replayed at a newer generation fails authentication.
+  const head = (generation: number): string => `repo/${numberedKey("heads", generation)}`
+  server.objects.set(head(3), server.objects.get(head(1))!)
+  await assert.rejects(repository.refresh())
+  server.objects.delete(head(3))
+
+  // Deleting a published head lets another device fork; a device that saw the original must notice.
+  const saved = server.objects.get(head(2))!
+  server.objects.delete(head(2))
+  const fork = new SnapshotRepository(storeFor(server), keys)
+  await fork.refresh()
+  await fork.commit({ puts: [text("fork.md", "1")] })
+  await fork.commit({ puts: [text("fork.md", "2")] })
+  await assert.rejects(repository.refresh(), /diverged/u)
+  server.objects.set(head(2), saved)
 }))
 
-test("passphrase change rewrites one object and keeps existing data readable", () => withServer(async server => {
+test("a device many generations behind catches up without walking every head", () => withServer(async server => {
+  const keys = await createRepositoryKeys(storeFor(server), "pass", ITERATIONS)
+  const writer = new SnapshotRepository(storeFor(server), keys)
+  await writer.commit({ puts: [text("a.md", "0")] })
+  const store = storeFor(server)
+  const behind = new SnapshotRepository(store, keys)
+  await behind.refresh()
+  for (let index = 1; index <= 20; index++) await writer.commit({ puts: [text("a.md", `${index}`)] })
+  const before = store.metrics.requests
+  assert.equal(await behind.refresh(), true)
+  assert.equal(store.metrics.requests - before, 3 + 20) // next head + listing + newest head + unseen deltas
+  assert.deepEqual(await readText(behind), { "a.md": "20" })
+}))
+
+test("passphrase change writes one config, removes the old one and keeps existing data readable", () => withServer(async server => {
   const store = storeFor(server)
   const repository = new SnapshotRepository(store, await createRepositoryKeys(store, "old", ITERATIONS))
   await repository.commit({ puts: [text("a.md", "A")] })
   const writes = store.metrics.writes
   await changeRepositoryPassphrase(store, "old", "new", ITERATIONS)
-  assert.equal(store.metrics.writes - writes, 1)
+  assert.equal(store.metrics.writes - writes, 2) // create new + delete old
+  assert.equal((await store.list("config/")).length, 1)
+  assert.equal(await newestNumber(store, "config"), 2)
   await assert.rejects(openRepositoryKeys(store, "old"), /incorrect/u)
   const reopened = new SnapshotRepository(store, await openRepositoryKeys(store, "new"))
   await reopened.refresh()

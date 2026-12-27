@@ -1,4 +1,4 @@
-// node poc/r2-spike/run.mjs [--target=r2] [--latency-ms=100] [--notes=1000] [--media=10]
+// node poc/r2-spike/run.mjs [--target=s3] [--latency-ms=100] [--notes=1000] [--media=10]
 // node poc/r2-spike/run.mjs --build-plugin
 import { build } from "esbuild"
 import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises"

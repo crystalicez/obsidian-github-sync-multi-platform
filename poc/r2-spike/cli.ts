@@ -22,7 +22,7 @@ const sizes = {
   onStep: (name: string) => console.error(`- ${name}`),
 } satisfies Omit<BenchmarkInput, "target">
 
-if (process.argv.includes("--target=r2")) {
+if (process.argv.includes("--target=s3") || process.argv.includes("--target=r2")) {
   process.loadEnvFile(".env.r2-spike")
   const target = {
     endpoint: env("R2_SPIKE_ENDPOINT"), bucket: env("R2_SPIKE_BUCKET"), region: process.env["R2_SPIKE_REGION"] || "auto",
@@ -31,9 +31,9 @@ if (process.argv.includes("--target=r2")) {
   console.log(formatBenchmark(await runBenchmark({ ...sizes, target })))
 } else {
   const latencyMs = option("latency-ms", 0)
-  const server = await startFakeS3({ latencyMs, sameKeyWriteIntervalMs: 1_000 })
+  const server = await startFakeS3({ latencyMs, basePath: "/storage/v1/s3" })
   try {
-    console.log(`Local simulated server, ${latencyMs} ms added per request, unlimited bandwidth. NOT an R2 measurement.\n`)
+    console.log(`Local simulated server, ${latencyMs} ms added per request, unlimited bandwidth. NOT a provider measurement.\n`)
     console.log(formatBenchmark(await runBenchmark({
       ...sizes, target: { endpoint: server.endpoint, bucket: "vault", region: "auto", credentials: { accessKeyId: "test", secretAccessKey: "test" } },
     })))

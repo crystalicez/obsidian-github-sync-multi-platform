@@ -1,9 +1,10 @@
 import { fromBase64, randomBytes, toBase64, toHex, utf8ToBytes } from "../bytes"
 import { decryptV4Payload, deriveV4Keyring, encryptV4Payload } from "../v4/crypto"
 import { assertV4Pbkdf2Iterations, V4_DEFAULT_PBKDF2_ITERATIONS } from "../v4/kdf-policy"
+import { newestNumber, numberedKey } from "./numbered"
 import type { ObjectStore } from "./types"
 
-const CONFIG_KEY = "config.json"
+const CONFIG_FOLDER = "config"
 const CONFIG_VERSION = 1
 
 export interface RepositoryKeys {
@@ -73,31 +74,45 @@ async function subkeys(repoId: string, dataKey: Uint8Array): Promise<RepositoryK
   return { repoId, contentKey: await derive("content"), indexKey: await derive("index") }
 }
 
+async function readConfig(store: ObjectStore): Promise<{ number: number; config: RepositoryConfig }> {
+  // A concurrent passphrase change may delete the listed config, so look once more.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const number = await newestNumber(store, CONFIG_FOLDER)
+    if (number === 0) throw new ObjectRepositoryMissingError()
+    const file = await store.get(numberedKey(CONFIG_FOLDER, number))
+    if (file.status === "found") return { number, config: decodeConfig(file.bytes) }
+  }
+  throw new Error("Object repository config is changing; try again.")
+}
+
 /** Creates the repository exactly once even when two devices initialize together. */
 export async function createRepositoryKeys(store: ObjectStore, passphrase: string, iterations = V4_DEFAULT_PBKDF2_ITERATIONS): Promise<RepositoryKeys> {
+  if (await newestNumber(store, CONFIG_FOLDER) !== 0) throw new Error("Object repository already exists.")
   const repoId = toHex(randomBytes(16))
   const dataKey = randomBytes(32)
-  const result = await store.putIf(CONFIG_KEY, await sealConfig(repoId, dataKey, passphrase, iterations), { type: "absent" })
-  if (result.status !== "written") throw new Error("Object repository already exists.")
+  const result = await store.create(numberedKey(CONFIG_FOLDER, 1), await sealConfig(repoId, dataKey, passphrase, iterations))
+  if (result !== "created") throw new Error("Object repository already exists.")
   return subkeys(repoId, dataKey)
 }
 
 export async function openRepositoryKeys(store: ObjectStore, passphrase: string): Promise<RepositoryKeys> {
-  const file = await store.get(CONFIG_KEY)
-  if (file.status !== "found") throw new ObjectRepositoryMissingError()
-  const config = decodeConfig(file.bytes)
+  const { config } = await readConfig(store)
   return subkeys(config.repoId, await unwrapDataKey(config, passphrase))
 }
 
 /**
- * Rewrites only the small config object. This revokes the old passphrase for future reads of the
- * config; it does NOT protect data if the old config or the data key was already copied.
+ * Replaces only the small config object. The old one is deleted, but this does NOT protect data if
+ * the old config or the data key was already copied.
  */
 export async function changeRepositoryPassphrase(store: ObjectStore, current: string, next: string, iterations = V4_DEFAULT_PBKDF2_ITERATIONS): Promise<void> {
-  const file = await store.get(CONFIG_KEY)
-  if (file.status !== "found") throw new ObjectRepositoryMissingError()
-  const config = decodeConfig(file.bytes)
+  const { number, config } = await readConfig(store)
   const dataKey = await unwrapDataKey(config, current)
-  const result = await store.putIf(CONFIG_KEY, await sealConfig(config.repoId, dataKey, next, iterations), { type: "match", etag: file.etag })
-  if (result.status !== "written") throw new Error("Object repository config changed on another device; try again.")
+  const created = await store.create(numberedKey(CONFIG_FOLDER, number + 1), await sealConfig(config.repoId, dataKey, next, iterations))
+  if (created !== "created" || await newestNumber(store, CONFIG_FOLDER) !== number + 1) {
+    throw new Error("Object repository config changed on another device; try again.")
+  }
+  // Every superseded config still opens with its old passphrase, so failing to remove one is an error.
+  for (const entry of await store.list(`${CONFIG_FOLDER}/`)) {
+    if (entry.key > numberedKey(CONFIG_FOLDER, number + 1)) await store.delete(entry.key)
+  }
 }
