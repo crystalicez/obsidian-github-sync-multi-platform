@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { Notice } from "obsidian"
-import { DATA_PATH, PluginHost, type HostVault } from "../helpers/plugin-host"
+import { Notice, Platform } from "obsidian"
+import { DATA_PATH, PluginHost, SettingsPage, type HostVault } from "../helpers/plugin-host"
 
 const OFF = { syncOnStartup: false, syncOnLocalChange: false }
 const storage = (settings: Record<string, unknown> = {}) => PluginHost.storage("https://s3.example.com", { ...OFF, ...settings })
@@ -56,7 +56,7 @@ test("D1 new settings replace a damaged file only after a copy of it exists", as
     assert.equal(file(host), "{damaged")
 
     Object.assign(host.vault.adapter, { copy })
-    assert.match(await noticesOf(() => host.plugin.saveSettings(next)), /was kept as \.obsidian\/plugins\/.*data\.damaged-\d+\.json/u)
+    assert.match(await noticesOf(() => host.plugin.saveSettings(next)), /was kept as \.obsidian\/plugins\/.*data\.damaged-[0-9a-f]+\.json/u)
     const kept = [...host.vault.data.entries()].filter(([path]) => path.includes(".damaged-"))
     assert.deepEqual(kept.map(([, value]) => value), ["{damaged"])
     assert.equal(host.data.settings["githubOwner"], "o")
@@ -199,5 +199,150 @@ test("D5 credentials from before SecretStorage move there and are remembered for
     failing.failWrites = false
     await failing.restart()
     assert.equal(failing.plugin.settings.githubToken, "legacy-token")
+  })
+})
+
+test("D1 a computer that cannot reach the settings file never takes this for a new installation", async () => {
+  const host = storage({ ignorePathRegex: "^Private/" })
+  const { adapter } = host.vault
+  const { read, exists } = adapter
+  Object.assign(Platform, { isDesktopApp: true })
+  try {
+    await using([host], async () => {
+      await host.start()
+      const good = file(host)
+      // The whole folder is unavailable, so Obsidian reads nothing and also reports that the file does not exist.
+      Object.assign(adapter, { exists: async () => false, read: async () => { throw new Error("EACCES") } })
+      host.unreadable = true
+      assert.match(await noticesOf(() => host.restart()), /saved settings could not be read, so sync is off/u)
+      await assert.rejects(host.plugin.saveSettings({ ...host.plugin.settings, githubOwner: "o", githubRepo: "r" }), /damaged settings file could not be copied first/u)
+      assert.equal(file(host), good)
+
+      Object.assign(adapter, { exists, read })
+      host.unreadable = false
+      assert.equal(await noticesOf(() => host.restart()), "")
+      assert.equal(host.plugin.settings.ignorePathRegex, "^Private/")
+    })
+  } finally { Object.assign(Platform, { isDesktopApp: false }) }
+})
+
+test("D1 saving again and again keeps one copy of the same damaged file", async () => {
+  const host = storage()
+  await using([host], async () => {
+    host.vault.data.set(DATA_PATH, "{damaged")
+    await host.start()
+    host.failWrites = true
+    for (let i = 0; i < 3; i++) await assert.rejects(host.plugin.saveSettings({ ...host.plugin.settings, githubOwner: "o" }), /could not be written/u)
+    assert.equal([...host.vault.data.keys()].filter(path => path.includes(".damaged-")).length, 1)
+  })
+})
+
+test("D5 the access key ID stays with the secret key of the same device", async () => {
+  const a = storage()
+  const b = sharing(a.vault)
+  await using([a, b], async () => {
+    await a.start()
+    await b.start()
+    await b.plugin.saveSettings({ ...b.plugin.settings, s3AccessKeyId: "key-b", s3SecretAccessKey: "secret-b", s3EncryptionPassphrase: "correct horse" })
+    const keys = (host: PluginHost) => [host.plugin.settings.s3AccessKeyId, host.plugin.settings.s3SecretAccessKey]
+    await a.restart()
+    assert.deepEqual(keys(a), ["test", "test"])
+    await a.plugin.saveSettings({ ...a.plugin.settings, s3AccessKeyId: "key-a" })
+    for (const host of [a, b]) await host.restart()
+    assert.deepEqual([keys(a), keys(b)], [["key-a", "test"], ["key-b", "secret-b"]])
+
+    // A record written before it contained the key ID.
+    const { s3AccessKeyId: _, ...older } = JSON.parse(a.localStorage!.get("github-sync-device")!)
+    a.localStorage!.set("github-sync-device", JSON.stringify(older))
+    await a.restart()
+    assert.deepEqual(keys(a), ["key-a", "test"])
+    assert.equal(JSON.parse(a.localStorage!.get("github-sync-device")!).s3AccessKeyId, "key-a")
+  })
+})
+
+test("D5 a second computer keeps its new ID from the first start, before any settings are saved there", async () => {
+  const a = storage()
+  const b = sharing(a.vault)
+  await using([b], async () => {
+    const shared = file(a)
+    await b.start()
+    const { vault } = b.plugin.settings
+    assert.notEqual(vault, "host")
+    assert.match(await noticesOf(() => b.restart()), /credentials are unavailable.*Re-enter them/u)
+    assert.equal(b.plugin.settings.vault, vault)
+    assert.equal(file(a), shared, "starting does not write the shared file")
+  })
+})
+
+test("a device that saves one setting keeps what another device saved meanwhile, such as an ignore rule", async () => {
+  const a = storage()
+  const b = sharing(a.vault)
+  await using([a, b], async () => {
+    await a.start()
+    await b.start()
+    const page = new SettingsPage(a)
+    try {
+      page.enter("Keep old versions (days)", "60")
+      await b.plugin.saveSettings({ ...b.plugin.settings, ignorePathRegex: "^Private/", conflictPolicy: "merge", s3HistoryDays: 90 })
+      await a.plugin.onExternalSettingsChange()
+      assert.equal(page.value("Regex of path to ignore"), "", "settings that are being edited are left alone")
+      await page.save()
+      assert.equal(page.value("Regex of path to ignore"), "^Private/")
+    } finally { page.close() }
+    const { ignorePathRegex, conflictPolicy, s3HistoryDays, vault } = a.plugin.settings
+    assert.deepEqual([ignorePathRegex, conflictPolicy, s3HistoryDays, vault], ["^Private/", "merge", 60, "host"])
+    assert.equal(a.data.settings["ignorePathRegex"], "^Private/")
+
+    // Damaged values are not taken over, and a damaged file is kept as a copy.
+    a.vault.data.set(DATA_PATH, JSON.stringify({ settings: { ...a.data.settings, ignorePathRegex: "(", syncBookmarks: true } }))
+    await a.plugin.saveSettings({ ...a.plugin.settings, s3HistoryDays: 61 })
+    assert.deepEqual([a.data.settings["ignorePathRegex"], a.data.settings["syncBookmarks"], a.data.settings["s3HistoryDays"]], ["^Private/", true, 61])
+    a.vault.data.set(DATA_PATH, "{half")
+    assert.match(await noticesOf(() => a.plugin.saveSettings({ ...a.plugin.settings, s3HistoryDays: 62 })), /was kept as/u)
+    assert.deepEqual([a.data.settings["ignorePathRegex"], a.data.settings["s3HistoryDays"]], ["^Private/", 62])
+  })
+})
+
+test("connections of two devices are never mixed", async () => {
+  const a = storage()
+  const b = sharing(a.vault)
+  await using([a, b], async () => {
+    await a.start()
+    await b.start()
+    await b.plugin.saveSettings({ ...b.plugin.settings, s3Endpoint: "https://other.example.com", s3Bucket: "other", syncBookmarks: true })
+    await a.plugin.saveSettings({ ...a.plugin.settings, s3Prefix: "notes" })
+    const { s3Endpoint, s3Bucket, s3Prefix, syncBookmarks } = a.data.settings
+    assert.deepEqual([s3Endpoint, s3Bucket, s3Prefix, syncBookmarks], ["https://s3.example.com", "vault", "notes", true])
+  })
+})
+
+test("a running device adopts what a sync tool or another window wrote", async () => {
+  const a = storage({ syncOnStartup: true })
+  const b = sharing(a.vault)
+  await using([a, b], async () => {
+    await a.start()
+    await b.start()
+    const page = new SettingsPage(a)
+    try {
+      await b.plugin.saveSettings({ ...b.plugin.settings, ignorePathRegex: "^Private/", scheduledSyncEnabled: true })
+      const { githubClient } = a.plugin
+      const written = file(a)
+      assert.equal(await noticesOf(async () => a.plugin.onExternalSettingsChange()), "")
+      assert.deepEqual([a.plugin.settings.ignorePathRegex, a.plugin.settings.vault, a.plugin.settings.s3SecretAccessKey], ["^Private/", "host", "test"])
+      assert.ok(a.plugin.scheduledSyncTimer)
+      assert.notEqual(a.plugin.githubClient, githubClient)
+      assert.ok(a.plugin.startupSyncTimeout, "the startup sync still runs")
+      assert.equal(page.value("Regex of path to ignore"), "^Private/", "an open page shows it")
+      assert.equal(file(a), written, "adopting does not write, so devices cannot answer each other for ever")
+
+      // An unfinished write is ignored.
+      a.vault.data.set(DATA_PATH, "{half")
+      await a.plugin.onExternalSettingsChange()
+      assert.equal(a.plugin.settings.ignorePathRegex, "^Private/")
+    } finally { page.close() }
+
+    a.vault.data.set(DATA_PATH, JSON.stringify({ settings: { ...b.plugin.settings, storageProvider: "github", githubOwner: "o", githubRepo: "r" } }))
+    assert.match(await noticesOf(async () => a.plugin.onExternalSettingsChange()), /Configure GitHub token in Settings/u)
+    assert.equal(a.plugin.githubClient, undefined)
   })
 })

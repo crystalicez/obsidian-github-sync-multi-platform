@@ -1,6 +1,6 @@
-import { ElementStub, setRequestUrlHandler, TFile, TFolder } from "obsidian"
+import { ElementStub, setRequestUrlHandler, Setting, TFile, TFolder } from "obsidian"
 import FastSync from "../../src/main"
-import { DEFAULT_SETTINGS } from "../../src/setting"
+import { DEFAULT_SETTINGS, type SettingTab } from "../../src/setting"
 import { fetchTransport } from "../object-store/fake-s3"
 import { enc, MemoryVault } from "../object-store/runtime-device"
 
@@ -100,6 +100,8 @@ export class PluginHost {
   localStorage: Map<string, string> | undefined = new Map()
   /** Obsidian only logs a failed write and reports success. */
   failWrites = false
+  /** Obsidian only logs a failed read and returns nothing. */
+  unreadable = false
   offline = false
   requests = 0
   settingTab: unknown
@@ -158,6 +160,7 @@ export class PluginHost {
       },
       // Obsidian returns null for a missing file and undefined for one that it cannot read.
       loadData: async () => {
+        if (this.unreadable) return undefined
         const text = vault.data.get(DATA_PATH)
         if (text === undefined) return null
         try { return JSON.parse(text as string) } catch { return undefined }
@@ -197,4 +200,44 @@ export class PluginHost {
 
   get status(): string { return this.plugin.v4Runtime.progressSnapshot.lifecycle }
   get error(): string { return this.plugin.v4Runtime.progressSnapshot.errorMessage ?? "" }
+}
+
+/** The Settings page as the user sees it: fields and buttons by their names. Call `close` at the end. */
+export class SettingsPage {
+  private readonly fields = new Map<string, { value: unknown; change: (value: never) => unknown }>()
+  private readonly original: PropertyDescriptorMap
+  private readonly tab: SettingTab
+
+  constructor(host: PluginHost) {
+    this.tab = host.plugin.settingTab
+    const { fields } = this
+    this.original = Object.getOwnPropertyDescriptors(Setting.prototype)
+    const names = new WeakMap<object, string>()
+    const { setName } = Setting.prototype
+    const add = function (this: Setting, render: (component: unknown) => void): Setting {
+      const field = { value: undefined as unknown, change: (() => {}) as (value: never) => unknown }
+      const component: Record<string, unknown> = { inputEl: { style: {}, setAttribute() {}, addClass() {} } }
+      for (const name of ["setPlaceholder", "addOption", "setDisabled", "setTooltip"]) component[name] = () => component
+      component["setValue"] = (value: unknown) => { field.value = value; return component }
+      component["onChange"] = (change: (value: never) => unknown) => { field.change = change; return component }
+      render(component)
+      fields.set(names.get(this)!, field)
+      return this
+    }
+    Object.assign(Setting.prototype, {
+      setName(this: Setting, name: string) { names.set(this, name); return setName.call(this, name) },
+      addText: add, addTextArea: add, addToggle: add, addDropdown: add,
+    })
+    this.tab.display()
+  }
+
+  close(): void {
+    this.tab.hide()
+    Object.defineProperties(Setting.prototype, this.original)
+  }
+  value(name: string): unknown { return this.fields.get(name)!.value }
+  enter(name: string, value: unknown): void { this.fields.get(name)!.change(value as never) }
+  async save(): Promise<void> {
+    await (this.tab.containerEl as unknown as ElementStub).findByText("Save changes")!.onclick!()
+  }
 }

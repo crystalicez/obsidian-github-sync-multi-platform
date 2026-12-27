@@ -1,9 +1,15 @@
-import type { App, DataAdapter, Plugin } from "obsidian"
+import { Platform, type App, type DataAdapter, type Plugin } from "obsidian"
+import { sha256Hex, utf8ToBytes } from "./bytes"
 import { readDeviceValue, writeDeviceValue } from "./v4/device-storage"
-import { V4_SECRET_ID_KEYS } from "./v4/secrets"
+import { sanitizeV4SettingsForPersistence, V4_SECRET_ID_KEYS } from "./v4/secrets"
 
 const DEVICE_KEY = "github-sync-device"
-const DEVICE_FIELDS = ["vault", ...V4_SECRET_ID_KEYS] as const
+/** The access key ID is not secret, but it only works with the secret key of the same device. */
+const DEVICE_FIELDS = ["vault", "s3AccessKeyId", ...V4_SECRET_ID_KEYS] as const
+/** A mix of two connections could send notes to a place that nobody chose. */
+const CONNECTION_FIELDS: readonly string[] = [
+  "storageProvider", "s3Endpoint", "s3Bucket", "s3Region", "s3Prefix", "githubOwner", "githubRepo", "githubBranch", "encryptionMode",
+]
 type DeviceSettings = { vault: string } & Partial<Record<typeof DEVICE_FIELDS[number], string>>
 type LocalStorageApp = Pick<App, "loadLocalStorage" | "saveLocalStorage">
 
@@ -33,9 +39,10 @@ async function readOnce(plugin: SettingsFilePlugin): Promise<{ settings: Record<
   const data: unknown = await plugin.loadData()
   if (data === null) return { settings: null }
   if (data === undefined) {
-    // Obsidian returns this for a damaged file and for a failed read, and on some systems for a missing file.
-    const file = settingsFile(plugin)
-    return !file || !await file.adapter.exists(file.path) ? { settings: null } : undefined
+    // Obsidian returns this for a damaged file and for a failed read. Only on phones may the file be missing,
+    // and `exists` also answers no when it cannot look.
+    const file = Platform.isDesktopApp ? undefined : settingsFile(plugin)
+    return file && !await file.adapter.exists(file.path) ? { settings: null } : undefined
   }
   if (!isRecord(data)) return undefined
   // Older versions stored the settings directly at the top level.
@@ -59,9 +66,14 @@ export async function keepUnreadableSettings(plugin: SettingsFilePlugin): Promis
   if (read?.settings) throw new SettingsFileError("Your earlier settings can be read again, so nothing was saved. Restart Obsidian to use them.")
   const file = settingsFile(plugin)
   if (read || !file) return undefined
-  const copy = file.path.replace(/\.json$/u, `.damaged-${Date.now()}.json`)
-  const kept = await file.adapter.copy(file.path, copy).then(() => file.adapter.exists(copy), () => false)
-  if (!kept) throw new SettingsFileError("Nothing was saved, because the damaged settings file could not be copied first. Check the disk, then restart Obsidian.")
+  const { adapter, path } = file
+  // Named by its content, so that saving again does not add another copy.
+  const copy = await (async () => {
+    const name = path.replace(/\.json$/u, `.damaged-${(await sha256Hex(utf8ToBytes(await adapter.read(path)))).slice(0, 12)}.json`)
+    if (!await adapter.exists(name)) await adapter.copy(path, name)
+    return await adapter.exists(name) ? name : undefined
+  })().catch(() => undefined)
+  if (!copy) throw new SettingsFileError("Nothing was saved, because the damaged settings file could not be copied first. Check the disk, then restart Obsidian.")
   return copy
 }
 
@@ -82,15 +94,34 @@ export function saveDeviceSettings(app: LocalStorageApp, settings: object): void
  * A synced or copied vault folder also brings data.json to other computers. Whichever computer saved last,
  * each keeps its own device ID and credentials.
  */
-export function withDeviceSettings<T extends object>(app: LocalStorageApp, saved: T, getSecret: (id: string) => string | null, createDeviceId: () => string): { settings: T; otherDevice: boolean } {
+export function withDeviceSettings<T extends object>(app: LocalStorageApp, saved: T, getSecret: (id: string) => string | null, createDeviceId: () => string): { settings: T; record: object } {
   const file = saved as Record<string, unknown>
   const ids = V4_SECRET_ID_KEYS.flatMap(key => typeof file[key] === "string" && file[key] ? [[key, file[key]] as const] : [])
   const own = deviceSettings(readDeviceValue(app, DEVICE_KEY))
   if (!own) {
-    const otherDevice = ids.length > 0 && ids.every(([, id]) => getSecret(id) === null)
-    return { settings: otherDevice ? { ...saved, vault: createDeviceId() } : saved, otherDevice }
+    if (ids.some(([, id]) => getSecret(id) !== null)) return { settings: saved, record: saved }
+    // Without credentials of its own, this is a new device, or one whose credentials are not stored yet.
+    const vault = ids.length > 0 ? createDeviceId() : file["vault"]
+    return { settings: { ...saved, vault }, record: { vault } }
   }
   // An older version of the plugin on this device may have saved newer credentials.
   const newer = file["vault"] === own.vault ? ids.filter(([, id]) => getSecret(id)) : []
-  return { settings: { ...saved, ...own, ...Object.fromEntries(newer) }, otherDevice: false }
+  const record: Record<string, unknown> = { ...own, ...Object.fromEntries(newer) }
+  const secretKeyId = record["s3SecretAccessKeySecretId"]
+  // Records from before the access key ID belonged to them take the only one there is.
+  if (secretKeyId && (secretKeyId === file["s3SecretAccessKeySecretId"] || own.s3AccessKeyId === undefined)) record["s3AccessKeyId"] = file["s3AccessKeyId"]
+  return { settings: { ...saved, ...record }, record }
+}
+
+/**
+ * Adds what another device or window saved since `known`, the settings as this one last read or wrote
+ * them. A field that was changed here keeps its value from `settings`.
+ */
+export function withOtherChanges<T extends object>(settings: T, known: object, file: object): T {
+  const changedIn = (value: object, key: string) =>
+    JSON.stringify((value as Record<string, unknown>)[key]) !== JSON.stringify((known as Record<string, unknown>)[key])
+  const ownConnection = CONNECTION_FIELDS.some(key => changedIn(settings, key))
+  const others = Object.entries(sanitizeV4SettingsForPersistence(file)).filter(([key]) => changedIn(file, key) && !changedIn(settings, key)
+    && !(DEVICE_FIELDS as readonly string[]).includes(key) && !(ownConnection && CONNECTION_FIELDS.includes(key)))
+  return { ...settings, ...Object.fromEntries(others) }
 }

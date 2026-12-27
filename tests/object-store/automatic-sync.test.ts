@@ -238,6 +238,8 @@ test("a failed sync that moved much data waits 15 minutes before it repeats it",
     objects.delete([...objects.keys()].filter(key => key.includes("/objects/") && !before.has(key) && objects.get(key)!.bytes.byteLength > 1 << 20).at(-3)!)
     host.vault.write("mine.md", "mine")
     await waitForCondition(() => host.status === "failed", "the failure", 20_000)
+    // Transfers that were already running end by themselves.
+    await new Promise(resolve => setTimeout(resolve, 10_000))
     const { requests } = host
     host.goOnline()
     await new Promise(resolve => setTimeout(resolve, 60_000))

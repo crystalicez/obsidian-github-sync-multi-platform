@@ -73,6 +73,7 @@ function setupUi() {
       statusBarStatusEnabled: true,
     }
   }
+  plugin.loadData = async () => null
   plugin.persistData = async () => undefined
   plugin.initGitHubClient = () => undefined
   plugin.addSettingTab = () => undefined
@@ -579,7 +580,8 @@ test("D485 Settings Save synchronously fences pending local debounce and only re
     }
     const saving = ui.plugin.saveSettings({ ...ui.plugin.settings, githubRepo: "new-test-target" })
     assert.equal(phases[0], "paused", "a queued debounce must be fenced before Save's first await")
-    await tick()
+    // The saved file is read first.
+    for (let i = 0; i < 10 && phases.length < 2; i++) await tick()
     assert.deepEqual(phases, ["paused", "persist-start"])
     release()
     await saving

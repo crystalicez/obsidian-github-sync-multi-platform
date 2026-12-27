@@ -3,7 +3,7 @@ import { Plugin, setIcon, Modal, Notice, TFile, TFolder, Platform } from "obsidi
 import { SettingTab, PluginSettings, DEFAULT_SETTINGS } from "./setting";
 import { GitHubClient } from "./lib/github-api";
 import { assertPluginSettingsSavable, hasUnsafeGitHubRouting, repairPluginSettingsOnLoad } from "./lib/plugin-settings-validation";
-import { keepUnreadableSettings, readSavedSettings, saveDeviceSettings, SettingsFileError, withDeviceSettings } from "./lib/settings-storage";
+import { keepUnreadableSettings, readSavedSettings, saveDeviceSettings, SettingsFileError, withDeviceSettings, withOtherChanges } from "./lib/settings-storage";
 import { V4RateLimitCooldownStore } from "./lib/v4/rate-limit-cooldown";
 import { selectV4GitHubSchedulerSleep } from "./lib/v4/desktop-transport-timer";
 import { ObjectStoreRemote } from "./lib/object-store/object-store-remote";
@@ -69,6 +69,8 @@ export default class FastSync extends Plugin {
   /** data.json exists but could not be read. It must not be replaced without a copy. */
   private savedSettingsUnreadable = false
   private repairedSettings: string[] = []
+  /** The settings as last read or written here, to tell later which side changed a field. */
+  private knownSettings: PluginSettings | undefined
   private settingsSaveInProgress = false
   // Monotonic in-memory epoch: even a failed or no-op save can race
   // an in-flight migration preflight. Never reset it on completion.
@@ -412,26 +414,31 @@ export default class FastSync extends Plugin {
 
     // After the workspace layout is ready, run the startup sync once, then enable real-time watch
     this.app.workspace.onLayoutReady(() => {
-      if (this.unloaded) return
-      if (shouldRunStartupSync(this.settings)) {
-        const startupSettings = this.settings
-        const startupSettingsGeneration = this.settingsSaveAttemptGeneration
-        // Delay 1.5 s to let Obsidian finish initialising.
-        this.startupSyncTimeout = window.setTimeout(() => {
-          this.startupSyncTimeout = null
-          if (this.unloaded) return
-          if (this.settingsSaveInProgress || this.settingsSaveAttemptGeneration !== startupSettingsGeneration
-            || this.settings !== startupSettings || !shouldRunStartupSync(this.settings)) {
-            this.enableWatch()
-            return
-          }
-          const runtime = this.v4Runtime
-          if (runtime) this.runSyncFromUi(() => runtime.startupSync())
-        }, 1500)
-      } else {
-        this.enableWatch()
-      }
+      if (!this.unloaded) this.registerStartupSync()
     })
+  }
+
+  private registerStartupSync(): void {
+    if (this.startupSyncTimeout !== null) window.clearTimeout(this.startupSyncTimeout)
+    this.startupSyncTimeout = null
+    if (!shouldRunStartupSync(this.settings)) {
+      this.enableWatch()
+      return
+    }
+    const startupSettings = this.settings
+    const startupSettingsGeneration = this.settingsSaveAttemptGeneration
+    // Delay 1.5 s to let Obsidian finish initialising.
+    this.startupSyncTimeout = window.setTimeout(() => {
+      this.startupSyncTimeout = null
+      if (this.unloaded) return
+      if (this.settingsSaveInProgress || this.settingsSaveAttemptGeneration !== startupSettingsGeneration
+        || this.settings !== startupSettings || !shouldRunStartupSync(this.settings)) {
+        this.enableWatch()
+        return
+      }
+      const runtime = this.v4Runtime
+      if (runtime) this.runSyncFromUi(() => runtime.startupSync())
+    }, 1500)
   }
 
   initGitHubClient() {
@@ -683,7 +690,6 @@ export default class FastSync extends Plugin {
     // Only a genuinely new installation receives a unique local identity.
     // Preserve every existing (including legacy defaultVault) ID to avoid
     // splitting an established device's local index and conflict history.
-    // The generated ID is persisted on the user's first normal Settings Save.
     if (!saved || repaired.includes("vault")) merged.vault = createDeviceId()
     // Preserve malformed legacy GitHub routing only for explicit user repair.
     const unsafeLegacyRouting = hasUnsafeGitHubRouting(merged)
@@ -704,7 +710,8 @@ export default class FastSync extends Plugin {
     try {
       const device = withDeviceSettings(this.app, merged, observedStorage.getSecret, createDeviceId)
       merged = device.settings
-      if (saved && !device.otherDevice) saveDeviceSettings(this.app, merged)
+      // While the file cannot be read, the real device ID is unknown and must not be replaced.
+      if (saved !== undefined) saveDeviceSettings(this.app, device.record)
       if (saved === undefined || unsafeLegacyRouting || repaired.length > 0 || !await this.canMigrateStartupSecrets()) {
         // Fenced startup must not overwrite existing SecretStorage values.
         this.settings = adoptStoragePassphrase(hydrateV4SecretsReadOnly(merged, observedStorage) as PluginSettings)
@@ -725,6 +732,8 @@ export default class FastSync extends Plugin {
         encryptionPassphraseSecretId: merged.encryptionPassphraseSecretId || "" } as PluginSettings
       this.secretsMigrated = false
       this.secretStorageReadUnavailable = true
+    } finally {
+      this.knownSettings = { ...this.settings }
     }
   }
 
@@ -771,41 +780,58 @@ export default class FastSync extends Plugin {
     }
   }
 
+  /** Adds the fields that another device or window saved in the meantime; damaged ones are left out. */
+  private withSettingsFrom(file: Record<string, unknown>, settings: PluginSettings): PluginSettings {
+    const { settings: usable, repaired } = repairPluginSettingsOnLoad({ ...DEFAULT_SETTINGS, ...file }, DEFAULT_SETTINGS)
+    const read = Object.entries(usable).filter(([key]) => key in file && !repaired.includes(key))
+    return withOtherChanges(settings, this.knownSettings ?? this.settings, Object.fromEntries(read))
+  }
+
+  /** Obsidian calls this after data.json was changed by a sync tool or another window. */
+  override async onExternalSettingsChange(): Promise<void> {
+    const previous = this.settings
+    const runtime = this.v4Runtime
+    // Saving merges the change into settings that are being edited.
+    const busy = () => this.unloaded || !runtime || this.v4Runtime !== runtime || this.settings !== previous || this.settingsSaveInProgress
+      || this.savedSettingsUnreadable || this.secretStorageReadUnavailable || this.settingTab.isDirty()
+    if (busy()) return
+    const file = await readSavedSettings(this)
+    if (!file || busy()) return
+    const next = this.withSettingsFrom(file, previous)
+    if (JSON.stringify(next) === JSON.stringify(previous)) return
+    this.settingsSaveAttemptGeneration++
+    this.settingsSaveInProgress = true
+    try {
+      assertPluginSettingsSavable(next)
+      await runtime.assertReencryptionSettingsSaveAllowed(next)
+    } catch {
+      return
+    } finally {
+      this.settingsSaveInProgress = false
+    }
+    if (busy()) return
+    runtime.settingsSaveStarted()
+    this.useSettings(next)
+    runtime.settingsSaveFinished(true)
+    this.updateStatusBar()
+    if (this.startupSyncTimeout !== null) this.registerStartupSync()
+    if (this.settingTab.tempSettings) {
+      this.settingTab.hide()
+      this.settingTab.display()
+    }
+    // The other device may use a connection whose credentials were never entered here.
+    if (hasGitHubSyncConfig(previous)) this.requireConfiguredGitHubForUi()
+  }
+
   async saveSettings(nextSettings: PluginSettings = this.settings) {
     // Never publish a draft to running syncs or overwrite active credentials
     // before its persisted settings record has committed.
     assertPluginSettingsSavable(nextSettings)
     if (this.secretStorageReadUnavailable) throw new Error("GitHub Sync: SecretStorage unavailable. Restart Obsidian after restoring secure storage before saving Settings.")
     if (this.settingsSaveInProgress) throw new Error("GitHub Sync: Settings save already in progress.")
+    const draft = { ...nextSettings }
     const previous = this.settings
     const settingsRuntime = this.v4Runtime
-    const assertReencryptionSafe = async (): Promise<void> => {
-      if (this.v4Runtime !== settingsRuntime) {
-        throw new Error("Re-encryption Settings runtime changed; Manual Recovery required.")
-      }
-      await settingsRuntime?.assertReencryptionSettingsSaveAllowed?.(prepared)
-    }
-    const prepared = { ...nextSettings }
-    if (!prepared.githubTokenSecretId || prepared.githubToken !== previous.githubToken) {
-      prepared.githubTokenSecretId = this.createSecretId("github-token")
-    }
-    if (!prepared.encryptionPassphraseSecretId || prepared.encryptionPassphrase !== previous.encryptionPassphrase) {
-      prepared.encryptionPassphraseSecretId = this.createSecretId("encryption-passphrase")
-    }
-    for (const [key, idKey] of V4_STORAGE_SECRETS) {
-      // Only here has a missing ID a meaning (`adoptStoragePassphrase`); other settings stay as they are.
-      if (prepared.storageProvider === "s3") prepared[idKey] ??= ""
-      if ((prepared[key] ?? "") !== (previous[key] ?? "") || (prepared[key] && !prepared[idKey])) {
-        prepared[idKey] = prepared[key] ? this.createSecretId(key === "s3SecretAccessKey" ? "storage-secret" : "storage-passphrase") : ""
-      }
-    }
-    assertPluginSettingsSavable(prepared)
-    const newStorageIds = Object.fromEntries(V4_STORAGE_SECRETS
-      .map(([, idKey]) => [idKey, prepared[idKey] !== previous[idKey] ? prepared[idKey] ?? "" : ""] as const))
-    const newTokenId = prepared.githubTokenSecretId !== previous.githubTokenSecretId
-      ? prepared.githubTokenSecretId : ""
-    const newPassphraseId = prepared.encryptionPassphraseSecretId !== previous.encryptionPassphraseSecretId
-      ? prepared.encryptionPassphraseSecretId : ""
     const storage = this.app.secretStorage
     this.settingsSaveAttemptGeneration++
     this.settingsSaveInProgress = true
@@ -813,9 +839,37 @@ export default class FastSync extends Plugin {
     try {
       // Pause old-target local debounces before the first awaited Settings write.
       settingsRuntime?.settingsSaveStarted?.()
+      const file = this.savedSettingsUnreadable ? undefined : await readSavedSettings(this)
+      const prepared = file ? this.withSettingsFrom(file, draft) : draft
+      if (!prepared.githubTokenSecretId || prepared.githubToken !== previous.githubToken) {
+        prepared.githubTokenSecretId = this.createSecretId("github-token")
+      }
+      if (!prepared.encryptionPassphraseSecretId || prepared.encryptionPassphrase !== previous.encryptionPassphrase) {
+        prepared.encryptionPassphraseSecretId = this.createSecretId("encryption-passphrase")
+      }
+      for (const [key, idKey] of V4_STORAGE_SECRETS) {
+        // Only here has a missing ID a meaning (`adoptStoragePassphrase`); other settings stay as they are.
+        if (prepared.storageProvider === "s3") prepared[idKey] ??= ""
+        if ((prepared[key] ?? "") !== (previous[key] ?? "") || (prepared[key] && !prepared[idKey])) {
+          prepared[idKey] = prepared[key] ? this.createSecretId(key === "s3SecretAccessKey" ? "storage-secret" : "storage-passphrase") : ""
+        }
+      }
+      assertPluginSettingsSavable(prepared)
+      const newStorageIds = Object.fromEntries(V4_STORAGE_SECRETS
+        .map(([, idKey]) => [idKey, prepared[idKey] !== previous[idKey] ? prepared[idKey] ?? "" : ""] as const))
+      const newTokenId = prepared.githubTokenSecretId !== previous.githubTokenSecretId
+        ? prepared.githubTokenSecretId : ""
+      const newPassphraseId = prepared.encryptionPassphraseSecretId !== previous.encryptionPassphraseSecretId
+        ? prepared.encryptionPassphraseSecretId : ""
+      const assertReencryptionSafe = async (): Promise<void> => {
+        if (this.v4Runtime !== settingsRuntime) {
+          throw new Error("Re-encryption Settings runtime changed; Manual Recovery required.")
+        }
+        await settingsRuntime?.assertReencryptionSettingsSaveAllowed?.(prepared)
+      }
       // Preserve the original key and pinned Settings during Manual Recovery.
       await assertReencryptionSafe()
-      const damagedCopy = this.savedSettingsUnreadable ? await keepUnreadableSettings(this) : undefined
+      const damagedCopy = file === undefined ? await keepUnreadableSettings(this) : undefined
       // Allocate immutable IDs for replacements so failed writes cannot
       // corrupt credentials still referenced by the durable previous record.
       try {
@@ -844,21 +898,10 @@ export default class FastSync extends Plugin {
       // The fence may have appeared during an ambiguous disk write.
       // Never publish changed Settings or clear the old secret in that case.
       await assertReencryptionSafe()
-      this.settings = prepared
       saveCommitted = true
       this.savedSettingsUnreadable = false
       if (damagedCopy) new Notice(`GitHub Sync: The settings file that could not be read was kept as ${damagedCopy}.`, 12000)
-      // In-progress sessions pin their original settings and GitHub client.
-      // The next session must not reuse a derived key after credential changes.
-      this.v4Runtime?.credentialsChanged()
-      if (!this.unloaded) {
-        this.initGitHubClient()
-        this.registerScheduledSync()
-        this.updateRibbonIcon(hasGitHubSyncConfig(prepared))
-        for (const leaf of this.app.workspace?.getLeavesOfType?.(V4_SYNC_CENTER_VIEW) ?? []) {
-          if (leaf.view instanceof V4SyncCenterView) leaf.view.onSettingsSaved()
-        }
-      }
+      this.useSettings(prepared)
       // Scrub old credentials only after the new record is durable.
       for (const [oldId, newId] of [
         [previous.githubTokenSecretId, newTokenId],
@@ -882,6 +925,21 @@ export default class FastSync extends Plugin {
       this.settingsSaveInProgress = false
       // An ambiguous Save failure cannot rearm unattended GitHub writes.
       settingsRuntime?.settingsSaveFinished?.(saveCommitted)
+    }
+  }
+
+  private useSettings(settings: PluginSettings): void {
+    this.settings = settings
+    this.knownSettings = { ...settings }
+    // In-progress sessions pin their original settings and GitHub client.
+    // The next session must not reuse a derived key after credential changes.
+    this.v4Runtime?.credentialsChanged()
+    if (this.unloaded) return
+    this.initGitHubClient()
+    this.registerScheduledSync()
+    this.updateRibbonIcon(hasGitHubSyncConfig(settings))
+    for (const leaf of this.app.workspace?.getLeavesOfType?.(V4_SYNC_CENTER_VIEW) ?? []) {
+      if (leaf.view instanceof V4SyncCenterView) leaf.view.onSettingsSaved()
     }
   }
 
