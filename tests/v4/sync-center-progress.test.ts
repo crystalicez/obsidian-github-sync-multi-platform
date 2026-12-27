@@ -853,12 +853,12 @@ test("D450 incomplete first-use connection shows setup guidance without GitHub r
   const view = new V4SyncCenterView(new WorkspaceLeaf(plugin.app), plugin as never);
   try {
     await view.onOpen();
-    assert.match(view.contentEl.flattenText(), /GitHub Sync is not configured.*Settings.*Encrypted GitHub Sync \(Multi-Platform\).*token.*Save changes/su);
+    assert.match(view.contentEl.flattenText(), /Sync is not configured.*Settings.*Encrypted GitHub Sync \(Multi-Platform\).*token.*Save changes/su);
     assert.equal(historyRequests, 0, "unconfigured Commit history must not contact GitHub");
     assert.equal(fileLookups, 0);
 
     view.contentEl.findByText("Current file")?.onclick?.();
-    await waitForCondition(() => view.contentEl.flattenText().includes("GitHub Sync is not configured"),
+    await waitForCondition(() => view.contentEl.flattenText().includes("Sync is not configured"),
       "Current file setup guidance");
     assert.equal(historyRequests, 0);
     assert.equal(fileLookups, 0, "unconfigured Current file history must not load a remote index");
@@ -902,14 +902,14 @@ test("D480 History identifies the actual missing saved field in Commit and Curre
     try {
       await view.onOpen();
       const commitMessage = view.contentEl.flattenText();
-      assert.match(commitMessage, /GitHub Sync is not configured/u);
+      assert.match(commitMessage, /Sync is not configured/u);
       assert.ok(commitMessage.includes(scenario.field),
         `Commit History must identify the missing ${scenario.field}`);
       assert.doesNotMatch(commitMessage, /secret-never-show-in-history-guidance/u);
       assert.equal(historyReads, 0, "missing configuration must never read remote history");
 
       view.contentEl.findByText("Current file")?.onclick?.();
-      await waitForCondition(() => view.contentEl.flattenText().includes("GitHub Sync is not configured"),
+      await waitForCondition(() => view.contentEl.flattenText().includes("Sync is not configured"),
         "Current file missing-field guidance");
       const fileMessage = view.contentEl.flattenText();
       assert.ok(fileMessage.includes(scenario.field),
@@ -942,7 +942,7 @@ test("D450 encrypted history without a saved passphrase shows setup guidance off
   const view = new V4SyncCenterView(new WorkspaceLeaf(plugin.app), plugin as never);
   try {
     await view.onOpen();
-    assert.match(view.contentEl.flattenText(), /GitHub Sync is not configured.*passphrase.*Save changes/su);
+    assert.match(view.contentEl.flattenText(), /Sync is not configured.*passphrase.*Save changes/su);
     assert.equal(historyRequests, 0);
   } finally {
     await view.onClose();

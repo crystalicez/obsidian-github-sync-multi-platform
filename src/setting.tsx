@@ -244,14 +244,14 @@ export class SettingTab extends PluginSettingTab {
   private async copyPassphrase(): Promise<void> {
     const passphrase = this.tempSettings?.s3EncryptionPassphrase
     if (!passphrase) {
-      new Notice("GitHub Sync: Enter or generate a passphrase first.")
+      new Notice("Sync: Enter or generate a passphrase first.")
       return
     }
     try {
       await navigator.clipboard.writeText(passphrase)
-      new Notice("GitHub Sync: Passphrase copied. Store it in a password manager.")
+      new Notice("Sync: Passphrase copied. Store it in a password manager.")
     } catch {
-      new Notice("GitHub Sync: The passphrase could not be copied. Select Show and write it down.")
+      new Notice("Sync: The passphrase could not be copied. Select Show and write it down.")
     }
   }
 
@@ -465,7 +465,7 @@ export class SettingTab extends PluginSettingTab {
   private runSavedSettingsManualAction(action: () => void): void {
     if (!this.tempSettings) return
     if (this.settingsSavePending || this.isDirty()) {
-      new Notice("GitHub Sync: Save or discard pending settings changes before syncing.")
+      new Notice("Sync: Save or discard pending settings changes before syncing.")
       return
     }
     action()
@@ -495,7 +495,7 @@ export class SettingTab extends PluginSettingTab {
         saveBtn.disabled = this.settingsSavePending
         discardBtn.disabled = this.settingsSavePending
         const reason = await saving
-        new Notice(`GitHub Sync: ${reason ?? "Settings saved"}`, reason ? 10_000 : undefined)
+        new Notice(`Sync: ${reason ?? "Settings saved"}`, reason ? 10_000 : undefined)
       }
 
       const discardBtn = btnContainer.createEl("button", { text: "Discard", cls: "mod-warning" })
@@ -532,7 +532,7 @@ export class SettingTab extends PluginSettingTab {
       saved = true
       this.plugin.updateStatusBar()
       if (this.generatedPassphrase && nextSettings.s3EncryptionPassphrase === this.generatedPassphrase) {
-        new Notice("GitHub Sync: Store your new encryption passphrase now if you have not done so. You need it on every other device. Show and Copy are next to it in Settings.", 15_000)
+        new Notice("Sync: Store your new encryption passphrase now if you have not done so. You need it on every other device. Show and Copy are next to it in Settings.", 15_000)
       }
       // Preserve edits made while an asynchronous save was in progress.
       if (this.tempSettings === draft && JSON.stringify(draft) === draftSnapshot) this.tempSettings = null

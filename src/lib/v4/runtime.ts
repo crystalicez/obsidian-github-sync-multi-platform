@@ -3219,8 +3219,8 @@ export class V4PluginRuntime {
         || error instanceof V4ManualRecoveryRequiredError || error instanceof V4PublishedLocalApplyError))) {
         this.progressStore.finish("stopped")
         if (!this.disposed) new Notice(maybeStored
-          ? `GitHub Sync: Sync stopped. Your files are safe. Some changes may already be stored in ${remoteName(settings)}. Select Sync now to finish.`
-          : "GitHub Sync: Sync stopped. Your files are safe. Automatic sync waits until you select Sync now.")
+          ? `Sync stopped. Your files are safe. Some changes may already be stored in ${remoteName(settings)}. Select Sync now to finish.`
+          : "Sync stopped. Your files are safe. Automatic sync waits until you select Sync now.")
         return { changedFiles: 0, cancelled: true }
       }
       // Third-party adapters can reject with null, a string, or an arbitrary

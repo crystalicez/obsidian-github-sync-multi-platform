@@ -751,7 +751,7 @@ export class V4SyncCenterView extends ItemView {
     container.empty()
     container.createEl("p", {
       // Use fixed policy field labels only. Never display credentials or unsaved drafts.
-      text: `GitHub Sync is not configured. Open Obsidian Settings → Encrypted GitHub Sync (Multi-Platform), correct ${missing.join(", ")}, then Save changes. Sync Center will check the saved ${objectStorage ? "storage" : "branch"}.`,
+      text: `Sync is not configured. Open Obsidian Settings → Encrypted GitHub Sync (Multi-Platform), correct ${missing.join(", ")}, then Save changes. Sync Center will check the saved ${objectStorage ? "storage" : "branch"}.`,
       cls: "github-sync-center__muted",
     })
     return true

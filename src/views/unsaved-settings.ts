@@ -17,7 +17,7 @@ export class UnsavedSettingsModal extends Modal {
   override onOpen(): void {
     const { contentEl } = this
     this.titleEl.setText("Save your sync settings?")
-    contentEl.createEl("p", { text: "You left the settings of GitHub Sync without saving your changes. Until you save them, sync works with the previous settings." })
+    contentEl.createEl("p", { text: "You left the sync settings without saving your changes. Until you save them, sync works with the previous settings." })
     const problem = contentEl.createEl("p", { cls: "github-sync-settings-check is-problem", attr: { role: "alert" } })
     const buttons = contentEl.createDiv({ cls: "modal-button-container" })
     const button = (text: string, cls: string | undefined, act: () => void): HTMLButtonElement => {
@@ -41,7 +41,7 @@ export class UnsavedSettingsModal extends Modal {
 
   override onClose(): void {
     this.actions.closed()
-    if (!this.decided) new Notice("GitHub Sync: Your settings changes are not saved yet. Open Settings to save or discard them.", 10_000)
+    if (!this.decided) new Notice("Sync: Your settings changes are not saved yet. Open Settings to save or discard them.", 10_000)
   }
 
   /** Closes without a reminder: the question was answered or Settings is open again. */
