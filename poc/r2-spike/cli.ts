@@ -1,4 +1,5 @@
 import { fetchTransport, startFakeS3 } from "../../tests/object-store/fake-s3"
+import type { HttpTransport } from "../../src/lib/object-store/s3-store"
 import { formatBenchmark, runBenchmark, type BenchmarkInput } from "./benchmark"
 
 function option(name: string, fallback: number): number {
@@ -15,8 +16,14 @@ function env(name: string): string {
   return value
 }
 
+/** Node reports only "fetch failed"; the system code (ENOTFOUND, ECONNREFUSED) is what helps. */
+const transport: HttpTransport = request => fetchTransport(request).catch((error: unknown) => {
+  const code = ((error as { cause?: { code?: unknown } } | null)?.cause)?.code
+  throw new Error(`Cannot reach the storage service${typeof code === "string" ? ` (${code})` : ""}.`)
+})
+
 const sizes = {
-  transport: fetchTransport,
+  transport,
   notes: option("notes", 1_000), noteBytes: option("note-bytes", 2_048),
   media: option("media", 10), mediaBytes: option("media-bytes", 2 * 1_024 * 1_024),
   onStep: (name: string) => console.error(`- ${name}`),

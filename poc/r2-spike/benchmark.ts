@@ -61,8 +61,10 @@ export async function runBenchmark(input: BenchmarkInput): Promise<BenchmarkStep
   const synthetic = (path: string, size: number): SnapshotPut => ({ path, size, mtime: Date.now(), read: async () => randomContent(size) })
   const expect = (condition: boolean, message: string): void => { if (!condition) throw new Error(`Benchmark check failed: ${message}`) }
 
+  const message = (error: unknown): string => error instanceof Error ? error.message : "unknown error"
   const storeA = device()
   const cleaner = device()
+  let failure: { error: unknown } | undefined
   try {
     await measure("Provider safety check", storeA, () => assertAtomicCreate(storeA))
     const keys = await measure("Create repository", storeA, () => createRepositoryKeys(storeA, passphrase))
@@ -95,16 +97,21 @@ export async function runBenchmark(input: BenchmarkInput): Promise<BenchmarkStep
         await b.readFiles(media.map(item => item.path), () => undefined)
       })
     }
-  } finally {
+  } catch (error) {
+    failure = { error }
+  }
+  try {
     await measure("Clean up test objects", cleaner, async () => {
       const entries = await cleaner.list("")
       await boundedMap(entries, 6, entry => cleaner.delete(entry.key))
       expect((await cleaner.list("")).length === 0, "cleanup")
-    }).catch((error: unknown) => {
-      // The prefix is random and not secret; the owner needs it to remove leftovers.
-      throw new Error(`Cleanup incomplete below ${prefix}: ${error instanceof Error ? error.message : "unknown error"}`)
     })
+  } catch (error) {
+    // The prefix is random and not secret; the owner needs it to remove any leftovers.
+    const cleanup = `could not confirm cleanup below ${prefix}: ${message(error)}`
+    throw new Error(failure ? `${message(failure.error)} (also ${cleanup})` : `Benchmark ${cleanup}`)
   }
+  if (failure) throw failure.error
   return steps
 }
 
