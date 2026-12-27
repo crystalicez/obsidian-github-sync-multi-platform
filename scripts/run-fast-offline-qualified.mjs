@@ -91,6 +91,11 @@ if (dryRun) {
         cwd: root, env, encoding: "utf8", timeout: 900_000, maxBuffer: 16 * 1024 * 1024,
       }));
     if (result.error || result.status !== 0) {
+      // The child has no credentials, and without its output a rare failure cannot be explained.
+      const output = result.stdout ?? "";
+      const failures = output.lastIndexOf("failing tests:");
+      console.error([`exit=${result.status} signal=${result.signal} error=${result.error?.message ?? "none"}`,
+        failures < 0 ? output.slice(-2_000) : output.slice(failures, failures + 8_000), (result.stderr ?? "").slice(-2_000)].join("\n"));
       throw new Error(`Offline Fast ${task.label} failed (no suite qualification).`);
     }
     const receipt = createOfflineFastTaskReceipt({
