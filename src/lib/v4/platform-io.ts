@@ -114,8 +114,9 @@ async function desktopPath() {
 }
 
 async function ensureDesktopParent(fullPath: string): Promise<void> {
-  const [fs, path] = await Promise.all([desktopFs(), desktopPath()])
-  await fs.mkdir(path.dirname(fullPath), { recursive: true })
+  const [fs, fsSync, path] = await Promise.all([desktopFs(), desktopFsSync(), desktopPath()])
+  const folder = path.dirname(fullPath)
+  if (!fsSync.statSync(folder, { throwIfNoEntry: false })?.isDirectory()) await fs.mkdir(folder, { recursive: true })
 }
 
 function desktopBoundedSource(fullPath: string, expectedSize: number, assertSafe?: () => Promise<void>): V4ContentSource {
@@ -178,13 +179,15 @@ export function createV4PlatformIo(options: V4PlatformIoOptions): V4PlatformIo {
   // are not trusted to resolve to user-owned vault content.
   // Checked in one synchronous pass: in Obsidian's window every awaited file call costs milliseconds, which
   // made these checks the slowest part of receiving a file, and yielding would let a path change in between.
-  const assertDesktopPathsSafe = async (logicals: readonly string[], mustExist = false): Promise<void> => {
-    if (!options.desktopRootPath) return // compatibility for isolated platform-IO tests
-    const [fsSync, pathModule] = await Promise.all([desktopFsSync(), desktopPath()])
-    const root = pathModule.resolve(options.desktopRootPath)
+  const assertPathsSafeSync = (
+    logicals: readonly string[], mustExist: boolean,
+    fsSync: typeof import("node:fs"), pathModule: typeof import("node:path"),
+  ): void => {
+    const root = pathModule.resolve(options.desktopRootPath!)
     const outside = (relative: string): boolean =>
       relative === ".." || relative.startsWith(".." + pathModule.sep) || pathModule.isAbsolute(relative)
     let realRoot: string | undefined
+    // Paths checked together share folders; nothing can change between them in one synchronous pass.
     const safeDirectories = new Set<string>()
     for (const logical of logicals) {
       const relative = pathModule.relative(root, pathModule.resolve(full(logical)))
@@ -195,9 +198,11 @@ export function createV4PlatformIo(options: V4PlatformIoOptions): V4PlatformIo {
         if (!fsSync.statSync(realRoot).isDirectory()) throw new V4ManualRecoveryRequiredError(logical, "vault root is not a directory")
       }
       let current = root
+      let deepest: string | undefined
+      const directories: string[] = []
       const segments = relative.split(pathModule.sep)
       for (const [index, segment] of segments.entries()) {
-        current = pathModule.join(current, segment)
+        current = current.endsWith(pathModule.sep) ? current + segment : current + pathModule.sep + segment
         if (index < segments.length - 1 && safeDirectories.has(current)) continue
         const info = fsSync.lstatSync(current, { throwIfNoEntry: false })
         if (!info) {
@@ -208,45 +213,32 @@ export function createV4PlatformIo(options: V4PlatformIoOptions): V4PlatformIo {
         if (index < segments.length - 1 && !info.isDirectory()) {
           throw new V4ManualRecoveryRequiredError(logical, "non-directory path component")
         }
-        if (outside(pathModule.relative(realRoot, fsSync.realpathSync.native(current)))) {
-          throw new V4ManualRecoveryRequiredError(logical, "path resolves outside the vault")
-        }
-        if (info.isDirectory()) safeDirectories.add(current)
+        deepest = current
+        if (info.isDirectory()) directories.push(current)
       }
+      // No component is a link, so resolving the last one covers the folders above it.
+      if (deepest !== undefined && outside(pathModule.relative(realRoot, fsSync.realpathSync.native(deepest)))) {
+        throw new V4ManualRecoveryRequiredError(logical, "path resolves outside the vault")
+      }
+      for (const directory of directories) safeDirectories.add(directory)
     }
   }
-  const assertDesktopPathSafe = (logical: string, mustExist = false): Promise<void> => assertDesktopPathsSafe([logical], mustExist)
+  const assertDesktopPathSafe = async (logical: string, mustExist = false): Promise<void> => {
+    if (!options.desktopRootPath) return // compatibility for isolated platform-IO tests
+    const [fsSync, pathModule] = await Promise.all([desktopFsSync(), desktopPath()])
+    assertPathsSafeSync([logical], mustExist, fsSync, pathModule)
+  }
+  const recoveryPaths = (stagePath: string, targetPath: string): string[] =>
+    [stagePath, stagePath + ".target-backup", stagePath + ".replacement-residue", targetPath]
   const assertRecoveryPaths = async (stagePath: string, targetPath: string): Promise<void> => {
     if (!desktopReady || !options.desktopRootPath) throw new V4ManualRecoveryRequiredError(targetPath, "vault root is not verifiable")
-    await assertDesktopPathsSafe([stagePath, stagePath + ".target-backup", stagePath + ".replacement-residue", targetPath])
+    const [fsSync, pathModule] = await Promise.all([desktopFsSync(), desktopPath()])
+    assertPathsSafeSync(recoveryPaths(stagePath, targetPath), false, fsSync, pathModule)
   }
   const assertRecoveryPathsSync = (
     stagePath: string, targetPath: string,
     fsSync: typeof import("node:fs"), pathModule: typeof import("node:path"),
-  ): void => {
-    const root = pathModule.resolve(options.desktopRootPath!)
-    for (const logical of [stagePath, stagePath + ".target-backup", stagePath + ".replacement-residue", targetPath]) {
-      const relative = pathModule.relative(root, pathModule.resolve(full(logical)))
-      if (!relative || relative === ".." || relative.startsWith(".." + pathModule.sep) || pathModule.isAbsolute(relative)) {
-        throw new V4ManualRecoveryRequiredError(logical, "path leaves the configured vault")
-      }
-      let current = root
-      const segments = relative.split(pathModule.sep)
-      for (const [index, segment] of segments.entries()) {
-        current = pathModule.join(current, segment)
-        try {
-          const info = fsSync.lstatSync(current)
-          if (info.isSymbolicLink()) throw new V4ManualRecoveryRequiredError(logical, "late symlink or junction path change")
-          if (index < segments.length - 1 && !info.isDirectory()) {
-            throw new V4ManualRecoveryRequiredError(logical, "non-directory path component")
-          }
-        } catch (error) {
-          if ((error as { code?: string }).code === "ENOENT") break
-          throw error
-        }
-      }
-    }
-  }
+  ): void => assertPathsSafeSync(recoveryPaths(stagePath, targetPath), false, fsSync, pathModule)
   const hashFile = async (file: string, size: number): Promise<string | null> => {
     const before = await statOrNull(file)
     if (!before || before.size !== size || !before.isFile()) return null
@@ -327,8 +319,9 @@ export function createV4PlatformIo(options: V4PlatformIoOptions): V4PlatformIo {
     async removeStage(path) {
       if (desktopReady) {
         await assertDesktopPathSafe(path)
-        const fs = await desktopFs()
-        await fs.rm(full(path), { force: true })
+        const [fs, fsSync] = await Promise.all([desktopFs(), desktopFsSync()])
+        // A committed stage was already moved into place.
+        if (fsSync.lstatSync(full(path), { throwIfNoEntry: false })) await fs.rm(full(path), { force: true })
         return
       }
       if (!options.adapter?.remove) throw new V4BoundedIoUnavailableError("stage-cleanup", path)
@@ -418,8 +411,9 @@ export function createV4PlatformIo(options: V4PlatformIoOptions): V4PlatformIo {
       await assertRecoveryPaths(stagePath, targetPath)
       const [fsSync, pathModule] = await Promise.all([desktopFsSync(), desktopPath()])
       const backup = full(stagePath) + ".target-backup"
-      if (!(await statOrNull(backup))) {
-        if (await statOrNull(full(stagePath) + ".replacement-residue")) {
+      const exists = (file: string): boolean => !!fsSync.lstatSync(file, { throwIfNoEntry: false })
+      if (!exists(backup)) {
+        if (exists(full(stagePath) + ".replacement-residue")) {
           throw new V4ManualRecoveryRequiredError(targetPath, "rollback residue exists without its original backup")
         }
         return
@@ -448,7 +442,6 @@ export function createV4PlatformIo(options: V4PlatformIoOptions): V4PlatformIo {
       const target = full(targetPath)
       const backup = `${stage}.target-backup`
       await ensureDesktopParent(target)
-      if (options.desktopRootPath) await assertRecoveryPaths(stagePath, targetPath)
       const statOrNull = async (path: string) => { try { return await fs.stat(path) } catch (error) { if ((error as { code?: string }).code === "ENOENT") return null; throw error } }
       const targetBefore = await statOrNull(target)
       const expected = commitOptions.expectedTarget
@@ -471,20 +464,23 @@ export function createV4PlatformIo(options: V4PlatformIoOptions): V4PlatformIo {
       }
       // A surviving backup belongs to an unresolved transaction.
       // Never silently discard it at the start of the next commit.
-      if (await statOrNull(backup) || await statOrNull(stage + ".replacement-residue")) {
+      if (fsSync.lstatSync(backup, { throwIfNoEntry: false }) || fsSync.lstatSync(stage + ".replacement-residue", { throwIfNoEntry: false })) {
         throw new V4ManualRecoveryRequiredError(targetPath, "unresolved staged backup or rollback residue exists")
       }
       let backedUp = false
       let stageMoved = false
       try {
-        if (options.desktopRootPath) await assertRecoveryPaths(stagePath, targetPath)
         commitOptions.assertNoOpenEditor?.()
-        if (options.desktopRootPath) assertRecoveryPathsSync(stagePath, targetPath, fsSync, pathModule)
-        if (targetBefore) { fsSync.renameSync(target, backup); backedUp = true }
+        if (targetBefore) {
+          if (options.desktopRootPath) assertRecoveryPathsSync(stagePath, targetPath, fsSync, pathModule)
+          fsSync.renameSync(target, backup); backedUp = true
+        }
         // Recheck without yielding between the two synchronous renames.
         // If the guard vetoes, restore the verified original backup.
         commitOptions.assertNoOpenEditor?.()
         if (options.desktopRootPath) assertRecoveryPathsSync(stagePath, targetPath, fsSync, pathModule)
+        // A rename replaces silently, and a note may have been created here since the check above.
+        if (fsSync.lstatSync(target, { throwIfNoEntry: false })) throw new Error(`V4 local target changed before staged commit: ${targetPath}`)
         fsSync.renameSync(stage, target); stageMoved = true
         const after = await fs.stat(target)
         if (after.size !== commitOptions.expectedStageSize) throw new Error(`V4 committed target size mismatch: ${targetPath}`)

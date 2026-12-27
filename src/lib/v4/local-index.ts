@@ -1,3 +1,4 @@
+import { boundedMap } from "./bounded-map";
 import { sha256Hex, utf8ToBytes } from "../bytes";
 import { expectedV4PathLayout, V4_FORMAT_VERSION, type V4ObjectStorage, type V4PathLayout, type V4StorageMode } from "./protocol-types";
 import { bucketForV4PathId } from "./paths";
@@ -178,8 +179,6 @@ async function saveV4LocalIndexShard(adapter: V4LocalIndexAdapter, root: string,
   // Seal the actual serialized records without changing remote shard hashes.
   shard.contentDigest = await localShardContentDigest(bucket, shard.records);
   index.shardHashes[bucket] = shard.hash;
-  await adapter.mkdir(root);
-  await adapter.mkdir(join(root, "shards"));
   const serialized = JSON.stringify(shard);
   if (!fitsV4LocalJsonSizeLimit(serialized, V4_LOCAL_INDEX_SHARD_MAX_BYTES)) throw new Error("V4 local index shard exceeds the cache limit.");
   await adapter.write(join(root, `shards/${bucket}.json`), serialized);
@@ -208,9 +207,13 @@ export async function saveV4LocalIndex(
   index: V4LocalIndex,
   previousShardStates: Record<string, string> = {},
 ): Promise<void> {
-  for (const bucket of Object.keys(index.shards)) {
-    if (previousShardStates[bucket] !== shardState(index, bucket)) await saveV4LocalIndexShard(adapter, root, index, bucket);
+  const changed = Object.keys(index.shards).filter(bucket => previousShardStates[bucket] !== shardState(index, bucket));
+  if (changed.length > 0) {
+    await adapter.mkdir(root);
+    await adapter.mkdir(join(root, "shards"));
+    await boundedMap(changed, 8, bucket => saveV4LocalIndexShard(adapter, root, index, bucket));
   }
+  // Last, and only after every shard: it is what makes the new shards valid.
   await saveV4LocalIndexHeader(adapter, root, index);
 }
 

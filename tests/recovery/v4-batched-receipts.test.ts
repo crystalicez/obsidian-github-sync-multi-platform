@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { existsSync, readdirSync, statSync } from "node:fs"
+import { existsSync, readdirSync, statSync, writeFileSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises"
 import path from "node:path"
 import test from "node:test"
@@ -173,9 +173,12 @@ const PLANS: readonly Plan[] = [
   { path: "changed-2.md", before: "old 2", after: "changed 2" },
   { path: "gone-2.md", before: "bye 2" },
   { path: "new-3.md", after: "three" },
+  // Desktop writes neighbouring new files at the same time.
+  ...Array.from({ length: 11 }, (_, index) => ({ path: `together-${index}.md`, after: `together ${index}` })),
 ]
 const lower = (files: Record<string, string>): Record<string, string> => Object.fromEntries(Object.entries(files).map(([file, value]) => [file.toLowerCase(), value] as const).sort())
-const RESULT = { "case.md": "same", "changed-1.md": "changed", "changed-2.md": "changed 2", "new-1.md": "one", "new-2.md": "two", "new-3.md": "three", "taken.md": "second" }
+const RESULT = { "case.md": "same", "changed-1.md": "changed", "changed-2.md": "changed 2", "new-1.md": "one", "new-2.md": "two", "new-3.md": "three", "taken.md": "second",
+  ...Object.fromEntries(PLANS.filter(plan => plan.path.startsWith("together")).map(plan => [plan.path, plan.after!])) }
 
 test("a kill before any single write is recovered completely", { timeout: 120_000 }, () => eachPlatform(async (create, name) => {
   const clean = await create()
@@ -230,7 +233,7 @@ test("editing a note that was just replaced does not block sync after a kill", (
   assert.equal((await device.files())["replaced.md"], "typed by the user")
 }))
 
-test("a stopped run keeps the receipts of everything it applied", () => eachPlatform(async create => {
+test("a stopped run keeps the receipts of everything it applied", () => eachPlatform(async (create, name) => {
   for (const reason of ["cancelled", "changed", "failed"] as const) {
     const device = await create()
     await device.prepare(Array.from({ length: 8 }, (_, index) => ({ path: `${index}.md`, after: `${index}` })))
@@ -246,9 +249,84 @@ test("a stopped run keeps the receipts of everything it applied", () => eachPlat
       assert.equal((await run).replanRequired, true)
     } else await assert.rejects(run)
     const saved = (await device.store.load())!
-    assert.deepEqual(saved.payload!.completedMutationIds, ["m0", "m1", "m2", "m3", "m4"], reason)
+    const written = Object.entries(await device.files()).flatMap(([file, value]) => file === `${value}.md` ? [`m${value}`] : [])
+    assert.deepEqual(saved.payload!.completedMutationIds, written, reason)
+    // The neighbours of the stopping file were already being written on desktop.
+    assert.deepEqual(written, ["m0", "m1", "m2", "m3", "m4", ...name === "mobile" ? [] : reason === "cancelled" ? ["m5", "m6", "m7"] : ["m6", "m7"]], reason)
   }
 }))
+
+test("only independent files are written at the same time", async () => {
+  await mkdir(path.resolve(".tmp"), { recursive: true })
+  const root = await mkdtemp(path.resolve(".tmp", "independent-"))
+  try {
+    const device = new Desktop(root)
+    await device.prepare(["one.md", "Same.md", "same.md", "folder", "folder/note.md"].map(file => ({ path: file, after: file })))
+    const running = new Set<string>()
+    let most = 0
+    const commit = device.io.commitStage!.bind(device.io)
+    device.io.commitStage = async input => {
+      const key = input.path.toLowerCase()
+      for (const other of running) assert.ok(other !== key && !other.startsWith(`${key}/`) && !key.startsWith(`${other}/`), `${other} and ${key}`)
+      running.add(key)
+      most = Math.max(most, running.size)
+      try { return await commit(input) } finally { running.delete(key) }
+    }
+    // The second name of the same file finds the first one there and asks for a new plan.
+    assert.equal((await device.apply()).replanRequired, true)
+    assert.equal(most, 2)
+    assert.equal(await readFile(path.join(root, "same.md"), "utf8"), "Same.md")
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("a problem with one file is reported even when another file next to it only changed", () => eachPlatform(async create => {
+  const device = await create()
+  await device.prepare(Array.from({ length: 4 }, (_, index) => ({ path: `${index}.md`, after: `${index}` })))
+  await device.seedFile("2.md", "typed by the user")
+  await assert.rejects(applyV4RecoveryLocalMutations({
+    store: device.store, snapshot: (await device.store.load())!, io: device.io,
+    onApplying: mutation => { if (mutation.id === (device instanceof Desktop ? "m3" : "m1")) throw new Error("disk problem") },
+  }), /disk problem/u)
+  assert.equal((await device.files())["2.md"], "typed by the user")
+}))
+
+test("a note created while its new version is being written is kept", async () => {
+  await mkdir(path.resolve(".tmp"), { recursive: true })
+  const root = await mkdtemp(path.resolve(".tmp", "created-late-"))
+  try {
+    await writeFile(path.join(root, "stage.bin"), "received")
+    const io = createV4PlatformIo({ platform: "desktop", desktopRootPath: root, resolveDesktopPath: file => path.join(root, file) })
+    await assert.rejects(io.commitStage("stage.bin", "note.md", {
+      expectedTarget: { exists: false }, expectedStageSize: 8, expectedStageSha256: await sha256Hex(enc("received")),
+      assertNoOpenEditor: () => writeFileSync(path.join(root, "note.md"), "typed by the user"),
+    }), /local target changed/u)
+    assert.deepEqual([await readFile(path.join(root, "note.md"), "utf8"), await readFile(path.join(root, "stage.bin"), "utf8")], ["typed by the user", "received"])
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("a journal is read before the first save and again after a failed one", async () => {
+  const device = new Mobile()
+  await device.prepare([{ path: "a.md", after: "a" }])
+  let reads = 0
+  const read = device.readJournal.bind(device)
+  device.readJournal = async file => { reads++; return read(file) }
+  const { store } = device
+  const { header, payload } = (await store.load())!
+  const save = () => store.save({ runId: header.runId, phase: "local-committing", expectedRemoteHead: "old", verifiedRemoteHead: "new", payload })
+  reads = 0
+  assert.equal((await save()).header.generation, 2)
+  assert.ok(reads > 0)
+  reads = 0
+  assert.equal((await save()).header.generation, 3)
+  assert.equal(reads, 0)
+  // The write may have reached the disk although it reported an error.
+  const write = device.writeJournal.bind(device)
+  device.writeJournal = async (file, value) => { await write(file, value); throw new Error("disk problem") }
+  await assert.rejects(save(), /disk problem/u)
+  device.writeJournal = write
+  assert.equal((await save()).header.generation, 5)
+  assert.equal((await device.store.load())!.header.generation, 5)
+})
 
 test("receiving many notes writes a small journal and frees stages as it goes", async () => {
   const device = new Mobile()

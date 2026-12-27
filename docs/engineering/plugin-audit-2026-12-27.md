@@ -20,7 +20,25 @@ Two independent reviewers read the code at `63642c2`: one for repeated work at r
 4. **Packs.** The codec keeps the last decoded pack.
 5. **Pending count.** Edits and deletions are counted by path as they arrive. With renames or folder operations, a queue over 200 is recounted after growing 5%, so the number shown can briefly be that much too low; the queue itself is exact.
 
-Real Obsidian, simulated server, 1,000 notes, one run before and one after: files read by the second device's no-op 1,003 -> 0, edit on that device 2.5 s -> 0.75 s, first sync of the second device unchanged (18.9 s and 18.3 s). An earlier run on a busier computer took 47 s for that last step. Not run: real GitHub, Android.
+Real Obsidian, simulated server, 1,000 notes, one run before and one after: files read by the second device's no-op 1,003 -> 0, edit on that device 2.5 s -> 0.75 s, first sync of the second device unchanged (18.9 s and 18.3 s). That last step varied from 12 to 100 s between runs; the next section explains why. Not run: real GitHub, Android.
+
+## First sync of a second device
+
+Two causes, both on the device itself:
+
+- **A minimised or covered Obsidian window.** Electron slows it down: an awaited file call took 0.12 ms in a visible window and 0.6-1.6 ms in a minimised one, `setTimeout(0)` 3 ms and 650 ms. Synchronous calls and calls started together were not affected. `pauseBackgroundThrottling` (`src/lib/v4/background-throttling.ts`) turns this off while a sync runs and then restores it. `electronWindow` is not documented by Obsidian; without it nothing changes.
+- **Writing one file at a time with repeated checks.** Each file had about ten path checks that resolved every folder again. One synchronous check now resolves only the last existing component, and it still runs immediately before each rename. Desktop writes up to 8 independent new files together; replaced and deleted files, and names that overlap, stay one at a time and in order. The recovery journal is no longer read back before each save, and index shards are written 8 at a time with the header last.
+
+Also fixed: a note created between the first check and the rename of a received file would have been replaced; the target is now checked again right before the rename.
+
+Real Obsidian, simulated server, 1,000 notes, two runs each, alternating:
+
+| Window | Before | After |
+|---|---|---|
+| Visible | 13.8 s, 13.5 s | 9.0 s, 8.9 s |
+| Minimised | 11.9 s, 100.2 s | 10.6 s, 7.6 s |
+
+Compare versions only with a fixed window state. Earlier timings in this and the storage document did not control it.
 
 ## Needs the owner's decision: re-encryption
 
@@ -34,7 +52,6 @@ If removed: tag the current commit first, keep a check that stops sync when fenc
 - **Recovery journal** still grows quadratically: about 300 MB written while receiving 6,000 files.
 - **Current-file history** on S3: 1,266 requests for 71 commits, repeated after each sync while the panel is open, even one without changes.
 - **Large received file on desktop** is read about nine times when it replaces an old one (read from code). The most delicate item; needs crash tests.
-- **First sync of a second device:** 18 s for 1,000 small notes against a local simulated server, so mostly local work. Not yet analysed.
 - **Every sync** reloads the whole index and re-imports the HMAC key per record: 1.0–1.5 s CPU at 5,000 files.
 - **GitHub** re-reads the ref and config within a run and uploads an unchanged config.
 - **GitHub rules inside the shared engine:** `V4SyncSession.sync()` is about 1,030 lines. Move ancestry checks and packing into a GitHub part without changing them.

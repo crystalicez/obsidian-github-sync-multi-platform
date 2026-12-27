@@ -202,7 +202,12 @@ try {
   await launch(b)
   assert.match(await configure(server), /opens the existing/u)
   await save()
+  // People switch to another window while a first sync runs; Electron slows such windows down.
+  await inApp(async () => { window.electronWindow.minimize() })
+  await sleep(1000)
   timing.secondDeviceMs = await sync()
+  assert.equal(await inApp(async () => window.electronWindow.webContents.getBackgroundThrottling()), true, "sync must restore the window's own setting")
+  await inApp(async () => { window.electronWindow.restore() })
   await countReads()
   timing.receiverNoopMs = await sync()
   // Received files have other times than the synced records; they must not be read again for that.

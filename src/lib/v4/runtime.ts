@@ -52,6 +52,7 @@ import { createV4RunDiagnostics } from "./run-diagnostics"
 import type { V4TransportMetricsSnapshot } from "./transport-metrics"
 import { createV4RecoveryStore, discardV4RecoveryStages, markV4RecoveryIndexCommitted, recoverV4PendingState, V4RecoveryRequiredError } from "./recovery-store"
 import { V4KeyringCache } from "./keyring-cache"
+import { pauseBackgroundThrottling } from "./background-throttling"
 import { boundedMap } from "./bounded-map"
 import { V4CancelledError, throwIfV4Aborted } from "./cancellation"
 import { V4PublicationRaceError, isV4PublicationRaceError } from "./publication-race"
@@ -2878,6 +2879,7 @@ export class V4PluginRuntime {
       operation: request.operation,
       trigger: request.trigger,
     })
+    const restoreThrottling = pauseBackgroundThrottling()
     try {
       const activeRouteAtStart = await this.assertInstalledSyncRouteMayBeChecked(request.operation)
       if (this.uncVault && !this.networkStorageNoticeShown) {
@@ -3172,6 +3174,7 @@ export class V4PluginRuntime {
       }
       return { changedFiles: 0, failed: true }
     } finally {
+      restoreThrottling()
       bootstrapRecoveryKeyCache?.key.fill(0)
       ;(github as unknown as { setV4AbortSignal?(signal?: AbortSignal): void } | undefined)?.setV4AbortSignal?.(undefined)
       this.plugin.isSyncInProgress = false

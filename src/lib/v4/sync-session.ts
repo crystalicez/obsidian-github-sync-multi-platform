@@ -1772,10 +1772,10 @@ export class V4SyncSession {
   }
 
   private async cleanupStages(stages: readonly V4StageRef[]): Promise<void> {
-    for (const stage of [...stages].reverse()) {
-      if (this.ephemeralStages.delete(stage.stageId)) continue
+    await boundedMap(stages, 8, async stage => {
+      if (this.ephemeralStages.delete(stage.stageId)) return
       try { await this.localIo.staging?.remove(stage) } catch {}
-    }
+    })
   }
 
   private async readStage(stage: V4StageRef): Promise<Uint8Array> {
