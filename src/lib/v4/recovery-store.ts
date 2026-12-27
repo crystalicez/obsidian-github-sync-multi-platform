@@ -309,6 +309,14 @@ export function assertUniqueV4RecoveryStageOwners(mutations: readonly V4Recovery
   }
 }
 
+/** Each receipt rewrites the whole journal, so receipts are saved in batches. */
+const RECEIPT_BATCH_FILES = 50
+const RECEIPT_BATCH_BYTES = 16 * 1024 * 1024
+
+/**
+ * After a crash, up to one batch of applied files has no receipt. Replay recognises those by content
+ * hash (or absence) and never overwrites a file that was edited in between.
+ */
 export async function applyV4RecoveryLocalMutations(input: {
   store: V4RecoveryStore
   snapshot: V4RecoverySnapshot
@@ -326,48 +334,72 @@ export async function applyV4RecoveryLocalMutations(input: {
   assertUniqueV4RecoveryStageOwners(payload.mutations)
   const completed = new Set(payload.completedMutationIds)
 
-  const receipt = async (id: string): Promise<void> => {
-    if (!completed.has(id)) { completed.add(id); payload.completedMutationIds = [...completed] }
+  type Mutation = V4RecoveryPayload["mutations"][number]
+  let unsaved: Mutation[] = []
+  const unsavedPaths = new Set<string>()
+  let unsavedBytes = 0
+  const pathKey = (path: string): string => path.normalize("NFC").toLowerCase()
+  const finalize = async (mutation: Mutation): Promise<void> => {
+    if (mutation.kind !== "stage-write") return
+    await input.io.finalizeStage?.({ stage: mutation.stage, path: mutation.path, precondition: mutation.precondition })
+    try { await input.io.staging?.remove(mutation.stage) } catch {}
+  }
+  const saveReceipts = async (): Promise<void> => {
+    if (unsaved.length === 0) return
+    const batch = unsaved
+    unsaved = []
+    unsavedPaths.clear()
+    unsavedBytes = 0
+    for (const mutation of batch) completed.add(mutation.id)
+    payload.completedMutationIds = [...completed]
     snapshot = await saveFromSnapshot(input.store, snapshot, "local-committing", payload)
+    // Stages and original backups must outlive the crash window of their receipts.
+    for (const mutation of batch) await finalize(mutation)
+  }
+  const applied = async (mutation: Mutation): Promise<void> => {
+    unsaved.push(mutation)
+    unsavedPaths.add(pathKey(mutation.path))
+    if (mutation.kind === "stage-write") unsavedBytes += mutation.stage.size
+    // Desktop keeps the original of an overwritten file as a backup that blocks sync if the user edits
+    // the file before the backup is finalized, so do not leave those open.
+    const hasBackup = !!input.io.preferStagedCommit && mutation.kind === "stage-write" && mutation.precondition.exists
+    if (hasBackup || unsaved.length >= RECEIPT_BATCH_FILES || unsavedBytes >= RECEIPT_BATCH_BYTES) await saveReceipts()
+    throwIfV4Aborted(input.signal)
+    input.onApplied?.(mutation)
+  }
+  /** Replay runs in order, so a later change to the same name must not be mistaken for an earlier one. */
+  const reusesUnsavedPath = (path: string): boolean => {
+    const key = pathKey(path)
+    return unsavedPaths.has(key) || [...unsavedPaths].some(other => other.startsWith(`${key}/`) || key.startsWith(`${other}/`))
   }
   const replan = async (): Promise<V4RecoveryLocalApplyResult> => {
+    await saveReceipts()
     snapshot = await saveFromSnapshot(input.store, snapshot, "replan-required", payload)
     return { snapshot, replanRequired: true }
   }
 
-  for (const mutation of payload.mutations) {
+  const apply = async (mutation: Mutation): Promise<V4RecoveryLocalApplyResult | undefined> => {
     throwIfV4Aborted(input.signal)
     if (completed.has(mutation.id)) {
-      if (mutation.kind === "stage-write") {
-        await input.io.finalizeStage?.({ stage: mutation.stage, path: mutation.path, precondition: mutation.precondition })
-        try { await input.io.staging?.remove(mutation.stage) } catch {}
-      }
-      continue
+      await finalize(mutation)
+      return undefined
     }
+    if (reusesUnsavedPath(mutation.path)) await saveReceipts()
     input.onApplying?.(mutation)
     try {
       if (mutation.kind === "trash") {
         const current = input.io.stat ? await input.io.stat(mutation.path) : undefined
-        if (input.io.stat && !current) {
-          await receipt(mutation.id)
-          throwIfV4Aborted(input.signal)
-          input.onApplied?.(mutation)
-          continue
+        if (!input.io.stat || current) {
+          await assertV4LocalTargetPrecondition(input.io, mutation.precondition)
+          await input.io.trash(mutation.path)
         }
-        await assertV4LocalTargetPrecondition(input.io, mutation.precondition)
-        await input.io.trash(mutation.path)
-        await receipt(mutation.id)
-        throwIfV4Aborted(input.signal)
-        input.onApplied?.(mutation)
-        continue
+        await applied(mutation)
+        return undefined
       }
 
       if (await targetMatchesStage(input.io, mutation.path, mutation.stage)) {
-        await receipt(mutation.id)
-        await input.io.finalizeStage?.({ stage: mutation.stage, path: mutation.path, precondition: mutation.precondition })
-        try { await input.io.staging?.remove(mutation.stage) } catch {}
-        input.onApplied?.(mutation)
-        continue
+        await applied(mutation)
+        return undefined
       }
       await assertV4LocalTargetPrecondition(input.io, mutation.precondition)
       if (input.io.preferStagedCommit || mutation.stage.size > DEFAULT_V4_WHOLE_BUFFER_CEILING_BYTES) {
@@ -380,17 +412,26 @@ export async function applyV4RecoveryLocalMutations(input: {
         if (await sha256Hex(bytes) !== mutation.stage.hash) throw new V4RecoveryRequiredError(`V4 recovery stage hash mismatch: ${mutation.id}`)
         await input.io.write(mutation.path, bytes, mutation.stage.mtime)
       }
-      await receipt(mutation.id)
-      throwIfV4Aborted(input.signal)
-      await input.io.finalizeStage?.({ stage: mutation.stage, path: mutation.path, precondition: mutation.precondition })
-      try { await input.io.staging?.remove(mutation.stage) } catch {}
-      input.onApplied?.(mutation)
+      await applied(mutation)
+      return undefined
     } catch (error) {
       if (error instanceof V4LocalTargetChangedError || /local target changed/i.test((error as Error).message)) return replan()
       throw error
     }
   }
-  return { snapshot, replanRequired: false }
+
+  try {
+    for (const mutation of payload.mutations) {
+      const stopped = await apply(mutation)
+      if (stopped) return stopped
+    }
+    await saveReceipts()
+    return { snapshot, replanRequired: false }
+  } catch (error) {
+    // Keep the receipts of a stopped run. Replay still works without them, so report the first error.
+    try { await saveReceipts() } catch {}
+    throw error
+  }
 }
 
 export async function recoverV4PendingState(input: {
