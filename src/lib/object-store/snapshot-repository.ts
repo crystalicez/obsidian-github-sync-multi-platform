@@ -1,14 +1,16 @@
 import { randomBytes, sha256Hex, toHex, utf8ToBytes } from "../bytes"
 import { boundedMap } from "../v4/bounded-map"
+import { createV4WholeBufferContentSource, type V4ContentSource } from "../v4/content-source"
 import { decryptV4Payload, encryptV4Payload, V4_ENCRYPTED_PAYLOAD_OVERHEAD_BYTES } from "../v4/crypto"
 import { normalizeV4VaultPath } from "../v4/paths"
+import { createV4IncrementalSha256 } from "../v4/incremental-hash"
+import { deriveChunkTable, MIN_CHUNK_BYTES, splitChunks } from "./chunker"
 import type { RepositoryKeys } from "./envelope"
 import { newestNumber, numberedKey } from "./numbered"
 import { ObjectStoreOutcomeUnknownError, type ObjectStore } from "./types"
 
-const FORMAT_VERSION = 1
+const FORMAT_VERSION = 2
 export const HEAD_FOLDER = "heads"
-export const CHUNK_BYTES = 4 * 1024 * 1024
 export const PACK_BYTES = 8 * 1024 * 1024
 export const MAX_DELTAS = 32
 const MAX_RECENT_COMMITS = 64
@@ -16,7 +18,13 @@ const MAX_PUBLISH_ATTEMPTS = 6
 /** WebCrypto work is asynchronous per call, so small files are sealed side by side. */
 const CRYPTO_CONCURRENCY = 16
 const MAX_BATCH_FILES = 64
+/** Reading an unneeded gap of this size is cheaper than another request. */
+const MAX_GAP_BYTES = 256 * 1024
+const MAX_REMEMBERED_UPLOADS = 100_000
+/** Ranges fetched ahead while a large file is written to disk. */
+const READ_AHEAD = 4
 const ID = /^[0-9a-f]{32}$/u
+const SHA256 = /^[0-9a-f]{64}$/u
 /** Commit IDs may be chosen by the caller, for example as Git-sized identifiers. */
 const COMMIT_ID = /^(?:[0-9a-f]{32}|[0-9a-f]{40})$/u
 const MAX_MESSAGE_CHARS = 512
@@ -31,8 +39,13 @@ const MAX_PREPARED_AGE_MS = 6 * HOUR
 /** After this long a missing "next head" may have been cleaned up, so the heads must be listed. */
 const MAX_UNCONFIRMED_MS = 6 * HOUR
 
-/** A byte range of one immutable pack holding one independently encrypted chunk. */
+/**
+ * A byte range of one immutable pack holding one encrypted chunk. The encryption is bound to the chunk's
+ * hash and not to a file or position, so any number of files and versions can share it.
+ */
 export interface ChunkRef {
+  /** SHA-256 of the plaintext. */
+  hash: string
   object: string
   offset: number
   length: number
@@ -42,7 +55,6 @@ export interface ChunkRef {
 export interface SnapshotContent {
   sha256: string
   size: number
-  version: string
   chunks: ChunkRef[]
 }
 
@@ -141,9 +153,9 @@ function isNonNegativeInteger(value: unknown): value is number {
 
 function assertRecord(record: SnapshotRecord): void {
   const valid = !!record && typeof record.path === "string" && normalizeV4VaultPath(record.path) === record.path
-    && typeof record.sha256 === "string" && /^[0-9a-f]{64}$/u.test(record.sha256) && isNonNegativeInteger(record.size)
-    && Number.isFinite(record.mtime) && typeof record.version === "string" && ID.test(record.version) && Array.isArray(record.chunks)
-    && record.chunks.every(chunk => !!chunk && typeof chunk.object === "string" && ID.test(chunk.object)
+    && typeof record.sha256 === "string" && SHA256.test(record.sha256) && isNonNegativeInteger(record.size)
+    && Number.isFinite(record.mtime) && Array.isArray(record.chunks)
+    && record.chunks.every(chunk => !!chunk && typeof chunk.hash === "string" && SHA256.test(chunk.hash) && typeof chunk.object === "string" && ID.test(chunk.object)
       && isNonNegativeInteger(chunk.offset) && isNonNegativeInteger(chunk.length)
       && chunk.length > V4_ENCRYPTED_PAYLOAD_OVERHEAD_BYTES && chunk.offset + chunk.length <= PACK_BYTES)
     && record.chunks.reduce((sum, chunk) => sum + chunk.length - V4_ENCRYPTED_PAYLOAD_OVERHEAD_BYTES, 0) === record.size
@@ -161,7 +173,10 @@ function assertRecord(record: SnapshotRecord): void {
 export class SnapshotRepository {
   private head: SnapshotHead | null = null
   private files = new Map<string, SnapshotRecord>()
-
+  private table: Promise<Uint32Array> | undefined
+  private readonly chunkIndexes = new WeakMap<ReadonlyMap<string, SnapshotRecord>, Map<string, ChunkRef>>()
+  /** Chunks this device uploaded a short time ago, so an interrupted or repeated run continues where it was. */
+  private readonly uploaded = new Map<string, { ref: ChunkRef; at: number }>()
   /** When this device last knew its head to be the newest one. */
   private confirmedAt: number | undefined
   private readonly concurrency: number
@@ -175,6 +190,7 @@ export class SnapshotRepository {
   get records(): ReadonlyMap<string, SnapshotRecord> { return this.files }
   get generation(): number { return this.head?.generation ?? 0 }
   get commitId(): string | null { return this.head?.commitId ?? null }
+  get newestHead(): SnapshotHead | null { return this.head }
 
   /** Returns false when nothing newer exists; that costs a single request. */
   async refresh(): Promise<boolean> {
@@ -243,7 +259,7 @@ export class SnapshotRepository {
     const deletes = (changes.deletes ?? []).map(normalizeV4VaultPath)
     const paths = [...puts.map(put => normalizeV4VaultPath(put.path)), ...deletes]
     if (new Set(paths).size !== paths.length) throw new Error("A path may appear only once in a commit.")
-    const baseVersions = new Map(paths.map(path => [path, this.files.get(path)?.version]))
+    const baseVersions = new Map(paths.map(path => [path, this.files.get(path)?.sha256]))
     const writer = this.openWriter()
     const records: SnapshotRecord[] = []
     try {
@@ -261,8 +277,60 @@ export class SnapshotRepository {
 
   /** Accepts content before its path is known. Uploads start as soon as a pack is full. */
   openWriter(): SnapshotWriter {
-    return new SnapshotWriter(this.store, this.concurrency, this.now(), (bytes, version, index) =>
-      encryptV4Payload(this.keys.contentKey, bytes, this.chunkContext(version, index)))
+    // A snapshot that was the newest one within the last hours cannot expire before this writer does.
+    const known = this.within(this.confirmedAt, MAX_UNCONFIRMED_MS) ? this.chunkIndex(this.files) : undefined
+    return new SnapshotWriter(this.store, this.concurrency, this.now(), {
+      table: () => this.chunkTable(),
+      find: hash => {
+        const recent = this.uploaded.get(hash)
+        if (recent && this.within(recent.at, MAX_PREPARED_AGE_MS)) return recent.ref
+        this.uploaded.delete(hash)
+        return known?.get(hash)
+      },
+      seal: (bytes, hash) => encryptV4Payload(this.keys.contentKey, bytes, this.chunkContext(hash)),
+      now: this.now,
+      onUploaded: (refs, at) => {
+        for (const ref of refs) this.uploaded.set(ref.hash, { ref, at })
+        for (const oldest of this.uploaded.keys()) {
+          if (this.uploaded.size <= MAX_REMEMBERED_UPLOADS) break
+          this.uploaded.delete(oldest)
+        }
+      },
+    })
+  }
+
+  /**
+   * Moves the newest snapshot's chunks out of the given packs and publishes that as a new generation with
+   * the same files. The packs become removable once no kept snapshot needs them. Returns the bytes moved.
+   */
+  async repack(objects: ReadonlySet<string>, commitId: string, message: string, onProgress?: (bytes: number) => void): Promise<number> {
+    const writer = this.openWriter()
+    const wanted = new Map<string, ChunkRef>()
+    const records = [...this.files.values()].filter(record => record.chunks.some(chunk => objects.has(chunk.object)))
+    for (const record of records) for (const chunk of record.chunks) if (objects.has(chunk.object)) wanted.set(locationOf(chunk), chunk)
+    const moved = new Map<string, ChunkRef>()
+    let bytes = 0
+    try {
+      await boundedMap(groupRanges([...wanted.values()]), this.concurrency, async group => {
+        const sealed = await this.readGroup(group)
+        for (const [index, chunk] of group.chunks.entries()) {
+          // Never copy a damaged chunk into the snapshot everyone will use.
+          await this.openChunk(chunk, sealed[index]!)
+          moved.set(locationOf(chunk), await writer.place(chunk.hash, sealed[index]!))
+          bytes += chunk.length
+          onProgress?.(bytes)
+        }
+      })
+    } catch (error) {
+      await writer.finish().catch(() => undefined)
+      throw error
+    }
+    if (moved.size === 0) return 0
+    await this.publish(this.prepareStored({
+      commitId, parent: this.commitId, message, deletes: [],
+      puts: records.map(record => ({ path: record.path, content: { ...record, chunks: record.chunks.map(chunk => moved.get(locationOf(chunk)) ?? chunk) } })),
+    }, writer))
+    return bytes
   }
 
   /**
@@ -271,7 +339,7 @@ export class SnapshotRepository {
    */
   prepareStored(commit: StoredCommit, writer: SnapshotWriter): PreparedCommit {
     const puts = commit.puts.map(({ path, content }): SnapshotRecord => ({
-      path: normalizeV4VaultPath(path), mtime: 0, sha256: content.sha256, size: content.size, version: content.version, chunks: content.chunks,
+      path: normalizeV4VaultPath(path), mtime: 0, sha256: content.sha256, size: content.size, chunks: content.chunks,
     }))
     const deletes = commit.deletes.map(normalizeV4VaultPath)
     const paths = [...puts.map(put => put.path), ...deletes]
@@ -294,7 +362,7 @@ export class SnapshotRepository {
       // Without a recent confirmation the next generation may have existed and been cleaned up;
       // creating it again would fork the history.
       if (!this.within(this.confirmedAt, MAX_UNCONFIRMED_MS)) await this.refresh()
-      const conflicts = [...commit.baseVersions].filter(([path, version]) => this.files.get(path)?.version !== version).map(([path]) => path)
+      const conflicts = [...commit.baseVersions].filter(([path, version]) => this.files.get(path)?.sha256 !== version).map(([path]) => path)
       if (conflicts.length > 0) {
         await commit.uploads
         throw new SnapshotPathConflictError(conflicts)
@@ -345,17 +413,20 @@ export class SnapshotRepository {
     throw new Error("Remote snapshot is changing too quickly; try again later.")
   }
 
-  /** Reads verified contents, fetching one bounded range per pack. */
+  /** Reads verified contents. Neighbouring chunks arrive in one request. */
   async readFiles(
     paths: readonly string[],
     onFile: (record: SnapshotRecord, bytes: Uint8Array) => Promise<void> | void,
     files: ReadonlyMap<string, SnapshotRecord> = this.files,
   ): Promise<void> {
     interface Pending { record: SnapshotRecord; parts: Uint8Array[]; remaining: number }
-    const byObject = new Map<string, Array<{ file: Pending; index: number; chunk: ChunkRef }>>()
+    const users = new Map<string, Array<{ file: Pending; index: number }>>()
+    const wanted = new Map<string, ChunkRef>()
     const finish = async (file: Pending): Promise<void> => {
       const bytes = concat(file.parts, file.record.size)
-      if (await sha256Hex(bytes) !== file.record.sha256) throw new Error("Snapshot content hash mismatch.")
+      // A file of one chunk was already verified by that chunk's own hash.
+      const verified = file.record.chunks.length === 1 && file.record.chunks[0]!.hash === file.record.sha256
+      if (!verified && await sha256Hex(bytes) !== file.record.sha256) throw new Error("Snapshot content hash mismatch.")
       await onFile(file.record, bytes)
     }
     for (const path of new Set(paths)) {
@@ -364,22 +435,66 @@ export class SnapshotRepository {
       const file: Pending = { record, parts: [], remaining: record.chunks.length }
       if (record.chunks.length === 0) await finish(file)
       record.chunks.forEach((chunk, index) => {
-        const wanted = byObject.get(chunk.object) ?? []
-        wanted.push({ file, index, chunk })
-        byObject.set(chunk.object, wanted)
+        const location = locationOf(chunk)
+        wanted.set(location, chunk)
+        const list = users.get(location) ?? []
+        list.push({ file, index })
+        users.set(location, list)
       })
     }
-    await boundedMap([...byObject], this.concurrency, async ([object, wanted]) => {
-      const start = Math.min(...wanted.map(item => item.chunk.offset))
-      const end = Math.max(...wanted.map(item => item.chunk.offset + item.chunk.length))
-      const result = await this.store.get(objectKey(object), { range: { offset: start, length: end - start } })
-      if (result.status !== "found") throw new Error("Snapshot content object is missing.")
-      await boundedMap(wanted, CRYPTO_CONCURRENCY, async ({ file, index, chunk }) => {
-        const sealed = result.bytes.subarray(chunk.offset - start, chunk.offset - start + chunk.length)
-        file.parts[index] = await decryptV4Payload(this.keys.contentKey, sealed, this.chunkContext(file.record.version, index))
-        if (--file.remaining === 0) await finish(file)
+    await boundedMap(groupRanges([...wanted.values()]), this.concurrency, async group => {
+      const sealed = await this.readGroup(group)
+      await boundedMap(group.chunks, CRYPTO_CONCURRENCY, async (chunk, index) => {
+        const bytes = await this.openChunk(chunk, sealed[index]!)
+        for (const { file, index: part } of users.get(locationOf(chunk))!) {
+          file.parts[part] = bytes
+          if (--file.remaining === 0) await finish(file)
+        }
       })
     })
+  }
+
+  /**
+   * One file's content in order, holding only a few ranges in memory. Chunks that `local`, an older copy of
+   * the file, still contains are taken from there instead of being downloaded.
+   */
+  async *readContent(record: SnapshotRecord, local?: V4ContentSource, signal?: AbortSignal): AsyncGenerator<Uint8Array> {
+    const reader = local && record.chunks.length > 1 ? await LocalChunks.open(local, await this.chunkTable(), signal) : undefined
+    const steps: Array<{ local: ChunkRef } | { remote: RangeGroup }> = []
+    for (const chunk of record.chunks) {
+      const last = steps.at(-1)
+      if (reader?.reserve(chunk.hash)) steps.push({ local: chunk })
+      else if (last && "remote" in last && extendsRange(last.remote, chunk)) appendRange(last.remote, chunk)
+      else steps.push({ remote: rangeOf(chunk) })
+    }
+    const fetched = new Map<number, Promise<Uint8Array[]>>()
+    let next = 0
+    const fetchAhead = (): void => {
+      for (; next < steps.length && fetched.size < READ_AHEAD; next++) {
+        const step = steps[next]!
+        if (!("remote" in step)) continue
+        const parts = this.readGroup(step.remote).then(sealed => boundedMap(sealed, CRYPTO_CONCURRENCY, (bytes, index) => this.openChunk(step.remote.chunks[index]!, bytes)))
+        parts.catch(() => undefined) // Reported when its turn comes.
+        fetched.set(next, parts)
+      }
+    }
+    try {
+      for (const [index, step] of steps.entries()) {
+        if (signal?.aborted) throw signal.reason ?? new Error("Aborted.")
+        fetchAhead()
+        if ("remote" in step) {
+          const parts = await fetched.get(index)!
+          fetched.delete(index)
+          yield* parts
+        } else {
+          // The local file may have changed meanwhile; storage always has the chunk.
+          yield await reader!.read(step.local.hash)
+            ?? await this.openChunk(step.local, (await this.readGroup(rangeOf(step.local)))[0]!)
+        }
+      }
+    } finally {
+      await reader?.close()
+    }
   }
 
   /** A clock that moved backwards counts as expired. */
@@ -388,8 +503,33 @@ export class SnapshotRepository {
     return elapsed >= 0 && elapsed < limit
   }
 
-  private chunkContext(version: string, index: number) {
-    return { kind: "part" as const, aad: `object-store:${this.keys.repoId}:${version}:${index}` }
+  private chunkTable(): Promise<Uint32Array> { return this.table ??= deriveChunkTable(this.keys.contentKey) }
+
+  private chunkIndex(files: ReadonlyMap<string, SnapshotRecord>): Map<string, ChunkRef> {
+    let index = this.chunkIndexes.get(files)
+    if (!index) {
+      index = new Map()
+      for (const record of files.values()) for (const chunk of record.chunks) index.set(chunk.hash, chunk)
+      this.chunkIndexes.set(files, index)
+    }
+    return index
+  }
+
+  /** The still encrypted chunks of one range. */
+  private async readGroup(group: RangeGroup): Promise<Uint8Array[]> {
+    const result = await this.store.get(objectKey(group.object), { range: { offset: group.start, length: group.end - group.start } })
+    if (result.status !== "found") throw new Error("Snapshot content object is missing.")
+    return group.chunks.map(chunk => result.bytes.subarray(chunk.offset - group.start, chunk.offset - group.start + chunk.length))
+  }
+
+  private async openChunk(chunk: ChunkRef, sealed: Uint8Array): Promise<Uint8Array> {
+    const bytes = await decryptV4Payload(this.keys.contentKey, sealed, this.chunkContext(chunk.hash))
+    if (await sha256Hex(bytes) !== chunk.hash) throw new Error("Snapshot chunk hash mismatch.")
+    return bytes
+  }
+
+  private chunkContext(hash: string) {
+    return { kind: "part" as const, aad: `object-store:${this.keys.repoId}:chunk:${hash}` }
   }
 
   private headContext(generation: number) {
@@ -454,8 +594,8 @@ function* batches(puts: readonly SnapshotPut[]): Generator<SnapshotPut[]> {
   if (batch.length > 0) yield batch
 }
 
-function newPack(): { id: string; parts: Uint8Array[]; size: number } {
-  return { id: newId(), parts: [], size: 0 }
+function newPack(): { id: string; parts: Uint8Array[]; refs: ChunkRef[]; size: number } {
+  return { id: newId(), parts: [], refs: [], size: 0 }
 }
 
 function concat(parts: readonly Uint8Array[], size: number): Uint8Array {
@@ -475,27 +615,125 @@ function started(uploads: Promise<void>): Promise<void> {
   return uploads
 }
 
-/** Packs encrypted chunks together so that many small files cost few requests. */
+interface RangeGroup { object: string; start: number; end: number; chunks: ChunkRef[] }
+
+const locationOf = (chunk: ChunkRef): string => `${chunk.object}:${chunk.offset}`
+const rangeOf = (chunk: ChunkRef): RangeGroup => ({ object: chunk.object, start: chunk.offset, end: chunk.offset + chunk.length, chunks: [chunk] })
+const extendsRange = (group: RangeGroup, chunk: ChunkRef): boolean =>
+  chunk.object === group.object && chunk.offset >= group.end && chunk.offset - group.end <= MAX_GAP_BYTES
+
+function appendRange(group: RangeGroup, chunk: ChunkRef): void {
+  group.chunks.push(chunk)
+  group.end = chunk.offset + chunk.length
+}
+
+/** Distinct chunks as few ranges, each within one pack. */
+function groupRanges(chunks: readonly ChunkRef[]): RangeGroup[] {
+  const groups: RangeGroup[] = []
+  const last = new Map<string, RangeGroup>()
+  for (const chunk of [...chunks].sort((a, b) => a.offset - b.offset)) {
+    const group = last.get(chunk.object)
+    if (group && extendsRange(group, chunk)) {
+      appendRange(group, chunk)
+      continue
+    }
+    const started = rangeOf(chunk)
+    last.set(chunk.object, started)
+    groups.push(started)
+  }
+  return groups
+}
+
+/** Finds chunks in a local file by reading it twice from start to end, so it is never held in memory. */
+class LocalChunks {
+  private position = 0
+  private reserved = 0
+  private readonly stream: AsyncGenerator<Uint8Array>
+
+  private constructor(private readonly hashes: readonly string[], source: V4ContentSource, table: Uint32Array, signal?: AbortSignal) {
+    this.stream = splitChunks(source, table, signal)
+  }
+
+  /** Any problem with the local file only means that nothing is reused. */
+  static async open(source: V4ContentSource, table: Uint32Array, signal?: AbortSignal): Promise<LocalChunks | undefined> {
+    try {
+      const hashes: string[] = []
+      for await (const chunk of splitChunks(source, table, signal)) hashes.push(await sha256Hex(chunk))
+      return new LocalChunks(hashes, source, table, signal)
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Reservations must be read in the same order. */
+  reserve(hash: string): boolean {
+    const at = this.hashes.indexOf(hash, this.reserved)
+    if (at < 0) return false
+    this.reserved = at + 1
+    return true
+  }
+
+  async read(hash: string): Promise<Uint8Array | undefined> {
+    try {
+      const at = this.hashes.indexOf(hash, this.position)
+      if (at < 0) return undefined
+      for (;;) {
+        const next = await this.stream.next()
+        if (next.done) return undefined
+        if (this.position++ === at) return await sha256Hex(next.value) === hash ? next.value : undefined
+      }
+    } catch {
+      return undefined
+    }
+  }
+
+  async close(): Promise<void> { await this.stream.return(undefined).catch(() => undefined) }
+}
+
+interface ChunkStorage {
+  table(): Promise<Uint32Array>
+  /** A stored copy that a commit made by this writer may refer to. */
+  find(hash: string): ChunkRef | undefined
+  seal(bytes: Uint8Array, hash: string): Promise<Uint8Array>
+  now(): number
+  onUploaded(refs: readonly ChunkRef[], startedAt: number): void
+}
+
+/** Packs encrypted chunks together so that many small files cost few requests. Stored chunks are not sent again. */
 export class SnapshotWriter {
   private pack = newPack()
+  private readonly placed = new Map<string, ChunkRef>()
   private readonly uploads: UploadPool
 
-  constructor(
-    store: ObjectStore, slots: number, readonly startedAt: number,
-    private readonly seal: (bytes: Uint8Array, version: string, index: number) => Promise<Uint8Array>,
-  ) { this.uploads = new UploadPool(store, slots) }
+  constructor(store: ObjectStore, slots: number, readonly startedAt: number, private readonly storage: ChunkStorage) {
+    this.uploads = new UploadPool(store, slots)
+  }
 
   /** Safe to call concurrently. Resolves once the content is encrypted and placed, not yet uploaded. */
-  async add(bytes: Uint8Array): Promise<SnapshotContent> {
-    const content: SnapshotContent = { sha256: await sha256Hex(bytes), size: bytes.byteLength, version: newId(), chunks: [] }
-    for (let offset = 0; offset < bytes.byteLength; offset += CHUNK_BYTES) {
-      const chunk = await this.seal(bytes.subarray(offset, offset + CHUNK_BYTES), content.version, offset / CHUNK_BYTES)
-      while (this.pack.size + chunk.byteLength > PACK_BYTES) await this.flush()
-      content.chunks.push({ object: this.pack.id, offset: this.pack.size, length: chunk.byteLength })
-      this.pack.parts.push(chunk)
-      this.pack.size += chunk.byteLength
+  async add(input: Uint8Array | V4ContentSource, signal?: AbortSignal): Promise<SnapshotContent> {
+    if (input instanceof Uint8Array) {
+      const sha256 = await sha256Hex(input)
+      const chunks = input.byteLength === 0 ? []
+        : input.byteLength <= MIN_CHUNK_BYTES ? [await this.store(input, sha256)]
+          : await this.split(createV4WholeBufferContentSource(input), signal)
+      return { sha256, size: input.byteLength, chunks }
     }
-    return content
+    const hash = createV4IncrementalSha256()
+    const chunks = await this.split(input, signal, chunk => hash.update(chunk))
+    return { sha256: hash.digestHex(), size: input.size, chunks }
+  }
+
+  /** Puts an already encrypted chunk into a new pack, even when the repository has it elsewhere. */
+  async place(hash: string, sealed: Uint8Array): Promise<ChunkRef> {
+    const placed = this.placed.get(hash)
+    if (placed) return placed
+    while (this.pack.size + sealed.byteLength > PACK_BYTES) await this.flush()
+    const ref: ChunkRef = { hash, object: this.pack.id, offset: this.pack.size, length: sealed.byteLength }
+    this.pack.parts.push(sealed)
+    this.pack.refs.push(ref)
+    this.pack.size += sealed.byteLength
+    this.placed.set(hash, ref)
+    return ref
   }
 
   /** Call once, after every `add` has settled. */
@@ -504,11 +742,25 @@ export class SnapshotWriter {
     await this.uploads.done()
   }
 
+  private async split(source: V4ContentSource, signal?: AbortSignal, onChunk?: (chunk: Uint8Array) => void): Promise<ChunkRef[]> {
+    const refs: ChunkRef[] = []
+    for await (const chunk of splitChunks(source, await this.storage.table(), signal)) {
+      onChunk?.(chunk)
+      refs.push(await this.store(chunk, await sha256Hex(chunk)))
+    }
+    return refs
+  }
+
+  private async store(chunk: Uint8Array, hash: string): Promise<ChunkRef> {
+    return this.placed.get(hash) ?? this.storage.find(hash) ?? this.place(hash, await this.storage.seal(chunk, hash))
+  }
+
   private async flush(): Promise<void> {
     if (this.pack.size === 0) return
     const full = this.pack
     this.pack = newPack()
-    await this.uploads.add(objectKey(full.id), concat(full.parts, full.size))
+    const startedAt = this.storage.now()
+    await this.uploads.add(objectKey(full.id), concat(full.parts, full.size), () => this.storage.onUploaded(full.refs, startedAt))
   }
 }
 
@@ -519,10 +771,10 @@ class UploadPool {
 
   constructor(private readonly store: ObjectStore, private readonly slots: number) {}
 
-  async add(key: string, bytes: Uint8Array): Promise<void> {
+  async add(key: string, bytes: Uint8Array, onStored: () => void): Promise<void> {
     while (this.active.size >= this.slots) await Promise.race(this.active)
     if (this.failure) throw this.failure.error
-    const task: Promise<void> = this.store.put(key, bytes)
+    const task: Promise<void> = this.store.put(key, bytes).then(onStored)
       .catch(error => { this.failure ??= { error } })
       .finally(() => { this.active.delete(task) })
     this.active.add(task)

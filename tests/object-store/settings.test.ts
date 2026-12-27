@@ -1,13 +1,15 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { setRequestUrlHandler } from "obsidian"
+import { Modal, modalButtons, resetModalTestState, setRequestUrlHandler } from "obsidian"
 import { syncConsoleLog } from "../../src/lib/debug"
 import { checkObjectStorage, createObjectStoreRemote } from "../../src/lib/object-store/settings"
 import { assertPluginSettingsSavable } from "../../src/lib/plugin-settings-validation"
 import { hasGitHubSyncConfig, missingGitHubSyncConfigFields } from "../../src/lib/sync-policy"
 import FastSync from "../../src/main"
+import { describeCleanup, formatStorageSize, StorageCleanupModal } from "../../src/views/storage-cleanup"
 import { DEFAULT_SETTINGS, SettingTab, type PluginSettings } from "../../src/setting"
 import { fetchTransport, startFakeS3, type FakeS3 } from "./fake-s3"
+import { withServer } from "./runtime-device"
 
 const SECRET = "storage-secret-that-must-stay-private"
 const settingsFor = (endpoint = "https://project.storage.supabase.co/storage/v1/s3"): PluginSettings => ({
@@ -93,7 +95,7 @@ test("the settings page shows only the chosen provider's fields", () => {
   const tab = new SettingTab({} as never, { settings: settingsFor(), clipboardReadTip: "" } as never)
   tab.display()
   const text = (): string => tab.containerEl.flattenText()
-  assert.match(text(), /Endpoint.*Bucket.*Folder.*Secret access key.*Encryption passphrase.*Test storage/su)
+  assert.match(text(), /Endpoint.*Bucket.*Folder.*Secret access key.*Encryption passphrase.*Test storage.*Keep old versions.*Review cleanup/su)
   assert.doesNotMatch(text(), /Repository owner|GitHub Connection Settings|Re-encrypt/u)
   tab.tempSettings!.storageProvider = "github"
   tab.display()
@@ -117,6 +119,64 @@ test("the storage check explains each failure without exposing credentials", () 
   setRequestUrlHandler(async () => { throw new Error(`net::ERR ${SECRET}`) })
   assert.equal(await checkObjectStorage(settings), "Storage check failed. Object storage could not be reached.")
 }))
+
+test("the number of days to keep must be a whole number of at least one", () => {
+  assert.equal(DEFAULT_SETTINGS.s3HistoryDays, 30)
+  for (const s3HistoryDays of [0, -1, 1.5, Number.NaN, "7"]) {
+    assert.throws(() => assertPluginSettingsSavable({ ...settingsFor(), s3HistoryDays: s3HistoryDays as number }), /at least 1/u)
+  }
+  assert.doesNotThrow(() => assertPluginSettingsSavable({ ...settingsFor(), s3HistoryDays: 1 }))
+})
+
+test("storage is cleaned up only after the preview was confirmed", async () => {
+  let time = Date.UTC(2026, 0, 1)
+  await withServer(async (server, device) => {
+    const a = device("a")
+    for (let index = 0; index < 30; index++) a.write(`n${index}.md`, `${index}-`.repeat(5_000))
+    await a.mustSync()
+    const open = async (): Promise<{ text: string }> => {
+      resetModalTestState()
+      const plugin = { app: {}, isSyncInProgress: false }
+      const modal = new StorageCleanupModal(plugin as never, a.remote, 7)
+      modal.onOpen()
+      const view = Modal.lastCreated as unknown as { contentEl: { flattenText(): string } }
+      while (/Checking/u.test(view.contentEl.flattenText())) await new Promise(resolve => setTimeout(resolve, 5))
+      return { get text() { return view.contentEl.flattenText() } }
+    }
+    assert.match((await open()).text, /Storage in use: .+ Nothing to clean up\. No saved version is older than 7 days/u)
+    assert.deepEqual(modalButtons, [])
+
+    for (let index = 1; index < 30; index++) a.remove(`n${index}.md`)
+    await a.mustSync()
+    time += 10 * 24 * 60 * 60 * 1000
+    const objects = [...server.objects.keys()].sort()
+    const view = await open()
+    assert.match(view.text, /Freed now: .+ Removes 1 sync from history, replaced more than 7 days ago\. They cannot be restored/u)
+    assert.match(view.text, /current version of every file is kept/u)
+    assert.deepEqual(modalButtons.map(button => button.text), ["Cancel", "Clean up"])
+    assert.deepEqual([...server.objects.keys()].sort(), objects)
+    modalButtons[1]!.click()
+    while (!/^Done/u.test(view.text)) await new Promise(resolve => setTimeout(resolve, 5))
+    assert.ok(objects.some(key => !server.objects.has(key)))
+    await a.mustSync()
+    const b = device("b")
+    await b.mustSync()
+    assert.deepEqual(b.text, a.text)
+
+    server.objects.clear()
+    assert.match((await open()).text, /Cleanup stopped\..+current files are unaffected/u)
+  }, () => time)
+})
+
+test("cleanup descriptions state sizes and consequences", () => {
+  assert.deepEqual([0, 1023, 1536, 200 * 1024 ** 2, 3 * 1024 ** 3].map(formatStorageSize), ["0 B", "1023 B", "1.5 KB", "200 MB", "3.0 GB"])
+  const lines = describeCleanup({
+    newestGeneration: 9, oldestRetainedGeneration: 9, expiredGenerations: [], objectKeys: [], storedBytes: 5e6, deletableBytes: 0, waitingBytes: 0,
+    fragmentedBytes: 3e6, repackObjects: ["x"], repackBytes: 1e6, repackReclaimableBytes: 3e6,
+  }, 1).join("\n")
+  assert.match(lines, /Another 2\.9 MB can be freed by a cleanup in 1 day\. To prepare that, 977 KB/u)
+  assert.doesNotMatch(lines, /cannot be restored/u)
+})
 
 test("debug logging hides the storage credentials", () => {
   const lines: string[] = []

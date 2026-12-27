@@ -1,5 +1,6 @@
 import type { GitHubCommitSummary, GitHubTree } from "../github-api"
 import { bytesToUtf8 } from "../bytes"
+import type { V4ContentSource } from "./content-source"
 import { decryptV4Payload, V4_ENCRYPTED_PAYLOAD_OVERHEAD_BYTES, type V4Keyring } from "./crypto"
 import { V4_GITHUB_REST_SAFE_WRITER_BYTES } from "./large-files"
 import { assertV4MetadataBytes } from "./metadata-bounds"
@@ -29,6 +30,8 @@ export interface V4HistoryGithub {
   getGitCommit(sha: string): Promise<{ sha: string; treeSha: string; parentShas: string[] }>
   getTreeAt(treeSha: string, recursive?: boolean): Promise<GitHubTree>
   getBlob(sha: string): Promise<Uint8Array>
+  /** Set by remotes that encrypt file content themselves. */
+  readContent?(path: string, commitSha: string, local?: V4ContentSource): Promise<AsyncIterable<Uint8Array> | null>
 }
 
 export interface V4HistoryCommit extends GitHubCommitSummary {
@@ -61,6 +64,7 @@ export class V4HistoryService {
       mode: input.config.mode,
       pathLayout,
       keyring: input.keyring,
+      remoteEncryptsContent: input.github.readContent !== undefined,
     })
   }
 

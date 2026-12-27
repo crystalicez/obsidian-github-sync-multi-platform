@@ -6,6 +6,10 @@ import type { ObjectStore } from "./types"
 
 const DAY = 24 * 60 * 60 * 1000
 const DELETE_CONCURRENCY = 6
+/** Repacking copies the live part, so it must free clearly more than it moves. */
+const REPACK_DEAD_SHARE = 0.5
+/** A single run downloads and uploads at most this much; the next cleanup continues. */
+const MAX_REPACK_BYTES = 512 * 1024 * 1024
 
 export interface RetentionPolicy {
   /** Every snapshot that was current at some moment in this period stays restorable. Minimum 1. */
@@ -22,8 +26,13 @@ export interface CleanupPlan {
   deletableBytes: number
   /** Unreferenced but too new to remove; may belong to an upload in progress. */
   waitingBytes: number
-  /** Dead ranges inside packs that still hold live chunks. Only repacking could reclaim them. */
+  /** Dead ranges inside packs that still hold live chunks. Repacking reclaims most of them. */
   fragmentedBytes: number
+  /** Mostly dead packs whose current files should be rewritten. */
+  repackObjects: string[]
+  repackBytes: number
+  /** Becomes removable `historyDays` after repacking, when no kept snapshot needs the old packs. */
+  repackReclaimableBytes: number
 }
 
 /**
@@ -71,10 +80,11 @@ export async function planCleanup(store: ObjectStore, repository: SnapshotReposi
   }
 
   const live = await collectLive(repository, newest.generation, oldest)
+  const candidates: Array<{ id: string; size: number; dead: number; current: number }> = []
   const plan: CleanupPlan = {
     newestGeneration: newest.generation, oldestRetainedGeneration: oldest,
     expiredGenerations: heads.filter(head => head.generation < oldest).map(head => head.generation).sort((a, b) => a - b),
-    objectKeys: [], storedBytes: 0, deletableBytes: 0, waitingBytes: 0, fragmentedBytes: 0,
+    objectKeys: [], storedBytes: 0, deletableBytes: 0, waitingBytes: 0, fragmentedBytes: 0, repackObjects: [], repackBytes: 0, repackReclaimableBytes: 0,
   }
   for (const head of heads) {
     plan.storedBytes += head.size
@@ -86,13 +96,23 @@ export async function planCleanup(store: ObjectStore, repository: SnapshotReposi
     if (live.segments.has(id)) continue
     const chunks = live.packs.get(id)
     if (chunks) {
-      plan.fragmentedBytes += Math.max(0, object.size - [...chunks.values()].reduce((sum, length) => sum + length, 0))
+      const dead = Math.max(0, object.size - total(chunks))
+      plan.fragmentedBytes += dead
+      const current = total(live.current.get(id))
+      // A pack that only history needs disappears with that history.
+      if (current > 0 && dead >= object.size * REPACK_DEAD_SHARE) candidates.push({ id, size: object.size, dead, current })
     } else if (/^[0-9a-f]{32}$/u.test(id) && object.lastModified < now - CLEANUP_GRACE_MS) {
       plan.objectKeys.push(object.key)
       plan.deletableBytes += object.size
     } else {
       plan.waitingBytes += object.size
     }
+  }
+  for (const pack of candidates.sort((a, b) => a.current / a.size - b.current / b.size)) {
+    if (plan.repackBytes + pack.current > MAX_REPACK_BYTES) continue
+    plan.repackObjects.push(pack.id)
+    plan.repackBytes += pack.current
+    plan.repackReclaimableBytes += pack.size - pack.current
   }
   return plan
 }
@@ -102,11 +122,11 @@ export async function planCleanup(store: ObjectStore, repository: SnapshotReposi
  * leaves a valid repository, and the next cleanup removes what is left.
  */
 export async function applyCleanup(store: ObjectStore, plan: CleanupPlan, onProgress?: (done: number, total: number) => void): Promise<void> {
-  const total = plan.expiredGenerations.length + plan.objectKeys.length
+  const count = plan.expiredGenerations.length + plan.objectKeys.length
   let done = 0
   const remove = async (key: string): Promise<void> => {
     await store.delete(key)
-    onProgress?.(++done, total)
+    onProgress?.(++done, count)
   }
   await boundedMap(plan.expiredGenerations, DELETE_CONCURRENCY, generation => remove(numberedKey(HEAD_FOLDER, generation)))
   await boundedMap(plan.objectKeys, DELETE_CONCURRENCY, remove)
@@ -116,19 +136,23 @@ interface LiveObjects {
   segments: Set<string>
   /** Pack ID to its live chunks as offset -> length. */
   packs: Map<string, Map<number, number>>
+  /** The same for the newest snapshot alone. */
+  current: Map<string, Map<number, number>>
 }
+
+const total = (chunks: ReadonlyMap<number, number> | undefined): number => [...chunks?.values() ?? []].reduce((sum, length) => sum + length, 0)
 
 /**
  * Marks exactly what generations `oldest..newest` need. Heads that share a base differ only in how many
  * deltas they list, so reading the last head of each run describes the whole run.
  */
 async function collectLive(repository: SnapshotRepository, newest: number, oldest: number): Promise<LiveObjects> {
-  const live: LiveObjects = { segments: new Set(), packs: new Map() }
-  const mark = (records: Iterable<SnapshotRecord>): void => {
+  const live: LiveObjects = { segments: new Set(), packs: new Map(), current: new Map() }
+  const mark = (records: Iterable<SnapshotRecord>, packs = live.packs): void => {
     for (const record of records) for (const chunk of record.chunks) {
-      const chunks = live.packs.get(chunk.object) ?? new Map<number, number>()
+      const chunks = packs.get(chunk.object) ?? new Map<number, number>()
       chunks.set(chunk.offset, chunk.length)
-      live.packs.set(chunk.object, chunks)
+      packs.set(chunk.object, chunks)
     }
   }
   for (let last = newest; last >= oldest;) {
@@ -145,6 +169,7 @@ async function collectLive(repository: SnapshotRepository, newest: number, oldes
       if (generation === Math.max(first, oldest)) mark(files.values())
       else if (generation > oldest) mark(segment.puts)
     })
+    if (last === newest) mark(files.values(), live.current)
     last = first - 1
   }
   return live

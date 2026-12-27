@@ -65,6 +65,8 @@ export class V4StorageCodec {
     keyring?: V4Keyring | undefined
     resources?: Pick<V4ResourceController, "withCrypto"> & Partial<Pick<V4ResourceController, "reserveResidentBytes">>
     signal?: AbortSignal | undefined
+    /** The remote encrypts file content itself, so "single" content is read as plaintext. */
+    remoteEncryptsContent?: boolean
     onDecryptionMeasured?: (milliseconds: number) => void
     onEncryptionMeasured?: (milliseconds: number) => void
     onHashingMeasured?: (milliseconds: number) => void
@@ -301,6 +303,7 @@ export class V4StorageCodec {
   }
 
 
+  /** Describes content that a pack or a content-storing remote holds under the file's own opaque path. */
   async preparePackEntryRecord(
     logicalPath: string,
     plaintextSha256: string,
@@ -488,6 +491,8 @@ export class V4StorageCodec {
     reader: V4RemoteBytesReader
     sink: V4StagedSink
     signal?: AbortSignal | undefined
+    /** Plaintext delivered by a remote that encrypts content itself; replaces `reader`. */
+    content?: AsyncIterable<Uint8Array> | undefined
   }): Promise<{ plaintextSha256: string; size: number }> {
     const { record, reader, sink } = input
     const signal = input.signal ?? this.options.signal
@@ -501,7 +506,9 @@ export class V4StorageCodec {
       await sink.append(plaintext)
     }
 
-    if (record.storage === "chunked") {
+    if (input.content) {
+      for await (const bytes of input.content) await append(bytes)
+    } else if (record.storage === "chunked") {
       const partPaths = record.partPaths ?? []
       if (partPaths.length === 0) throw new Error("V4 chunked record has no parts.")
       for (let index = 0; index < partPaths.length; index++) {
@@ -543,7 +550,7 @@ export class V4StorageCodec {
     if (record.storage === "single") {
       const bytes = await reader(record.remotePath)
       throwIfV4Aborted(signal)
-      const plaintext = this.options.mode === "plaintext"
+      const plaintext = this.options.mode === "plaintext" || this.options.remoteEncryptsContent
         ? bytes
         : await this.decrypt(() => decryptV4Payload(this.options.keyring!.contentKey, bytes, {
           kind: "content",

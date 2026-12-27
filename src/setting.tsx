@@ -77,6 +77,8 @@ export interface PluginSettings {
   s3AccessKeyId: string
   s3SecretAccessKey: string
   s3SecretAccessKeySecretId: string
+  /** Older versions may be removed by a storage cleanup, which the user starts. */
+  s3HistoryDays: number
   encryptionMode: "plaintext" | "encrypted"
   encryptionPassphrase: string
   encryptionPassphraseSecretId: string
@@ -122,6 +124,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   s3AccessKeyId: "",
   s3SecretAccessKey: "",
   s3SecretAccessKeySecretId: "",
+  s3HistoryDays: 30,
   encryptionMode: "plaintext",
   encryptionPassphrase: "",
   encryptionPassphraseSecretId: "",
@@ -210,6 +213,23 @@ export class SettingTab extends PluginSettingTab {
         .setDisabled(this.connectionCheckBusy)
         .onClick(() => { void this.testObjectStorage() }))
     set.createEl("p", { cls: "setting-item-description", text: this.storageCheckResult || "Not checked. Run this before the first Sync." })
+    new Setting(set)
+      .setName("Keep old versions (days)")
+      .setDesc("Every sync keeps the replaced versions, so storage grows. Versions newer than this always stay restorable; older ones are removed only when you clean up.")
+      .addText(text => {
+        text.inputEl.type = "number"
+        text.inputEl.min = "1"
+        text.setValue(String(this.tempSettings!.s3HistoryDays)).onChange(value => {
+          this.tempSettings!.s3HistoryDays = Number(value)
+          this.updateDirtyState()
+        })
+      })
+    new Setting(set)
+      .setName("Clean up storage")
+      .setDesc("Shows what would be removed and how much space it frees. Nothing is deleted until you confirm.")
+      .addButton(button => button
+        .setButtonText("Review cleanup")
+        .onClick(() => this.runSavedSettingsManualAction(() => this.plugin.openStorageCleanup())))
   }
 
   private matchesConnectionCheck(fields: NonNullable<SettingTab["connectionCheckFields"]>): boolean {

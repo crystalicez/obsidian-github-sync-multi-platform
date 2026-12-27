@@ -77,6 +77,10 @@ function assertPluginSettingsSafe(value: unknown, allowUnsafeLegacyRouting: bool
     throw new Error("Invalid plugin settings: conflictPolicy is unsupported.")
   }
 
+  const historyDays = settings["s3HistoryDays"]
+  if (historyDays !== undefined && (!Number.isSafeInteger(historyDays) || (historyDays as number) < 1 || (historyDays as number) > 36_500)) {
+    throw new Error("Invalid plugin settings: Keep old versions must be a whole number of days, at least 1.")
+  }
   const abortChangePercent = settings["abortChangePercent"]
   if (
     typeof abortChangePercent !== "number"

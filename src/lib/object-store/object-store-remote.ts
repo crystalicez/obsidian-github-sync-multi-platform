@@ -3,12 +3,14 @@ import type { GitHubCommitSummary, GitHubRepositoryIdentity, GitHubTree } from "
 import type { GitHubCreateTreeEntry, GitHubGitCommit, GitHubGitRef } from "../github-git-types"
 import { boundedMap } from "../v4/bounded-map"
 import { throwIfV4Aborted } from "../v4/cancellation"
+import type { V4ContentSource } from "../v4/content-source"
 import type { V4RemoteClient } from "../v4/remote-client"
 import type { V4TransportMetrics, V4TransportMetricsSnapshot } from "../v4/transport-metrics"
+import { applyCleanup, planCleanup, type CleanupPlan } from "./retention"
 import { createRepositoryKeys, ObjectRepositoryMissingError, openRepositoryKeys, type RepositoryKeys } from "./envelope"
 import { assertAtomicCreate } from "./probe"
 import {
-  SnapshotGenerationMissingError, SnapshotRepository, type SnapshotContent, type SnapshotHead, type SnapshotRecord, type SnapshotWriter,
+  SnapshotGenerationMissingError, SnapshotHeadChangedError, SnapshotRepository, type SnapshotContent, type SnapshotHead, type SnapshotRecord, type SnapshotWriter,
 } from "./snapshot-repository"
 import type { ObjectStore } from "./types"
 
@@ -20,6 +22,10 @@ const SMALL_BYTES = 256 * 1024
 const CACHE_BYTES = 16 * 1024 * 1024
 const NEIGHBOR_SPAN_BYTES = 1024 * 1024
 const NEIGHBOR_GAP_BYTES = 64 * 1024
+/** Within one sync run, a remote state seen this recently is not asked for again; publishing checks it anyway. */
+const FRESH_MS = 30_000
+/** Commits that only move data around have no journal and do not belong in the visible history. */
+const REPACK_MESSAGE = "obsidian-sync-storage:repack"
 
 type Files = ReadonlyMap<string, SnapshotRecord>
 
@@ -46,8 +52,8 @@ export interface ObjectStoreRemoteOptions {
   kdfIterations?: number
 }
 
-const versionOf = (blobSha: string): string => blobSha.slice(0, 32)
-const blobShaOf = (content: SnapshotContent): string => `${content.version}00000000`
+/** Identical content has one ID, shaped like a Git blob ID. */
+const blobShaOf = (content: SnapshotContent): string => content.sha256.slice(0, 40)
 
 /**
  * Presents a SnapshotRepository through the Git contract the V4 sync session already uses.
@@ -69,6 +75,7 @@ export class ObjectStoreRemote implements V4RemoteClient {
   private readonly objects = new WeakMap<Files, Map<string, SnapshotRecord[]>>()
   private readonly cache = new Map<string, Uint8Array>()
   private cachedBytes = 0
+  private checkedAt: number | undefined
 
   constructor(private readonly store: ObjectStore, private readonly options: ObjectStoreRemoteOptions) {}
 
@@ -77,6 +84,7 @@ export class ObjectStoreRemote implements V4RemoteClient {
   /** Called around every sync run; unpublished uploads never carry over to the next run. */
   setV4AbortSignal(signal?: AbortSignal): void {
     this.signal = signal
+    this.checkedAt = undefined
     this.writer = undefined
     this.staged.clear()
     this.pending.clear()
@@ -98,10 +106,14 @@ export class ObjectStoreRemote implements V4RemoteClient {
     if (!connection) return null
     const { repository } = connection
     await this.exclusive(async () => {
+      const age = this.signal && this.checkedAt !== undefined ? this.now() - this.checkedAt : -1
+      if (age >= 0 && age < FRESH_MS) return
       const previous = repository.commitId
       const files = repository.records
+      const startedAt = this.now()
       // The replaced snapshot is usually the merge base of the sync that follows.
       if (await repository.refresh() && previous) this.remember(this.snapshots, previous, files, MAX_SNAPSHOTS)
+      this.checkedAt = startedAt
     })
     return repository.commitId ? { ref: REF_NAME, sha: repository.commitId, type: "commit" } : null
   }
@@ -122,17 +134,40 @@ export class ObjectStoreRemote implements V4RemoteClient {
     let budget = CACHE_BYTES / 2
     const wanted = paths.filter(path => {
       const record = files.get(path)
-      if (!record || record.size > SMALL_BYTES || this.cache.has(record.version) || record.size > budget) return false
+      if (!record || record.size > SMALL_BYTES || this.cache.has(record.sha256) || record.size > budget) return false
       budget -= record.size
       return true
     })
-    await connection.repository.readFiles(wanted, (record, bytes) => this.cacheBytes(record.version, bytes), files)
+    await connection.repository.readFiles(wanted, (record, bytes) => this.cacheBytes(record.sha256, bytes), files)
+  }
+
+  /** Stores one file, sending only the parts that storage does not have yet. */
+  async putContent(source: V4ContentSource): Promise<{ sha: string; sha256: string; size: number }> {
+    throwIfV4Aborted(this.signal)
+    const { repository } = await this.connectOrCreate()
+    this.writer ??= repository.openWriter()
+    const content = await this.writer.add(source, this.signal)
+    const sha = blobShaOf(content)
+    this.staged.set(sha, content)
+    return { sha, sha256: content.sha256, size: content.size }
+  }
+
+  /** `local` is an older copy of the same file; parts that it still contains are not downloaded. */
+  async readContent(path: string, commitSha: string, local?: V4ContentSource): Promise<AsyncIterable<Uint8Array> | null> {
+    throwIfV4Aborted(this.signal)
+    const connection = await this.connect()
+    const files = connection && await this.filesAt(connection, commitSha)
+    const record = files?.get(path)
+    if (!connection || !files || !record) return null
+    if (record.chunks.length > 1) return connection.repository.readContent(record, local, this.signal)
+    const bytes = await this.read(connection, files, record)
+    return (async function* () { if (bytes.byteLength > 0) yield bytes })()
   }
 
   async getBlob(sha: string): Promise<Uint8Array> {
     const connection = await this.connect()
     if (connection) for (const files of [connection.repository.records, ...this.snapshots.values()]) {
-      for (const record of files.values()) if (record.version === versionOf(sha)) return this.read(connection, files, record)
+      for (const record of files.values()) if (blobShaOf(record) === sha) return this.read(connection, files, record)
     }
     throw new Error("Object store content is not available.")
   }
@@ -160,14 +195,19 @@ export class ObjectStoreRemote implements V4RemoteClient {
     const perPage = options.perPage ?? 50
     const connection = await this.connect()
     if (!connection || !await this.getGitRefOrNull()) return []
-    const newest = connection.repository.generation - ((options.page ?? 1) - 1) * perPage
-    const generations = Array.from({ length: Math.max(0, Math.min(perPage, newest)) }, (_, index) => newest - index)
-    const heads = await boundedMap(generations, this.options.concurrency ?? 6, generation => this.headAt(connection, generation))
-    // Everything below the first gap has been cleaned up or is about to be.
-    const end = heads.indexOf(null)
-    return (end < 0 ? heads : heads.slice(0, end)).map(head => ({
-      sha: head!.commitId, message: head!.message ?? "", authorName: "", parentShas: head!.recent.slice(1, 2),
-      authoredAt: head!.createdAt === undefined ? "" : new Date(head!.createdAt).toISOString(),
+    const skip = ((options.page ?? 1) - 1) * perPage
+    const visible: SnapshotHead[] = []
+    for (let newest = connection.repository.generation; newest > 0 && visible.length < skip + perPage; newest -= perPage) {
+      const generations = Array.from({ length: Math.min(perPage, newest) }, (_, index) => newest - index)
+      const heads = await boundedMap(generations, this.options.concurrency ?? 6, generation => this.headAt(connection, generation))
+      // Everything below the first gap has been cleaned up or is about to be.
+      const end = heads.indexOf(null)
+      visible.push(...(end < 0 ? heads : heads.slice(0, end)).filter((head): head is SnapshotHead => head!.message !== REPACK_MESSAGE))
+      if (end >= 0) break
+    }
+    return visible.slice(skip, skip + perPage).map(head => ({
+      sha: head.commitId, message: head.message ?? "", authorName: "", parentShas: head.recent.slice(1, 2),
+      authoredAt: head.createdAt === undefined ? "" : new Date(head.createdAt).toISOString(),
     }))
   }
 
@@ -181,8 +221,11 @@ export class ObjectStoreRemote implements V4RemoteClient {
     const base = connection && this.generationOf(connection, baseSha)
     const tip = connection && this.generationOf(connection, tipSha)
     if (!connection || !base || !tip) throw new Error("This device was last synced with a different storage repository.")
-    const head = base < tip ? await this.headAt(connection, base) : null
-    if (base >= tip || (head && head.commitId !== baseSha)) {
+    const newest = connection.repository.newestHead
+    // The newest head names its last predecessors; only an older base needs its own head.
+    const known = newest?.commitId === tipSha ? newest.recent[tip - base] : undefined
+    const actual = base < tip ? known ?? (await this.headAt(connection, base))?.commitId : undefined
+    if (base >= tip || (actual !== undefined && actual !== baseSha)) {
       throw new Error("Remote storage does not continue from this device's last sync; it may have been restored from a backup. Review it, then use Force Pull or Force Push.")
     }
   }
@@ -192,7 +235,7 @@ export class ObjectStoreRemote implements V4RemoteClient {
     const { repository } = await this.connectOrCreate()
     this.writer ??= repository.openWriter()
     const content = await this.writer.add(bytes)
-    if (bytes.byteLength <= SMALL_BYTES) this.cacheBytes(content.version, bytes.slice())
+    if (bytes.byteLength <= SMALL_BYTES) this.cacheBytes(content.sha256, bytes.slice())
     const sha = blobShaOf(content)
     this.staged.set(sha, content)
     return sha
@@ -216,8 +259,7 @@ export class ObjectStoreRemote implements V4RemoteClient {
       if (entry.type !== "blob" || !content) throw new Error("Object store tree refers to unknown content.")
       puts.push({ path: entry.path, content })
     }
-    const generation = (parent ? this.generationOf(connection, parent)! : 0) + 1
-    const id = `${connection.tag}${generation.toString(16).padStart(12, "0")}${toHex(randomBytes(8))}`
+    const id = this.newCommitId(connection, (parent ? this.generationOf(connection, parent)! : 0) + 1)
     this.pending.set(id, { parent, puts, deletes, message: "", writer: this.writer ?? connection.repository.openWriter() })
     // Later blobs belong to another commit: this writer is finished when the commit is published.
     this.writer = undefined
@@ -235,6 +277,32 @@ export class ObjectStoreRemote implements V4RemoteClient {
 
   async updateGitRef(sha: string, expectedSha?: string): Promise<void> { await this.publish(sha, expectedSha) }
 
+  /** Read-only preview of what cleaning up would remove; see `planCleanup`. */
+  async planCleanup(historyDays: number): Promise<CleanupPlan> {
+    const connection = await this.connect()
+    if (!connection || !await this.getGitRefOrNull()) throw new Error("There is nothing in this storage yet.")
+    return planCleanup(this.store, connection.repository, { historyDays })
+  }
+
+  /** Deletes what the preview listed, then rewrites half-empty packs so their space becomes removable too. */
+  async applyCleanup(plan: CleanupPlan, onProgress?: (done: number, total: number) => void): Promise<{ repacked: boolean }> {
+    const connection = await this.connect()
+    if (!connection) throw new Error("There is nothing in this storage yet.")
+    await applyCleanup(this.store, plan, onProgress)
+    // Superseded heads may be gone now.
+    this.heads.clear()
+    if (plan.repackObjects.length === 0) return { repacked: true }
+    await this.getGitRefOrNull()
+    const { repository } = connection
+    try {
+      await this.exclusive(() => repository.repack(new Set(plan.repackObjects), this.newCommitId(connection, repository.generation + 1), REPACK_MESSAGE))
+      return { repacked: true }
+    } catch (error) {
+      if (error instanceof SnapshotHeadChangedError) return { repacked: false }
+      throw error
+    }
+  }
+
   private async publish(sha: string, expected: string | null | undefined): Promise<void> {
     const pending = this.pending.get(sha)
     if (!pending || (expected !== undefined && expected !== pending.parent)) throw new Error("Object store commit is not ready to publish.")
@@ -243,7 +311,10 @@ export class ObjectStoreRemote implements V4RemoteClient {
     await this.exclusive(async () => {
       const previous = repository.commitId
       const files = repository.records
+      const startedAt = this.now()
+      this.checkedAt = undefined
       await repository.publish(repository.prepareStored({ commitId: sha, ...pending }, pending.writer))
+      this.checkedAt = startedAt
       if (previous) this.remember(this.snapshots, previous, files, MAX_SNAPSHOTS)
     })
   }
@@ -289,6 +360,12 @@ export class ObjectStoreRemote implements V4RemoteClient {
     return { repository, keys, tag: keys.repoId.slice(0, 12) }
   }
 
+  private now(): number { return this.options.now?.() ?? Date.now() }
+
+  private newCommitId(connection: Connection, generation: number): string {
+    return `${connection.tag}${generation.toString(16).padStart(12, "0")}${toHex(randomBytes(8))}`
+  }
+
   /** Null when the ID was not issued by this repository. */
   private generationOf(connection: Connection, sha: string): number | null {
     const match = /^([0-9a-f]{12})([0-9a-f]{12})[0-9a-f]{16}$/u.exec(sha)
@@ -298,7 +375,8 @@ export class ObjectStoreRemote implements V4RemoteClient {
 
   private async headOf(connection: Connection, sha: string): Promise<SnapshotHead | null> {
     const generation = this.generationOf(connection, sha)
-    const head = this.heads.get(sha) ?? (generation ? await this.headAt(connection, generation) : null)
+    const newest = connection.repository.newestHead
+    const head = newest?.commitId === sha ? newest : this.heads.get(sha) ?? (generation ? await this.headAt(connection, generation) : null)
     return head?.commitId === sha ? head : null
   }
 
@@ -327,16 +405,16 @@ export class ObjectStoreRemote implements V4RemoteClient {
   }
 
   private async read(connection: Connection, files: Files, record: SnapshotRecord): Promise<Uint8Array> {
-    const cached = this.cache.get(record.version)
+    const cached = this.cache.get(record.sha256)
     if (cached) {
-      this.cache.delete(record.version)
-      this.cache.set(record.version, cached)
+      this.cache.delete(record.sha256)
+      this.cache.set(record.sha256, cached)
       return cached
     }
     let result: Uint8Array | undefined
     await connection.repository.readFiles(this.withNeighbors(files, record), (found, bytes) => {
       if (found.path === record.path) result = bytes
-      if (found.size <= SMALL_BYTES) this.cacheBytes(found.version, bytes)
+      if (found.size <= SMALL_BYTES) this.cacheBytes(found.sha256, bytes)
     }, files)
     if (!result) throw new Error("Object store content is not available.")
     return result
@@ -378,9 +456,9 @@ export class ObjectStoreRemote implements V4RemoteClient {
     return paths
   }
 
-  private cacheBytes(version: string, bytes: Uint8Array): void {
-    if (this.cache.has(version)) return
-    this.cache.set(version, bytes)
+  private cacheBytes(sha256: string, bytes: Uint8Array): void {
+    if (this.cache.has(sha256)) return
+    this.cache.set(sha256, bytes)
     this.cachedBytes += bytes.byteLength
     for (const [oldest, value] of this.cache) {
       if (this.cachedBytes <= CACHE_BYTES) break

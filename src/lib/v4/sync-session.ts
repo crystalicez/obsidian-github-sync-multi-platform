@@ -69,6 +69,12 @@ export interface V4SessionGithub extends V4GitTreeGithub {
   verifyAuthenticatedAdvance?(baseSha: string | undefined, tipSha: string): Promise<void>
   /** Optional hint that these files will be read next. */
   prefetchFiles?(paths: readonly string[], commitSha: string): Promise<void>
+  /**
+   * Object storage receives plaintext file content and splits, deduplicates and encrypts it itself. Both
+   * methods come together. `local` is an older copy whose unchanged parts need no download.
+   */
+  putContent?(source: V4ContentSource): Promise<{ sha: string; sha256: string; size: number }>
+  readContent?(path: string, commitSha: string, local?: V4ContentSource): Promise<AsyncIterable<Uint8Array> | null>
 }
 
 export function sameV4ActiveDestinationConfig(actual: V4RemoteConfig, expected: V4RemoteConfig): boolean {
@@ -174,6 +180,10 @@ export class V4PublishedLocalApplyError extends Error {
 }
 
 const PREFETCH_PULLS = 64
+const CONTENT_UPLOADS = 8
+const CONTENT_DOWNLOADS = 4
+/** Larger files are streamed instead of being held in memory. */
+const CONTENT_STREAM_BYTES = 4 * 1024 * 1024
 
 type V4PathTopology = {
   directoryCasing: Map<string, string>
@@ -410,6 +420,7 @@ export class V4SyncSession {
       keyring: input.keyring,
       resources: this.resources,
       signal: input.signal,
+      remoteEncryptsContent: input.github.readContent !== undefined,
       ...(input.onDecryptionMeasured === undefined ? {} : { onDecryptionMeasured: input.onDecryptionMeasured }),
       ...(input.onEncryptionMeasured === undefined ? {} : { onEncryptionMeasured: input.onEncryptionMeasured }),
       ...(input.onHashingMeasured === undefined ? {} : { onHashingMeasured: input.onHashingMeasured }),
@@ -1103,7 +1114,7 @@ export class V4SyncSession {
       }
       journalByFileId.set(context.change.fileId, journal)
     }
-    const packCandidates: V4PackCandidateMeta[] = this.input.config.mode === "encrypted"
+    const packCandidates: V4PackCandidateMeta[] = this.input.config.mode === "encrypted" && !this.input.github.putContent
       ? pushContexts
         .filter(context => context.after && context.change.kind !== "delete" && !context.reusesEncryptedContent)
         .map(context => ({ fileId: context.change.fileId, path: context.after!.path, size: context.after!.size }))
@@ -1117,6 +1128,24 @@ export class V4SyncSession {
     packGroups.forEach((group, groupIndex) => group.forEach(candidate => packGroupByFileId.set(candidate.fileId, groupIndex)))
     const contextByFileId = new Map(pushContexts.map(context => [context.change.fileId, context]))
     const processedPackGroups = new Set<number>()
+    if (this.input.github.putContent) {
+      const uploads = pushContexts.filter(context => context.after && context.change.kind !== "delete" && !context.reusesEncryptedContent)
+      await boundedMap(uploads, CONTENT_UPLOADS, async ({ binding }) => {
+        const after = binding.change.after!
+        const item = { fileId: after.fileId, path: after.path }
+        onUploadStarted(item)
+        const stored = await this.putContent(binding)
+        const record: V4IndexFileRecord = {
+          path: after.path, ...await this.codec.preparePackEntryRecord(after.path, stored.sha256, stored.size, journalId, after.mtime, after.fileId),
+        }
+        streamedEntries.push({ path: record.remotePath, mode: "100644", type: "blob", sha: stored.sha })
+        streamedUploadedPushIds.add(after.fileId)
+        recordsById.set(after.fileId, record)
+        journalByFileId.get(after.fileId)!.after = descriptorFor(record)
+        this.localReadCache.delete(after.path)
+        completePush(item)
+      })
+    }
 
     for (const context of pushContexts) {
       const { change, previous, after } = context
@@ -1134,6 +1163,8 @@ export class V4SyncSession {
         this.localReadCache.delete(after.path)
         continue
       }
+
+      if (this.input.github.putContent) continue
 
       const packGroupIndex = packGroupByFileId.get(change.fileId)
       if (packGroupIndex !== undefined) {
@@ -1732,6 +1763,36 @@ export class V4SyncSession {
     return this.readStage(stage)
   }
 
+  private async putContent(binding: V4PushBinding): Promise<{ sha: string; sha256: string; size: number }> {
+    const after = binding.change.after!
+    const vault = binding.source?.kind === "vault" ? binding.source : undefined
+    const stream = after.size > CONTENT_STREAM_BYTES && !!binding.source && !!this.localIo.openContentSource
+    return this.resources.withResidentBytes(Math.min(this.resources.limits.maxResidentBytes, stream ? 4 * CONTENT_STREAM_BYTES : 2 * after.size), async () => {
+      if (vault) await this.assertVaultSnapshot(vault)
+      const stored = await this.input.github.putContent!(stream ? await this.openPushContentSource(binding) : this.packContentSource(binding))
+      if (vault) await this.assertVaultSnapshot(vault)
+      if (stored.sha256 !== after.hash || stored.size !== after.size) throw new V4SourceChangedError(after.path, "content hash differs from planned snapshot")
+      return stored
+    }, this.input.signal)
+  }
+
+  private async remoteContent(binding: V4PullBinding, record: V4IndexFileRecord): Promise<AsyncIterable<Uint8Array> | undefined> {
+    if (!this.input.github.readContent || !binding.remoteCommitSha) return undefined
+    const before = binding.change.before
+    let local: V4ContentSource | undefined
+    if (before && this.localIo.openContentSource) {
+      // Only an optimization: the remote verifies every reused part and downloads what is missing.
+      try {
+        local = await this.localIo.openContentSource({
+          kind: "vault", path: before.path, expectedHash: before.hash, expectedSize: before.size, expectedMtime: before.mtime,
+        }, this.input.signal)
+      } catch { local = undefined }
+    }
+    const content = await this.input.github.readContent!(record.remotePath, binding.remoteCommitSha, local)
+    if (!content) throw new V4RemoteObjectMissingError(record.remotePath, binding.remoteCommitSha, record.fileId, record.remoteVersion, record.storage)
+    return content
+  }
+
   private async stageRemotePull(binding: V4PullBinding, ownedStages: V4StageRef[]): Promise<V4StageRef> {
     const record = binding.remoteRecord
     if (!record) throw new Error(`Missing V4 remote record for ${binding.change.path}`)
@@ -1748,6 +1809,7 @@ export class V4SyncSession {
     try {
       const result = await this.codec.readToSink({
         record,
+        content: await this.remoteContent(binding, record),
         reader: path => this.readRemoteRecordObject(path, record, binding.remoteCommitSha),
         sink,
         signal: this.input.signal,
@@ -1791,7 +1853,16 @@ export class V4SyncSession {
       }
     }
     for (const [index, binding] of batch.pulls.entries()) {
-      if (index % PREFETCH_PULLS === 0) await this.prefetchPulls(batch.pulls.slice(index, index + PREFETCH_PULLS))
+      if (index % PREFETCH_PULLS === 0) {
+        const next = batch.pulls.slice(index, index + PREFETCH_PULLS)
+        await this.prefetchPulls(next)
+        if (this.input.github.readContent) {
+          await boundedMap(next.filter(item => item.change.kind !== "delete" && !item.stage), CONTENT_DOWNLOADS, async item => {
+            this.report({ phase: "downloading", currentPath: item.change.path, currentDirection: "pull" })
+            item.stage = await this.stageRemotePull(item, ownedStages)
+          })
+        }
+      }
       await addPull(binding)
     }
 

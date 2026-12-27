@@ -3,7 +3,8 @@ import test from "node:test"
 import { changeRepositoryPassphrase, createRepositoryKeys, openRepositoryKeys } from "../../src/lib/object-store/envelope"
 import { newestNumber, numberedKey } from "../../src/lib/object-store/numbered"
 import { S3ObjectStore, type HttpTransport } from "../../src/lib/object-store/s3-store"
-import { CHUNK_BYTES, MAX_DELTAS, PACK_BYTES, SnapshotPathConflictError, SnapshotRepository, type SnapshotPut } from "../../src/lib/object-store/snapshot-repository"
+import { MAX_CHUNK_BYTES } from "../../src/lib/object-store/chunker"
+import { MAX_DELTAS, PACK_BYTES, SnapshotPathConflictError, SnapshotRepository, type SnapshotPut } from "../../src/lib/object-store/snapshot-repository"
 import { fetchTransport, startFakeS3, type FakeS3 } from "./fake-s3"
 
 const ITERATIONS = 1_000 // Test-only cost; production defaults are covered by the KDF policy tests.
@@ -147,7 +148,7 @@ test("compaction bounds the delta chain for new, caught-up and stale readers", (
 test("files larger than a pack round-trip in bounded objects", () => withServer(async server => {
   const store = storeFor(server)
   const repository = new SnapshotRepository(store, await createRepositoryKeys(store, "pass", ITERATIONS))
-  const large = new Uint8Array(CHUNK_BYTES * 5 + 123)
+  const large = new Uint8Array(MAX_CHUNK_BYTES * 5 + 123)
   for (let offset = 0; offset < large.length; offset += 65_536) crypto.getRandomValues(large.subarray(offset, offset + 65_536))
   await repository.commit({ puts: [{ path: "large.bin", size: large.length, mtime: 1, read: async () => large }, text("small.md", "small")] })
   assert.ok([...server.objects.values()].every(object => object.bytes.length <= PACK_BYTES))

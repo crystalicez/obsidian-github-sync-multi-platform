@@ -5,6 +5,7 @@ import { GitHubClient } from "./lib/github-api";
 import { assertPluginSettingsRepairableOnLoad, assertPluginSettingsSavable } from "./lib/plugin-settings-validation";
 import { V4RateLimitCooldownStore } from "./lib/v4/rate-limit-cooldown";
 import { selectV4GitHubSchedulerSleep } from "./lib/v4/desktop-transport-timer";
+import { ObjectStoreRemote } from "./lib/object-store/object-store-remote";
 import { createObjectStoreRemote } from "./lib/object-store/settings";
 import type { V4RemoteClient } from "./lib/v4/remote-client";
 import { hasGitHubSyncConfig, missingGitHubSyncConfigFields, normalizeScheduledSyncIntervalSeconds, shouldRunScheduledSync, shouldRunStartupSync } from "./lib/sync-policy";
@@ -18,6 +19,7 @@ import { createIdleV4Progress } from "./lib/v4/progress";
 import { formatV4ActiveSyncStatus } from "./lib/v4/status";
 import { V4SyncCenterView, V4_SYNC_CENTER_VIEW } from "./views/sync-center";
 import { V4ReencryptionWizardModal } from "./views/reencryption-wizard";
+import { StorageCleanupModal } from "./views/storage-cleanup";
 
 
 // Obsidian initializes these fields in onload(), not in the Plugin constructor.
@@ -874,6 +876,14 @@ export default class FastSync extends Plugin {
     this.statusDisplaySignature = signature;
   }
 
+  openStorageCleanup(): void {
+    if (!(this.githubClient instanceof ObjectStoreRemote)) {
+      new Notice("GitHub Sync: Complete and save the S3-compatible storage settings first.")
+      return
+    }
+    new StorageCleanupModal(this, this.githubClient, this.settings.s3HistoryDays).open()
+  }
+
   openReencryptionWizard(): void {
     if (this.settings.storageProvider === "s3") {
       new Notice("GitHub Sync: Re-encryption is available only for GitHub branches.")
@@ -988,7 +998,7 @@ export default class FastSync extends Plugin {
       const presentationOrSchedule = new Set<keyof PluginSettings>([
         "lastSyncTime", "statusBarStatusEnabled", "consoleLoggingEnabled",
         "clipboardReadTip", "syncOnStartup", "syncOnLocalChange",
-        "scheduledSyncEnabled", "scheduledSyncIntervalSeconds",
+        "scheduledSyncEnabled", "scheduledSyncIntervalSeconds", "s3HistoryDays",
       ])
       const stillConfirmed = () => !this.settingsSaveInProgress
         && this.settingsSaveGeneration === confirmedSaveGeneration
