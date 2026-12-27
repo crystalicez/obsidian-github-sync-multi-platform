@@ -1,5 +1,7 @@
 // node poc/r2-spike/run.mjs [--sync] [--target=s3] [--latency-ms=100] [--notes=1000] [--media=10]
 // node poc/r2-spike/run.mjs --build-plugin
+// Real deletion takes two runs more than 24 hours apart; "simulate" does both on a local server:
+// node poc/r2-spike/run.mjs --cleanup=simulate | --cleanup=start | --cleanup=<folder printed by start>
 import { build } from "esbuild"
 import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises"
 import path from "node:path"

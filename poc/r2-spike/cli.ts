@@ -1,6 +1,7 @@
 import { fetchTransport, startFakeS3 } from "../../tests/object-store/fake-s3"
 import type { HttpTransport } from "../../src/lib/object-store/s3-store"
 import { formatBenchmark, runBenchmark, type BenchmarkInput } from "./benchmark"
+import { finishCleanupTest, startCleanupTest } from "./cleanup-test"
 import { targetFromEnv } from "./signing-proxy"
 import { runSyncBenchmark } from "./sync-benchmark"
 
@@ -28,7 +29,25 @@ const sizes = {
 /** --sync measures the plugin's own sync runtime instead of the storage layer alone. */
 const run = process.argv.includes("--sync") ? runSyncBenchmark : runBenchmark
 
-if (process.argv.includes("--target=s3") || process.argv.includes("--target=r2")) {
+const cleanup = process.argv.find(value => value.startsWith("--cleanup="))?.slice("--cleanup=".length)
+if (cleanup === "simulate") {
+  let time = Date.now()
+  const server = await startFakeS3({ basePath: "/storage/v1/s3", now: () => time })
+  try {
+    const input = { transport, now: () => time, target: { endpoint: server.endpoint, bucket: "vault", region: "auto", credentials: { accessKeyId: "test", secretAccessKey: "test" } } }
+    const { folder } = await startCleanupTest(input)
+    time += 23 * 60 * 60 * 1000
+    const before = [...server.objects.keys()]
+    const early = await finishCleanupTest(input, folder).then(() => "deleted too early", (error: Error) => error.message)
+    if (!early.includes("have expired") || before.some(key => !server.objects.has(key))) throw new Error(`After 23 hours: ${early}`)
+    time += 2 * 60 * 60 * 1000
+    console.log(JSON.stringify(await finishCleanupTest(input, folder)))
+  } finally { await server.close() }
+} else if (cleanup === "start") {
+  console.log(JSON.stringify(await startCleanupTest({ transport, target: targetFromEnv() })))
+} else if (cleanup?.startsWith("obsidian-sync-spike/")) {
+  console.log(JSON.stringify(await finishCleanupTest({ transport, target: targetFromEnv() }, cleanup)))
+} else if (process.argv.includes("--target=s3") || process.argv.includes("--target=r2")) {
   console.log(formatBenchmark(await run({ ...sizes, target: targetFromEnv() })))
 } else {
   const latencyMs = option("latency-ms", 0)
