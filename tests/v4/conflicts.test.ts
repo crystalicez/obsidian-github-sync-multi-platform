@@ -14,6 +14,23 @@ test("v4 newer policy is deterministic including tie fallback", () => {
   assert.equal(resolveV4Conflict({ policy: "newer", path: "a.bin", localMtime: 3, remoteMtime: 3 }).action, "keep-local-copy-remote");
 });
 
+test("v4 merge keeps lines that were inserted right above or below lines that the other device replaced", () => {
+  const text = (value: string): Uint8Array => new TextEncoder().encode(value);
+  const base = "# T\none\ntwo\nend\n";
+  const replaced = "# T\nONE\nTWO\nend\n";
+  for (const [inserted, expected] of [
+    ["# T\nnew 1\nnew 2\nnew 3\none\ntwo\nend\n", "# T\nnew 1\nnew 2\nnew 3\nONE\nTWO\nend\n"],
+    ["# T\none\ntwo\nnew\nend\n", "# T\nONE\nTWO\nnew\nend\n"],
+  ] as const) {
+    for (const [local, remote] of [[inserted, replaced], [replaced, inserted]] as const) {
+      const resolution = resolveV4Conflict({
+        policy: "merge", path: "a.md", localMtime: 1, remoteMtime: 2, baseBytes: text(base), localBytes: text(local), remoteBytes: text(remote),
+      });
+      assert.equal(new TextDecoder().decode(resolution.mergedBytes), expected);
+    }
+  }
+});
+
 test("v4 merge combines non-overlapping text edits and falls back for overlap", () => {
   const clean = resolveV4Conflict({
     policy: "merge",

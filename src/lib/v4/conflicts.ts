@@ -41,7 +41,9 @@ function cleanThreeWayMerge(baseText: string, localText: string, remoteText: str
   const disjoint = local.end <= remote.start || remote.end <= local.start;
   if (!disjoint) return null;
   const merged = [...base];
-  for (const change of [local, remote].sort((a, b) => b.start - a.start)) {
+  // From the end backwards. Lines inserted right above replaced lines start at the same place, and inserting
+  // them first would move the lines that are to be replaced.
+  for (const change of [local, remote].sort((a, b) => b.start - a.start || b.end - a.end)) {
     merged.splice(change.start, change.end - change.start, ...change.replacement);
   }
   return merged.join("\n");
