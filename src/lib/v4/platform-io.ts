@@ -175,46 +175,49 @@ export function createV4PlatformIo(options: V4PlatformIoOptions): V4PlatformIo {
   // Normalize absolute vault adapter paths against the known Desktop vault root.
   // The root itself may be a user-configured junction; links INSIDE the vault
   // are not trusted to resolve to user-owned vault content.
-  const assertDesktopPathSafe = async (logical: string, mustExist = false): Promise<void> => {
+  // Checked in one synchronous pass: in Obsidian's window every awaited file call costs milliseconds, which
+  // made these checks the slowest part of receiving a file, and yielding would let a path change in between.
+  const assertDesktopPathsSafe = async (logicals: readonly string[], mustExist = false): Promise<void> => {
     if (!options.desktopRootPath) return // compatibility for isolated platform-IO tests
-    const [fs, pathModule] = await Promise.all([desktopFs(), desktopPath()])
+    const [fsSync, pathModule] = await Promise.all([desktopFsSync(), desktopPath()])
     const root = pathModule.resolve(options.desktopRootPath)
-    const requested = pathModule.resolve(full(logical))
-    const relative = pathModule.relative(root, requested)
-    if (relative === "" || relative === ".." || relative.startsWith(".." + pathModule.sep) || pathModule.isAbsolute(relative)) {
-      throw new V4ManualRecoveryRequiredError(logical, "path leaves the configured vault")
-    }
-    // Verify configured root is real before trusting any descendant.
-    const realRoot = await fs.realpath(root)
-    const rootStat = await fs.stat(realRoot)
-    if (!rootStat.isDirectory()) throw new V4ManualRecoveryRequiredError(logical, "vault root is not a directory")
-    let current = root
-    const segments = relative.split(pathModule.sep)
-    for (const [index, segment] of segments.entries()) {
-      current = pathModule.join(current, segment)
-      let info: Awaited<ReturnType<typeof fs.lstat>>
-      try { info = await fs.lstat(current) }
-      catch (error) {
-        if ((error as { code?: string }).code !== "ENOENT") throw error
-        if (mustExist) throw new V4ManualRecoveryRequiredError(logical, "required file is missing")
-        break
+    const outside = (relative: string): boolean =>
+      relative === ".." || relative.startsWith(".." + pathModule.sep) || pathModule.isAbsolute(relative)
+    let realRoot: string | undefined
+    const safeDirectories = new Set<string>()
+    for (const logical of logicals) {
+      const relative = pathModule.relative(root, pathModule.resolve(full(logical)))
+      if (relative === "" || outside(relative)) throw new V4ManualRecoveryRequiredError(logical, "path leaves the configured vault")
+      // Verify configured root is real before trusting any descendant.
+      if (realRoot === undefined) {
+        realRoot = fsSync.realpathSync.native(root)
+        if (!fsSync.statSync(realRoot).isDirectory()) throw new V4ManualRecoveryRequiredError(logical, "vault root is not a directory")
       }
-      if (info.isSymbolicLink()) throw new V4ManualRecoveryRequiredError(logical, "symlink or junction prevents safe vault IO")
-      if (index < segments.length - 1 && !info.isDirectory()) {
-        throw new V4ManualRecoveryRequiredError(logical, "non-directory path component")
-      }
-      const actual = await fs.realpath(current)
-      const inside = pathModule.relative(realRoot, actual)
-      if (inside === ".." || inside.startsWith(".." + pathModule.sep) || pathModule.isAbsolute(inside)) {
-        throw new V4ManualRecoveryRequiredError(logical, "path resolves outside the vault")
+      let current = root
+      const segments = relative.split(pathModule.sep)
+      for (const [index, segment] of segments.entries()) {
+        current = pathModule.join(current, segment)
+        if (index < segments.length - 1 && safeDirectories.has(current)) continue
+        const info = fsSync.lstatSync(current, { throwIfNoEntry: false })
+        if (!info) {
+          if (mustExist) throw new V4ManualRecoveryRequiredError(logical, "required file is missing")
+          break
+        }
+        if (info.isSymbolicLink()) throw new V4ManualRecoveryRequiredError(logical, "symlink or junction prevents safe vault IO")
+        if (index < segments.length - 1 && !info.isDirectory()) {
+          throw new V4ManualRecoveryRequiredError(logical, "non-directory path component")
+        }
+        if (outside(pathModule.relative(realRoot, fsSync.realpathSync.native(current)))) {
+          throw new V4ManualRecoveryRequiredError(logical, "path resolves outside the vault")
+        }
+        if (info.isDirectory()) safeDirectories.add(current)
       }
     }
   }
+  const assertDesktopPathSafe = (logical: string, mustExist = false): Promise<void> => assertDesktopPathsSafe([logical], mustExist)
   const assertRecoveryPaths = async (stagePath: string, targetPath: string): Promise<void> => {
     if (!desktopReady || !options.desktopRootPath) throw new V4ManualRecoveryRequiredError(targetPath, "vault root is not verifiable")
-    for (const logical of [stagePath, stagePath + ".target-backup", stagePath + ".replacement-residue", targetPath]) {
-      await assertDesktopPathSafe(logical)
-    }
+    await assertDesktopPathsSafe([stagePath, stagePath + ".target-backup", stagePath + ".replacement-residue", targetPath])
   }
   const assertRecoveryPathsSync = (
     stagePath: string, targetPath: string,

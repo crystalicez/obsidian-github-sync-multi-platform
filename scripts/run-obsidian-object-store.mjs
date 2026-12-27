@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Real installed Obsidian, two disposable vaults and profiles, syncing through a simulated S3 server on
 // this computer. Proves the native Settings page, SecretStorage, requestUrl and desktop file handling.
-// It does not measure a storage provider. Run `pnpm build` first.
-// Usage: node scripts/run-obsidian-object-store.mjs [--notes=300] [--screenshot=<file.png>]
+// With --provider, the storage named in .env.r2-spike is used through a local proxy that holds its keys.
+// Run `pnpm build` first.
+// Usage: node scripts/run-obsidian-object-store.mjs [--provider] [--notes=300] [--large=50] [--screenshot=<file.png>]
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
 import { randomBytes } from "node:crypto"
@@ -18,6 +19,7 @@ const pluginId = "encrypted-github-sync-multi-platform"
 const exe = "C:\\Program Files\\Obsidian\\Obsidian.exe"
 const option = name => process.argv.find(value => value.startsWith(`--${name}=`))?.slice(name.length + 3)
 const notes = Number(option("notes") ?? 300)
+const largeMiB = Number(option("large") ?? 50)
 const passphrase = "synthetic passphrase", secret = "synthetic-storage-secret"
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 let port = 30000 + (process.pid % 24000)
@@ -91,7 +93,7 @@ async function contents(vault) {
 }
 
 /** Fills in the real Settings page, runs the storage check and saves. */
-const configure = endpoint => inApp(async (plugin, page, values) => {
+const configure = server => inApp(async (plugin, page, values) => {
   app.setting.open()
   app.setting.openTabById("encrypted-github-sync-multi-platform")
   const tab = plugin.settingTab.containerEl
@@ -112,7 +114,7 @@ const configure = endpoint => inApp(async (plugin, page, values) => {
     .find(text => /^(Storage (works|check failed|denied|rejected)|Bucket not found)/u.test(text)), "storage check")
   row("Sync storage").scrollIntoView()
   return result
-}, { Endpoint: endpoint, Bucket: "vault", Folder: "notes", "Access key ID": "test-id", "Secret access key": secret, "Encryption passphrase": passphrase })
+}, { Endpoint: server.endpoint, Bucket: "vault", Folder: server.prefix ?? "notes", "Access key ID": "test-id", "Secret access key": secret, "Encryption passphrase": passphrase })
 /** Newer Obsidian versions show Settings in a window of its own. */
 async function screenshotSettings(file) {
   const list = await fetch(`http://127.0.0.1:${port}/json/list`).then(response => response.json())
@@ -125,6 +127,8 @@ async function screenshotSettings(file) {
   view.close()
 }
 const save = () => inApp(async (plugin, page) => {
+  // Every sync is started and timed below; an automatic one would get in the way.
+  Object.assign(plugin.settingTab.tempSettings, { syncOnStartup: false, syncOnLocalChange: false, scheduledSyncEnabled: false })
   ;[...plugin.settingTab.containerEl.querySelectorAll("button")].find(item => item.textContent.trim() === "Save changes").click()
   await page.until(() => plugin.settings.storageProvider === "s3" && !plugin.settingTab.isDirty(), "settings save")
   app.setting.close()
@@ -146,19 +150,23 @@ try {
   const base = path.join(root, ".tmp", "obsidian-object-store")
   await mkdir(base, { recursive: true })
   runRoot = await mkdtemp(path.join(base, "run-"))
-  const outfile = path.join(runRoot, "fake-s3.mjs")
-  await build({ entryPoints: [path.join(root, "tests/object-store/fake-s3.ts")], outfile, bundle: true, platform: "node", format: "esm" })
-  server = await (await import(pathToFileURL(outfile).href)).startFakeS3({ basePath: "/storage/v1/s3" })
+  const provider = process.argv.includes("--provider")
+  const outfile = path.join(runRoot, "server.mjs")
+  await build({ entryPoints: [path.join(root, provider ? "poc/r2-spike/signing-proxy.ts" : "tests/object-store/fake-s3.ts")], outfile, bundle: true, platform: "node", format: "esm" })
+  const module = await import(pathToFileURL(outfile).href)
+  server = provider ? await module.startSigningProxy(module.targetFromEnv()) : await module.startFakeS3({ basePath: "/storage/v1/s3" })
 
   const a = await device(runRoot, "a"), b = await device(runRoot, "b")
   await mkdir(path.join(a.vault, "Bulk"))
   for (let n = 0; n < notes; n++) await writeFile(path.join(a.vault, "Bulk", `Note ${n}.md`), randomBytes(1024).toString("hex"))
   await writeFile(path.join(a.vault, "รูป ภาพ.png"), randomBytes(20 * 1024 * 1024))
+  const large = randomBytes(largeMiB * 1024 * 1024)
+  await writeFile(path.join(a.vault, "large.pdf"), large)
   await writeFile(path.join(a.vault, "empty.md"), "")
 
   const timing = {}
   await launch(a)
-  assert.match(await configure(server.endpoint), /works and is empty/u)
+  assert.match(await configure(server), /works and is empty/u)
   if (option("screenshot")) await screenshotSettings(option("screenshot"))
   await save()
   timing.firstSyncMs = await sync()
@@ -166,7 +174,7 @@ try {
   await stop()
 
   await launch(b)
-  assert.match(await configure(server.endpoint), /opens the existing/u)
+  assert.match(await configure(server), /opens the existing/u)
   await save()
   timing.secondDeviceMs = await sync()
   assert.deepEqual(await contents(b.vault), await contents(a.vault))
@@ -174,6 +182,12 @@ try {
   await unlink(path.join(b.vault, "Bulk", "Note 1.md"))
   await sleep(1500) // Obsidian's file watcher
   timing.editMs = await sync()
+  const sentBefore = server.traffic?.sent
+  // Like annotating a PDF: a few bytes are inserted in the middle and some are appended.
+  await writeFile(path.join(b.vault, "large.pdf"), Buffer.concat([large.subarray(0, large.length / 2), randomBytes(100), large.subarray(large.length / 2), randomBytes(5000)]))
+  await sleep(1500)
+  timing.largeEditMs = await sync()
+  if (server.traffic) timing.largeEditSentBytes = server.traffic.sent - sentBefore
   await stop()
 
   // A restart must restore the credentials from SecretStorage.
@@ -183,12 +197,12 @@ try {
   assert.deepEqual(await contents(a.vault), await contents(b.vault))
   assert.equal(await readFile(path.join(a.vault, "Bulk", "Note 0.md"), "utf8"), "edited on b")
   passed = true
-  console.log(JSON.stringify({ obsidianObjectStore: "PASS", notes, ...timing, failedRequests: server.log.filter(entry => entry.status >= 400 && entry.status !== 404 && entry.status !== 412).length }))
+  console.log(JSON.stringify({ obsidianObjectStore: "PASS", storage: provider ? "provider" : "simulated", notes, largeMiB, ...timing, failedRequests: server.log.filter(entry => entry.status >= 400 && entry.status !== 404 && entry.status !== 412).length }))
 } catch (error) {
   console.error(`FAIL: ${error instanceof Error ? error.message : error}`)
 } finally {
   await stop()
-  await server?.close()
+  await server?.close().catch(error => { passed = false; console.error(`FAIL: ${error.message}`) })
   if (runRoot) await rm(runRoot, { recursive: true, force: true, maxRetries: 16, retryDelay: 260 })
   if (!passed) process.exitCode = 1
 }
