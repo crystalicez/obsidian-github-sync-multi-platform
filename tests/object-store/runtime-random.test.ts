@@ -31,7 +31,7 @@ test("everyday syncs need few requests", () => withServer(async (server, device)
 
 test("random edits, crashes, races and cleanups on three devices always converge without losing an edit", async () => {
   let time = Date.UTC(2026, 0, 1)
-  let seed = 20261228
+  let seed = Number(process.env["SYNC_TEST_SEED"] ?? 20261228)
   const random = (limit: number): number => {
     seed = (Math.imul(seed, 1_103_515_245) + 12_345) & 0x7fffffff
     return Math.floor(seed / 0x7fffffff * limit) % limit
