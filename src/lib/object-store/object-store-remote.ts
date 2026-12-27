@@ -295,6 +295,8 @@ export class ObjectStoreRemote implements V4RemoteClient {
     return tree
   }
 
+  async uploadCommit(sha: string): Promise<void> { await this.pending.get(sha)?.writer.finish() }
+
   async createGitRef(sha: string): Promise<void> { await this.publish(sha, null) }
 
   async updateGitRef(sha: string, expectedSha?: string): Promise<void> { await this.publish(sha, expectedSha) }

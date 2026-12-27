@@ -736,7 +736,7 @@ export class SnapshotWriter {
     return ref
   }
 
-  /** Call once, after every `add` has settled. */
+  /** Call after every `add` has settled. Another call only waits for the same uploads. */
   async finish(): Promise<void> {
     await this.flush().catch(() => undefined) // The same failure is reported by done().
     await this.uploads.done()

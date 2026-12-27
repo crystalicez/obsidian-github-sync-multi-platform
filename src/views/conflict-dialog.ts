@@ -12,8 +12,8 @@ const CONTEXT_LINES = 2
 const MAX_SHOWN_LINES = 400
 
 /** Asks which version to keep. Closing the question or stopping the sync rejects with a cancellation. */
-export function askConflict(app: App, input: { path: string; remoteName: string; details: V4ConflictDetails; signal: AbortSignal }): Promise<ConflictAnswer> {
-  const { path, remoteName, details, signal } = input
+export function askConflict(app: App, input: { path: string; remoteName: string; details: V4ConflictDetails; similar: number; signal: AbortSignal }): Promise<ConflictAnswer> {
+  const { path, remoteName, details, similar, signal } = input
   const { local, remote } = details
   throwIfV4Aborted(signal)
   return new Promise((resolve, reject) => {
@@ -62,10 +62,10 @@ export function askConflict(app: App, input: { path: string; remoteName: string;
     }
 
     let all: HTMLInputElement | undefined
-    if (details.similarRemaining > 0) {
+    if (similar > 0) {
       const label = contentEl.createEl("label", { cls: "github-sync-conflict__all-label" })
       all = label.createEl("input", { cls: "github-sync-conflict__all", attr: { type: "checkbox" } })
-      const files = `${details.similarRemaining} more ${details.similarRemaining === 1 ? "file" : "files"}`
+      const files = `${similar} more ${similar === 1 ? "file" : "files"}`
       label.createEl("span", { text: local && remote ? `Do the same for ${files} changed on both sides` : `Do the same for ${files} ${local ? `deleted in ${remoteName}` : "deleted on this device"}` })
     }
 

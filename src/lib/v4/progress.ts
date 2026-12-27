@@ -48,6 +48,8 @@ export interface V4SyncProgressSnapshot {
   errorMessage?: string | undefined;
   failurePhase?: V4SyncPhase | undefined;
   failurePath?: string | undefined;
+  /** The run can no longer be stopped and ends by itself. */
+  finishing?: boolean | undefined;
 }
 
 export type V4SyncProgressPatch = Partial<Omit<V4SyncProgressSnapshot, "pull" | "push" | "timings" | "totalElapsedMs">> & {
@@ -124,7 +126,8 @@ function immediateMetadataEqual(left: V4SyncProgressSnapshot, right: V4SyncProgr
     && left.lastSyncTime === right.lastSyncTime
     && left.errorMessage === right.errorMessage
     && left.failurePhase === right.failurePhase
-    && left.failurePath === right.failurePath;
+    && left.failurePath === right.failurePath
+    && left.finishing === right.finishing;
 }
 
 function phaseOrLifecycleTransitioned(left: V4SyncProgressSnapshot, right: V4SyncProgressSnapshot): boolean {

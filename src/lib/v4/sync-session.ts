@@ -22,7 +22,7 @@ import { assertV4LocalTargetPrecondition, createV4LocalIo, V4LocalTargetChangedE
 import { trashV4LocalUserFile } from "./local-delete-policy"
 import { bucketForV4PathId, normalizeV4VaultPath } from "./paths"
 import { computeV4GitBlobSha1 } from "./git-blob-identity"
-import { planV4Sync, type V4LogicalFile, type V4PlannedChange, type V4SyncOperation } from "./planner"
+import { planV4Sync, type V4LogicalFile, type V4PlannedChange, type V4PlannedConflict, type V4SyncOperation } from "./planner"
 import { assertV4RemoteRecordSet, buildV4RemoteMetadata, decodeV4RemoteHead, decodeV4RemoteShard, v4RemoteShardPath } from "./remote-index"
 import { effectiveV4PathLayout, expectedV4PathLayout, V4_CONFIG_PATH, V4_HEAD_PATH, V4_ROOT, type V4RemoteConfig, type V4RemoteHead } from "./protocol-types"
 import { loadV4RemoteConfig, loadV4RemoteState, remoteV4StateFromLocalIndex, type V4RemoteState } from "./remote-loader"
@@ -75,6 +75,8 @@ export interface V4SessionGithub extends V4GitTreeGithub {
    */
   putContent?(source: V4ContentSource): Promise<{ sha: string; sha256: string; size: number }>
   readContent?(path: string, commitSha: string, local?: V4ContentSource): Promise<AsyncIterable<Uint8Array> | null>
+  /** Sends content of a commit that is still held back, because publishing it can no longer be stopped. */
+  uploadCommit?(sha: string): Promise<void>
 }
 
 export function sameV4ActiveDestinationConfig(actual: V4RemoteConfig, expected: V4RemoteConfig): boolean {
@@ -98,8 +100,10 @@ export interface V4ConflictDetails {
   /** Absent when the file was deleted on that side. */
   local?: { size: number; mtime: number }
   remote?: { size: number; mtime: number }
-  /** Later conflicts of this run in which the same side deleted its file, or neither did. */
-  similarRemaining: number
+  /** Identifies this file together with the content on both sides. */
+  key: string
+  /** Keys of the later conflicts of this run in which the same side deleted its file, or neither did. */
+  similar: readonly string[]
   readLocal(): Promise<Uint8Array>
   readRemote(): Promise<Uint8Array>
 }
@@ -124,6 +128,8 @@ export interface V4SyncSessionInput {
   onDecryptionMeasured?: (milliseconds: number) => void
   onEncryptionMeasured?: (milliseconds: number) => void
   onHashingMeasured?: (milliseconds: number) => void
+  /** Called right before the first step that cannot be taken back. A stop has no effect after it. */
+  onFinishing?: () => void
   runState?: V4SyncRunState | undefined
   recoveryStore?: V4RecoveryStore | undefined
   recoveredLocalState?: V4RecoverySnapshot | undefined
@@ -304,6 +310,10 @@ function recordPaths(record: V4IndexFileRecord): string[] {
   return record.storage === "chunked" ? record.partPaths ?? [] : [record.remotePath]
 }
 
+function conflictKey({ fileId, path, local, remote }: V4PlannedConflict): string {
+  return JSON.stringify([fileId, path, local && [local.path, local.hash], remote && [remote.path, remote.hash]])
+}
+
 function descriptorFor(record: V4IndexFileRecord) {
   return {
     remotePath: record.remotePath,
@@ -452,6 +462,11 @@ export class V4SyncSession {
     } catch {
       // Progress is observational and must never affect sync behavior.
     }
+  }
+
+  private beginFinishing(): void {
+    throwIfV4Aborted(this.input.signal)
+    this.input.onFinishing?.()
   }
 
   async sync(options: {
@@ -879,7 +894,8 @@ export class V4SyncSession {
         resolution = await this.input.askConflict({ path: conflict.path, localMtime: local?.mtime ?? 0, remoteMtime: remoteFile?.mtime ?? 0 }, {
           ...(local ? { local: { size: local.size, mtime: local.mtime } } : {}),
           ...(remoteFile ? { remote: { size: remoteFile.size, mtime: remoteFile.mtime } } : {}),
-          similarRemaining: plan.conflicts.slice(conflictIndex + 1).filter(other => !other.local === !local && !other.remote === !remoteFile).length,
+          key: conflictKey(conflict),
+          similar: plan.conflicts.slice(conflictIndex + 1).filter(other => !other.local === !local && !other.remote === !remoteFile).map(conflictKey),
           readLocal: () => this.readLocal(local!.path),
           readRemote: async () => remoteBytes = await this.readRecord(remoteRecord!, remoteCommitSha),
         })
@@ -1018,6 +1034,8 @@ export class V4SyncSession {
     // flow through the ordinary safe first-publication path (including recovery).
     if (batch.pushes.length === 0 && remote && options.operation !== "forcePush" && !externalReconciled) {
       if (this.input.recoveryStore && recoveryPlan) {
+        // A saved plan is also carried out at the next start, so it must not outlive a stopped Force Pull.
+        if (options.operation === "forcePull") this.beginFinishing()
         preserveStagesForRecovery = recoveryPlan.payload.mutations.length > 0
         let recovery = await this.input.recoveryStore.save({
           runId: batch.runId,
@@ -1418,6 +1436,9 @@ export class V4SyncSession {
       ...(recoveryPlan?.payload ?? { mutations: [], completedMutationIds: [] }),
       ...(publishedCreates.length ? { publishedCreates } : {}),
     }
+    await this.input.github.uploadCommit?.(candidate.commitSha)
+    // Once the remote may have changed, this device has to record what it holds.
+    this.beginFinishing()
     let recoverySnapshot = this.input.recoveryStore
       ? await this.input.recoveryStore.save({
         runId: batch.runId,
