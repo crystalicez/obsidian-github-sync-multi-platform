@@ -3,6 +3,7 @@ import test from "node:test"
 import { Modal, Notice, resetModalTestState, modalButtons } from "../stubs/obsidian"
 import { v4HistorySaveProblem } from "../../src/lib/v4/history-recovery"
 import type { HttpTransport } from "../../src/lib/object-store/s3-store"
+import { renderForceConfirm } from "../../src/views/force-confirm"
 import type { Device } from "./runtime-device"
 import { withServer } from "./runtime-device"
 import { fetchTransport } from "./fake-s3"
@@ -224,6 +225,34 @@ test("a version that cannot be saved because of storage or disk space says so", 
   assert.match((await problem())!, /no longer complete/u)
   offline = true
   assert.equal(await problem(), undefined, "a lost connection is not damage")
+}))
+
+test("the force dialog counts what changes while no other device has synced", () => withServer(async (_server, device) => {
+  const a = device("a")
+  const b = device("b")
+  for (const name of ["same", "edited", "gone", "removed"]) a.write(`${name}.md`, name)
+  await a.mustSync()
+  await b.mustSync()
+  // A phone learns the times of received files at its next look at the vault.
+  b.restart()
+  await b.mustSync()
+  assert.deepEqual(await b.runtime.forceImpact("forcePush"), { deleted: 0, replaced: 0, added: 0 })
+  b.write("edited.md", "edited on b")
+  b.write("new.md", "new")
+  b.remove("gone.md")
+  b.remove("removed.md")
+  assert.deepEqual(await b.runtime.forceImpact("forcePush"), { deleted: 2, replaced: 1, added: 1 })
+  assert.deepEqual(await b.runtime.forceImpact("forcePull"), { deleted: 1, replaced: 1, added: 2 })
+  const modal = new Modal({} as never)
+  renderForceConfirm(modal, {
+    operation: "forcePush", target: [], remoteName: "storage", localFileCount: 3, impact: b.runtime.forceImpact("forcePush"), onCancel() {}, onConfirm() {},
+  })
+  assert.match(modal.contentEl.flattenText(), /not known until storage is contacted/u)
+  await until(() => /In storage, 2 files will be deleted, up to 1 file replaced and 1 file added\./u.test(modal.contentEl.flattenText()))
+
+  a.write("same.md", "changed by a")
+  await a.mustSync()
+  assert.equal(await b.runtime.forceImpact("forcePull"), undefined, "storage has changes that this device does not know")
 }))
 
 test("the first sync asks before it combines two vaults", () => withServer(async (server, device) => {

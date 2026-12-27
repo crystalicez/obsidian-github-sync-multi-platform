@@ -50,7 +50,7 @@ function setupUi() {
     createHistoryService: async () => { throw new Error("test history unavailable") },
     manualSync: () => run("manual"), startupSync: () => run("startup"),
     scheduledSync: () => run("scheduled"),
-    forcePush: () => run("forcePush"), forcePull: () => run("forcePull"),
+    forcePush: () => run("forcePush"), forcePull: () => run("forcePull"), forceImpact: async () => undefined,
     dispose() { disposed = true },
     credentialsChanged() {},
     enqueueModify() {}, enqueueDelete() {}, enqueueRename() {},

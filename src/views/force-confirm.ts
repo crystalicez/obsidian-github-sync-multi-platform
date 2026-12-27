@@ -1,4 +1,5 @@
 import type { Modal } from "obsidian"
+import type { V4ForceImpact } from "../lib/v4/force-impact"
 
 export interface ForceConfirmContent {
   operation: "forcePush" | "forcePull"
@@ -6,6 +7,8 @@ export interface ForceConfirmContent {
   target: string[]
   remoteName: string
   localFileCount: number
+  /** Resolves with undefined when the numbers cannot be told in advance. */
+  impact: Promise<V4ForceImpact | undefined>
   onCancel(): void
   onConfirm(): void
 }
@@ -25,11 +28,17 @@ export function renderForceConfirm(modal: Modal, content: ForceConfirmContent): 
       : `Makes this vault the same as ${remoteName}. Files that exist only here are deleted, and changes that were not synced yet are lost.`,
   })
   for (const text of content.target) contentEl.createEl("p", { text })
-  contentEl.createEl("p", {
+  const effect = contentEl.createEl("p", {
+    attr: { role: "status" },
     text: push
       ? `This vault has ${files(localFileCount)}. How many files in ${remoteName} will be deleted or replaced is not known until ${remoteName} is contacted.`
       : `Up to ${files(localFileCount)} on this device can be deleted or replaced. The exact number is not known until ${remoteName} is contacted.`,
   })
+  content.impact.then(impact => {
+    if (!impact) return
+    const { deleted, replaced, added } = impact
+    effect.setText(`${push ? `In ${remoteName}` : "On this device"}, ${files(deleted)} will be deleted, up to ${files(replaced)} replaced and ${files(added)} added.`)
+  }, () => undefined)
   contentEl.createEl("p", { text: "To be asked again when many files would change, set “Abort when too many files change” in Settings.", cls: "setting-item-description" })
 
   const word = action.toLowerCase()

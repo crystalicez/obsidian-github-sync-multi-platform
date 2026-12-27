@@ -47,6 +47,7 @@ import {
 } from "./reencryption-candidate-ref-preflight"
 import { armV4ReencryptionSyncFence, assertV4ReencryptionSyncFenceClear, V4ReencryptionSyncFencedError, type V4ReencryptionSyncFenceReport } from "./reencryption-sync-fence"
 import type { V4InitiatorLocalReader } from "./reencryption-initiator-parity"
+import { v4ForceImpact, type V4ForceImpact } from "./force-impact"
 import { createV4StagingStore, type V4StagingStore } from "./staging-store"
 import { V4ProgressStore, type V4SyncProgressSnapshot } from "./progress"
 import { createV4RunDiagnostics } from "./run-diagnostics"
@@ -2325,6 +2326,20 @@ export class V4PluginRuntime {
   }
   forcePush(allowThresholdOverride = false): Promise<unknown> { return this.coordinator.run({ operation: "forcePush", trigger: "forcePush", allowThresholdOverride }) }
   forcePull(allowThresholdOverride = false): Promise<unknown> { return this.coordinator.run({ operation: "forcePull", trigger: "forcePull", allowThresholdOverride }) }
+
+  /**
+   * Counts what a force operation would change with one look at the remote. Undefined when that is not
+   * enough, such as after a sync of another device.
+   */
+  async forceImpact(operation: "forcePush" | "forcePull"): Promise<V4ForceImpact | undefined> {
+    const { settings, githubClient: github } = this.plugin
+    // Hidden files are not part of the file list used below.
+    if (!github || this.disposed || this.coordinator.isSyncing || settings.syncObsidianConfig || settings.syncBookmarks || settings.syncPlugins) return undefined
+    const index = await loadV4LocalIndex(this.adapter, V4_INDEX_ROOT)
+    if (!index.remoteCommitSha || index.repoId !== this.repoId(settings) || index.deviceId !== settings.vault) return undefined
+    if ((await github.getGitRefOrNull())?.sha !== index.remoteCommitSha) return undefined
+    return v4ForceImpact(operation, index, this.plugin.app.vault.getFiles(), this.scopePredicate(settings))
+  }
 
   async createHistoryService(): Promise<V4HistoryService> {
     this.assertNotDisposed()

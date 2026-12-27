@@ -1074,7 +1074,7 @@ export default class FastSync extends Plugin {
         finish()
       }
       renderForceConfirm(modal, {
-        operation, localFileCount, remoteName: remoteName(confirmedSettings),
+        operation, localFileCount, remoteName: remoteName(confirmedSettings), impact: confirmedRuntime.forceImpact(operation),
         target: [`${objectStorage ? "Bucket" : "Repository"}: ${repo}`, `${objectStorage ? "Folder" : "Branch"}: ${branch}`],
         onCancel: () => {
           modal.close()
