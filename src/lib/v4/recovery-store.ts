@@ -210,7 +210,10 @@ export function createV4RecoveryStore(options: {
   let savedGeneration: number | undefined
 
   return {
-    load,
+    async load() {
+      savedGeneration = undefined // What is found on disk now decides, for example after damage.
+      return load()
+    },
     async save(input) {
       if (input.payload && !isPayload(input.payload)) {
         throw new V4RecoveryRequiredError("V4 recovery payload shape is invalid.")
