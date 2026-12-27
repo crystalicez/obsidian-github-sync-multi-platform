@@ -744,7 +744,8 @@ export default class FastSync extends Plugin {
       prepared.encryptionPassphraseSecretId = this.createSecretId("encryption-passphrase")
     }
     for (const [key, idKey] of V4_STORAGE_SECRETS) {
-      prepared[idKey] ??= ""
+      // Only here has a missing ID a meaning (`adoptStoragePassphrase`); other settings stay as they are.
+      if (prepared.storageProvider === "s3") prepared[idKey] ??= ""
       if ((prepared[key] ?? "") !== (previous[key] ?? "") || (prepared[key] && !prepared[idKey])) {
         prepared[idKey] = prepared[key] ? this.createSecretId(key === "s3SecretAccessKey" ? "storage-secret" : "storage-passphrase") : ""
       }

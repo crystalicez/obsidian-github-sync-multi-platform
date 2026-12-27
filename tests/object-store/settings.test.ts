@@ -207,6 +207,18 @@ test("GitHub and object storage keep separate passphrases, and switching changes
   assert.doesNotMatch(JSON.stringify(disk.value), /for github|another/u)
 })
 
+test("saving GitHub settings of an earlier version adds nothing for object storage", async () => {
+  const { s3EncryptionPassphrase: _new, ...older } = DEFAULT_SETTINGS
+  const { plugin, disk } = pluginWith({ settings: { ...older, vault: "device-a", githubOwner: "o", githubRepo: "r", githubTokenSecretId: "t", encryptionPassphraseSecretId: "p" } })
+  await plugin.loadSettings()
+  await plugin.saveSettings({ ...plugin.settings, statusBarStatusEnabled: false })
+  assert.equal("s3EncryptionPassphraseSecretId" in disk.value!["settings"], false)
+  // Choosing object storage without a passphrase must not pick up the one of GitHub.
+  await plugin.saveSettings({ ...plugin.settings, ...settingsFor(), encryptionPassphrase: "for github", s3EncryptionPassphrase: "", githubTokenSecretId: plugin.settings.githubTokenSecretId, encryptionPassphraseSecretId: plugin.settings.encryptionPassphraseSecretId })
+  await plugin.loadSettings()
+  assert.deepEqual([plugin.settings.encryptionPassphrase, plugin.settings.s3EncryptionPassphrase], ["for github", ""])
+})
+
 test("the passphrase of the first object storage preview is carried over and kept for GitHub", async () => {
   const { s3EncryptionPassphrase: _new, githubToken: _token, encryptionPassphrase: _old, s3SecretAccessKey: _key, ...older } = settingsFor()
   const { plugin, secrets, disk } = pluginWith({ settings: { ...older, encryptionMode: "encrypted", githubTokenSecretId: "t", encryptionPassphraseSecretId: "p", s3SecretAccessKeySecretId: "s" } })
