@@ -1,6 +1,6 @@
 # S3 object-store spike (Supabase, R2) — 2026-12-27
 
-**Status:** isolated prototype. It is not wired into the plugin runtime, settings or release package. It has **not yet run against a real provider or on a physical phone**.
+**Status:** isolated prototype. It is not wired into the plugin runtime, settings or release package. It passed the decision gate on real Supabase Storage from Windows (Node). It has **not yet run on a physical phone, inside Obsidian, or against R2**.
 
 ## Why
 
@@ -31,6 +31,25 @@ No object is ever overwritten. The only atomic primitive is **create-if-absent**
 
 Code: `src/lib/object-store/`, tests: `tests/object-store/`, benchmark: `poc/r2-spike/`.
 
+## Real Supabase results — 2026-12-27
+
+Owner's Supabase project, home connection, Windows, Node `fetch`. Three runs with 1,000 notes of 2 KiB; one of them also moved 10 files of 2 MiB. Provider safety check passed, no retries, cleanup confirmed every time.
+
+| Step | Time over three runs | Requests |
+|---|---:|---:|
+| First push, 1,000 notes | 0.78–1.24 s | 3 |
+| Second device: unlock and read index | 0.92–1.38 s | 5 |
+| Second device: download all notes | 0.36–0.86 s | 1 |
+| No-op | 0.13–0.16 s | 1 |
+| Push one edited note | 0.46–0.69 s | 3 |
+| Second device: receive that edit | 0.61–0.71 s | 4 |
+| Push 10 media files, 20 MiB (one run) | 1.58 s | 6 |
+| Second device: receive them (one run) | 2.38 s | 7 |
+
+These times cover storage, encryption and hashing only. They exclude reading and writing a vault, Obsidian events, planning and the recovery journal.
+
+A signature failure in the first attempt came from a wrong region. Supabase accepts `auto` as well as the project's own region, so the region never has to be entered.
+
 ## Simulated results (not a provider measurement)
 
 Local server, 250 ms added to each request, unlimited bandwidth, 1,000 notes of 2 KiB. Real time also depends on bandwidth, TLS and distance.
@@ -58,13 +77,12 @@ The benchmark uses synthetic files, writes below one random prefix and deletes o
 
 ```
 R2_SPIKE_ENDPOINT=https://<PROJECT_REF>.storage.supabase.co/storage/v1/s3
-R2_SPIKE_REGION=<project region, for example ap-southeast-1>
 R2_SPIKE_BUCKET=<bucket>
 R2_SPIKE_ACCESS_KEY_ID=<access key id>
 R2_SPIKE_SECRET_ACCESS_KEY=<secret access key>
 ```
 
-For R2 the endpoint is `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` and the region may be omitted.
+For R2 the endpoint is `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`. Leave the region out for both providers; the default `auto` works.
 
 ```
 node poc/r2-spike/run.mjs --target=s3
@@ -80,6 +98,8 @@ Continue only if all of these hold on the real provider:
 2. First push of 1,000 notes takes at most 30 s.
 3. Pushing one edited note takes at most 2 s, on both Windows and Android.
 4. No failed checks or incomplete cleanup.
+
+**Status:** all met on Supabase from Windows. Android is still open.
 
 ## Not done
 

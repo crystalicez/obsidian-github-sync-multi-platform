@@ -30,7 +30,7 @@ class BenchmarkModal extends Modal {
     }
     field("Endpoint", "https://<project>.storage.supabase.co/storage/v1/s3", value => { this.endpoint = value })
     field("Bucket", "obsidian-sync-spike", value => { this.bucket = value })
-    field("Region", "Supabase project region; auto for R2", value => { this.region = value || "auto" })
+    field("Region", "auto (works for Supabase and R2)", value => { this.region = value || "auto" })
     field("Access key ID", "", value => { this.accessKeyId = value })
     field("Secret access key", "", value => { this.secretAccessKey = value }, true)
     const output = this.contentEl.createEl("pre")
