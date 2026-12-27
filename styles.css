@@ -1,26 +1,4 @@
 @charset "UTF-8";
-.obsidian-github-sync-multi-platform-ribbon-icon {
-  animation: rotate 2s linear infinite;
-  /* 旋转动画：2秒一圈，线性，无限循环 */
-}
-
-@keyframes rotate {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(-360deg);
-  }
-}
-.obsidian-github-sync-multi-platform-settings-tag .setting-item-name {
-  color: var(--interactive-accent);
-}
-
-.obsidian-github-sync-multi-platform-settings-support .ko-fi-logo {
-  height: 36px !important;
-  border: 0px !important;
-}
-
 .obsidian-github-sync-multi-platform-settings-debug {
   margin: var(--size-4-2);
   text-align: center;
@@ -76,15 +54,6 @@
   font-size: var(--font-ui-smaller);
   background-color: var(--background-secondary);
 }
-.obsidian-github-sync-multi-platform-settings table .no-columns-added {
-  padding: 15px;
-  text-align: center;
-  background-color: var(--background-secondary);
-}
-.obsidian-github-sync-multi-platform-settings table .no-columns-added p {
-  margin: 4px;
-  font-size: 10px;
-}
 .obsidian-github-sync-multi-platform-settings table thead {
   border-bottom: 1px solid var(--color-base-40) !important;
 }
@@ -103,66 +72,124 @@
 }
 
 
-.github-sync-force-confirm-slider {
-  position: relative;
-  height: 44px;
-  margin: 14px 0 10px;
-  overflow: hidden;
-  border: 1px solid var(--background-modifier-border);
-  border-radius: 6px;
+.github-sync-settings-banner {
+  position: sticky;
+  top: 0;
+  z-index: var(--layer-cover);
+}
+
+.github-sync-settings-dirty-banner {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--size-4-2);
+  padding: var(--size-4-3);
+  margin-bottom: var(--size-4-4);
+  border: 1px solid var(--interactive-accent);
+  border-left-width: 5px;
+  border-radius: var(--radius-m);
   background: var(--background-secondary);
-  cursor: grab;
-  user-select: none;
-  touch-action: none;
+  box-shadow: var(--shadow-s);
 }
 
-.github-sync-force-confirm-slider:active {
-  cursor: grabbing;
+.github-sync-settings-dirty-text {
+  font-weight: var(--font-semibold);
 }
 
-.github-sync-force-confirm-fill {
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 0%;
-  background: var(--interactive-accent);
-  opacity: 0.28;
-  transition: width 120ms ease;
+.github-sync-settings-dirty-buttons,
+.github-sync-settings-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--size-4-2);
 }
 
-.github-sync-force-confirm-handle {
-  position: absolute;
-  top: 4px;
-  left: 4px;
+.github-sync-settings-check {
+  overflow-wrap: anywhere;
+}
+
+.github-sync-settings-check.is-problem {
+  color: var(--text-error);
+}
+
+.github-sync-settings-check:empty {
+  display: none;
+}
+
+.github-sync-force-confirm__label {
+  display: block;
+  margin: var(--size-4-4) 0 var(--size-4-2);
+}
+
+.github-sync-force-confirm__input {
+  width: 100%;
+}
+
+.github-sync-conflict__path {
+  font-weight: var(--font-semibold);
+  overflow-wrap: anywhere;
+}
+
+.github-sync-conflict__versions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--size-4-2);
+  margin-bottom: var(--size-4-3);
+}
+
+.github-sync-conflict__version {
+  padding: var(--size-4-2) var(--size-4-3);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+}
+
+.github-sync-conflict__comparison {
+  max-height: 35vh;
+  overflow: auto;
+  margin-bottom: var(--size-4-3);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  padding: var(--size-4-2);
+  font-size: var(--font-ui-small);
+}
+
+.github-sync-conflict__comparison pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.github-sync-conflict__local,
+.github-sync-conflict__remote {
+  margin: var(--size-4-1) 0;
+  padding: var(--size-4-1) var(--size-4-2);
+  border-left: 3px solid var(--color-orange);
+  background: var(--background-secondary);
+}
+
+.github-sync-conflict__remote {
+  border-left-color: var(--color-blue);
+}
+
+.github-sync-conflict__side,
+.github-sync-conflict__context,
+.github-sync-conflict__hint {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+.github-sync-conflict__context {
+  padding-left: calc(var(--size-4-2) + 3px);
+}
+
+.github-sync-conflict__all-label {
   display: flex;
   align-items: center;
-  justify-content: center;
-  width: min(240px, calc(100% - 8px));
-  height: 34px;
-  padding: 0 12px;
-  border-radius: 5px;
-  background: var(--background-primary);
-  border: 1px solid var(--background-modifier-border);
-  box-shadow: var(--shadow-s);
-  font-size: var(--font-ui-small);
-  font-weight: var(--font-medium);
-  white-space: nowrap;
-  transition: transform 120ms ease;
+  gap: var(--size-4-2);
 }
 
-.github-sync-force-confirm-slider.is-complete {
-  border-color: var(--interactive-accent);
-  cursor: default;
-}
-
-.github-sync-force-confirm-slider.is-complete .github-sync-force-confirm-handle {
-  color: var(--text-on-accent);
-  background: var(--interactive-accent);
-  border-color: var(--interactive-accent);
-}
-
-.github-sync-force-confirm-unlocked {
-  color: var(--text-accent);
-  font-size: var(--font-ui-small);
+.github-sync-conflict .modal-button-container {
+  flex-wrap: wrap;
 }
 
 .github-sync-rekey {
@@ -212,10 +239,12 @@
   margin-top: var(--size-4-3);
 }
 
+/* The layout follows the width of the pane, not of the window: Sync Center often sits in the sidebar. */
 .github-sync-center {
+  container-type: inline-size;
   padding: var(--size-4-3);
   height: 100%;
-  overflow: hidden;
+  overflow: auto;
   display: flex;
   flex-direction: column;
 }
@@ -224,26 +253,35 @@
 .github-sync-center__actions,
 .github-sync-center__pager {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--size-4-2);
 }
 
 .github-sync-center__header {
+  flex: 0 0 auto;
   justify-content: space-between;
-  flex-wrap: wrap;
+}
+
+.github-sync-center__header h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .github-sync-center__layout {
   display: grid;
-  grid-template-columns: minmax(220px, 0.8fr) minmax(300px, 1.2fr);
+  grid-template-columns: minmax(200px, 0.8fr) minmax(280px, 1.2fr);
   gap: var(--size-4-3);
-  flex: 1;
+  flex: 1 0 320px;
   min-height: 0;
-  height: auto;
 }
 
 .github-sync-center__master,
 .github-sync-center__detail {
+  min-width: 0;
+  /* Fills the pane, but never grows with its content. */
+  height: 0;
+  min-height: 100%;
   overflow: auto;
   border: 1px solid var(--background-modifier-border);
   border-radius: var(--radius-m);
@@ -254,7 +292,10 @@
 .github-sync-center__change {
   display: flex;
   width: 100%;
+  height: auto;
+  min-height: var(--input-height);
   text-align: left;
+  white-space: normal;
   padding: var(--size-4-2);
   margin-bottom: 2px;
   border: 0;
@@ -268,7 +309,18 @@
 
 .github-sync-center__change {
   align-items: center;
+  justify-content: flex-start;
   gap: var(--size-4-2);
+}
+
+.github-sync-center__change span:last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.github-sync-center__row.is-selected,
+.github-sync-center__change.is-selected {
+  background: var(--background-modifier-active-hover);
 }
 
 .github-sync-center__row-title {
@@ -283,9 +335,11 @@
 
 .github-sync-center__error {
   color: var(--text-error);
+  overflow-wrap: anywhere;
 }
 
 .github-sync-center__badge {
+  flex: 0 0 auto;
   min-width: 4.8em;
   font-size: var(--font-ui-smaller);
   color: var(--text-muted);
@@ -294,8 +348,6 @@
 .github-sync-center__text-preview {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  max-height: 60vh;
-  overflow: auto;
 }
 
 .github-sync-center__preview img {
@@ -303,10 +355,14 @@
   height: auto;
 }
 
+.github-sync-center__back {
+  display: none;
+}
+
 .github-sync-center__progress {
   flex: 0 0 auto;
   margin: var(--size-4-2) 0 var(--size-4-3);
-  padding: var(--size-4-3);
+  padding: var(--size-4-2) var(--size-4-3);
   border: 1px solid var(--background-modifier-border);
   border-left: 3px solid var(--interactive-accent);
   border-radius: var(--radius-m);
@@ -344,6 +400,7 @@
 }
 
 .github-sync-center__progress-direction {
+  flex-wrap: wrap;
   justify-content: space-between;
   min-width: 0;
 }
@@ -368,21 +425,19 @@
   margin-top: var(--size-4-2);
 }
 
+/* No error-coloured background: it has the same colour as the error text. */
 .github-sync-center__failure {
   margin-top: var(--size-4-2);
-  padding: var(--size-4-2);
-  border-radius: var(--radius-s);
-  background: var(--background-modifier-error);
 }
 
-.github-sync-center__timings {
-  margin-top: var(--size-4-3);
-  padding-top: var(--size-4-2);
-  border-top: 1px solid var(--background-modifier-border);
+.github-sync-center__technical {
+  margin-top: var(--size-4-2);
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
 }
 
-.github-sync-center__timings:empty {
-  display: none;
+.github-sync-center__technical > summary {
+  cursor: var(--cursor);
 }
 
 .github-sync-center__timing {
@@ -394,29 +449,30 @@
 }
 
 .github-sync-center__timing-duration {
-  flex: 0 0 auto;
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
 
-@media (max-width: 700px) {
-  .github-sync-center {
-    overflow: auto;
-  }
+/* One pane at a time: the list, or what was opened from it. */
+@container (max-width: 600px) {
   .github-sync-center__layout {
-    grid-template-columns: 1fr;
-    height: auto;
+    display: block;
+    flex: 0 0 auto;
   }
   .github-sync-center__master,
   .github-sync-center__detail {
-    max-height: 55vh;
+    height: auto;
+    min-height: 0;
+    overflow: visible;
+    border: 0;
+    padding: 0;
+  }
+  .github-sync-center__layout.is-detail-open .github-sync-center__master,
+  .github-sync-center__layout:not(.is-detail-open) .github-sync-center__detail {
+    display: none;
+  }
+  .github-sync-center__back {
+    display: inline-flex;
+    margin-bottom: var(--size-4-2);
   }
 }
-
-@media (max-width: 480px) {
-  .github-sync-center__progress-directions {
-    grid-template-columns: 1fr;
-  }
-}
-
-/*# sourceMappingURL=styles.css.map */

@@ -244,6 +244,16 @@ export default class FastSync extends Plugin {
     })
 
     this.addCommand({
+      id: "stop-sync",
+      name: "GitHub Sync: Stop current sync",
+      checkCallback: checking => {
+        if (!this.v4Runtime?.isSyncing) return false
+        if (!checking) this.v4Runtime.cancelSync()
+        return true
+      },
+    })
+
+    this.addCommand({
       id: "force-pull-all-files",
       name: "GitHub Sync: Force Pull (Overwrite Local)",
       callback: () => void this.showForceConfirm("forcePull"),

@@ -23,7 +23,8 @@ import { assertV4ActiveDestinationBaseline, sameV4ActiveDestinationConfig, asser
 import type { V4ConflictResolution } from "./conflicts"
 import { V4SyncCoordinator, type V4CoordinatorExecutionResult, type V4QueuedChange, type V4SyncRequest } from "./sync-coordinator"
 import { expectedV4PathLayout, V4_FORMAT_VERSION, V4_CONFIG_PATH, V4_HEAD_PATH, type V4RemoteConfig, type V4StorageMode } from "./protocol-types"
-import { V4HistoryNotInitializedError, V4HistoryService } from "./history-service"
+import { V4HistoryNotInitializedError, V4HistoryService, type V4HistoryChange, type V4HistoryCommit } from "./history-service"
+import { saveV4HistoryVersion } from "./history-recovery"
 import type { V4SessionVault } from "./local-io"
 import { createV4ContentSource, createV4WholeBufferContentSource, DEFAULT_V4_WHOLE_BUFFER_CEILING_BYTES, type V4ContentSource } from "./content-source"
 import { createV4PlatformIo, V4ManualRecoveryRequiredError, type V4BinaryAdapterLike, type V4PlatformIo } from "./platform-io"
@@ -62,6 +63,8 @@ import { sanitizeV4SettingsForPersistence } from "./secrets"
 import { protectedV4InstalledSettings, resolveV4InstalledActiveIndexRoot, V4_INSTALLED_ACTIVE_ROUTE_PATH, V4InstalledActiveIndexRecoveryError, type V4InstalledActiveRouteObservation } from "./reencryption-installed-active-route"
 import { discoverV4InstalledSettingsIntent, V4_INSTALLED_CUTOVER_INTENT_PATH } from "./reencryption-installed-settings-cutover"
 import { discoverV4InstalledSecretIdentity, installedSecretReceiptRoot } from "./reencryption-installed-secret"
+import { askConflict } from "../../views/conflict-dialog"
+import { remoteName } from "../../views/format"
 import { V4_RUNTIME_INDEX_ROOT } from "./reencryption-index-root"
 import { inspectV4ReencryptionColdStartIndexRoute, type V4ReencryptionColdStartRouteReport } from "./reencryption-runtime-index-route"
 import { decodeV4ReencryptionCutoverCandidateManifest } from "./reencryption-cutover-candidate-manifest"
@@ -2312,6 +2315,7 @@ export class V4PluginRuntime {
   }
 
   manualSync(): Promise<unknown> { return this.coordinator.run({ operation: "normal", trigger: "manual" }) }
+  cancelSync(): boolean { return this.coordinator.cancelActive() }
   startupSync(): Promise<unknown> { return this.coordinator.run({ operation: "normal", trigger: "startup" }) }
   scheduledSync(): Promise<unknown> {
     if (this.reencryptionSyncFenced) return Promise.resolve({ status: "skipped", changedFiles: 0 })
@@ -2330,6 +2334,15 @@ export class V4PluginRuntime {
       ? await this.keyringForConfig(config, await this.passphraseFor(this.plugin.githubClient, this.plugin.settings))
       : undefined
     return new V4HistoryService({ github: this.plugin.githubClient, config, keyring })
+  }
+
+  /** Saves an old version as a new file and returns its path. */
+  async saveHistoryVersion(service: V4HistoryService, commit: V4HistoryCommit, change: V4HistoryChange, options: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void } = {}): Promise<string> {
+    this.assertNotDisposed()
+    return saveV4HistoryVersion({
+      io: this.sessionVault(() => true), service, commit, change, ...options,
+      createBinary: (path, bytes) => this.plugin.app.vault.createBinary(path, bytes.slice().buffer),
+    })
   }
 
   async fileIdForPath(path: string): Promise<string | null> {
@@ -2891,6 +2904,8 @@ export class V4PluginRuntime {
       throwIfV4Aborted(signal)
       let lastError: unknown
       let progressAttempt = 0
+      /** Answers the user gave for all conflicts of a kind, valid for this run only. */
+      const conflictAnswers = new Map<string, V4ConflictResolution>()
       const runState: V4SyncRunState = { runId: toBase64Url(randomBytes(12)), conflictCopies: new Map(), conflictCopyStages: new Map() }
       for (let casAttempt = 1; casAttempt <= 3; casAttempt++) {
         // Conflict resolution and ignore scope may change after a losing CAS
@@ -3019,7 +3034,14 @@ export class V4PluginRuntime {
             forceFullLocalHash: indexRoot !== V4_INDEX_ROOT && request.trigger === "manual",
             conflictPolicy: attemptSettings.conflictPolicy,
             abortChangePercent: attemptSettings.abortChangePercent,
-            askConflict: input => this.askConflict(input.path),
+            askConflict: async ({ path }, details) => {
+              const kind = `${!!details.local}/${!!details.remote}`
+              const earlier = conflictAnswers.get(kind)
+              if (earlier) return earlier
+              const { resolution, forAll } = await askConflict(this.plugin.app, { path, details, signal, remoteName: remoteName(settings) })
+              if (forAll) conflictAnswers.set(kind, resolution)
+              return resolution
+            },
             includePath,
             runState,
             recoveryStore,
@@ -3138,7 +3160,13 @@ export class V4PluginRuntime {
         this.plugin.disableWatch?.()
         this.progressStore.update({ phase: "blocked" })
       }
-      if (error instanceof V4CancelledError) return { changedFiles: 0 }
+      // A stopped transfer can surface as a different error. The ones below describe files that need attention.
+      if (error instanceof V4CancelledError || (signal.aborted && !(error instanceof V4OpenEditorConflictError
+        || error instanceof V4ManualRecoveryRequiredError || error instanceof V4PublishedLocalApplyError))) {
+        this.progressStore.finish("stopped")
+        if (!this.disposed) new Notice("GitHub Sync: Sync stopped. Your files are safe. Automatic sync waits until you select Sync now.")
+        return { changedFiles: 0, cancelled: true }
+      }
       // Third-party adapters can reject with null, a string, or an arbitrary
       // value. Never throw again while publishing the terminal failed state,
       // or expose a raw non-Error payload (which may contain credentials).
@@ -3180,7 +3208,7 @@ export class V4PluginRuntime {
       this.plugin.isSyncInProgress = false
       if (!this.disposed && !this.reencryptionSyncFenced) {
         this.plugin.enableWatch()
-        if (this.coordinator.pendingCount > 0 && this.progressStore.snapshot.lifecycle !== "failed") this.beginWaitingRun()
+        if (this.coordinator.pendingCount > 0 && !["failed", "stopped"].includes(this.progressStore.snapshot.lifecycle)) this.beginWaitingRun()
       }
     }
   }
@@ -3223,28 +3251,6 @@ export class V4PluginRuntime {
       void navigator.clipboard?.writeText(safeMessage).catch(() => new Notice("Could not copy recovery details."))
     }
     modal.open()
-  }
-
-  private async askConflict(path: string): Promise<V4ConflictResolution> {
-    return new Promise(resolve => {
-      const modal = new Modal(this.plugin.app)
-      let settled = false
-      const finish = (resolution: V4ConflictResolution) => {
-        if (settled) return
-        settled = true
-        modal.close()
-        resolve(resolution)
-      }
-      modal.onClose = () => { if (!settled) { settled = true; resolve({ action: "ask" }) } }
-      modal.titleEl.setText("Resolve sync conflict")
-      modal.contentEl.createEl("p", { text: `Both local and remote changed: ${path}` })
-      const buttons = modal.contentEl.createDiv()
-      buttons.createEl("button", { text: "Keep both" }).onclick = () => finish({ action: "keep-local-copy-remote" })
-      buttons.createEl("button", { text: "Use local" }).onclick = () => finish({ action: "use-local" })
-      buttons.createEl("button", { text: "Use remote" }).onclick = () => finish({ action: "use-remote" })
-      buttons.createEl("button", { text: "Cancel" }).onclick = () => finish({ action: "ask" })
-      modal.open()
-    })
   }
 
   private async confirmThresholdOverride(error: V4ChangeGuardError, operation: "forcePush" | "forcePull"): Promise<boolean> {

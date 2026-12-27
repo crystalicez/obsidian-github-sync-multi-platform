@@ -52,7 +52,7 @@ import type { V4QueuedChange } from "./sync-coordinator"
 import { applyV4RecoveryLocalMutations, assertUniqueV4RecoveryStageOwners, V4RecoveryRequiredError, type V4RecoveryStore } from "./recovery-store"
 import type { V4RecoveryLocalMutation, V4RecoveryPayload, V4RecoverySnapshot } from "./recovery-types"
 import type { V4DirectionalProgress, V4SyncProgressPatch } from "./progress"
-import { deferV4Cancellation, throwIfV4Aborted } from "./cancellation"
+import { deferV4Cancellation, throwIfV4Aborted, V4CancelledError } from "./cancellation"
 import { V4ReencryptionSyncFencedError } from "./reencryption-sync-fence"
 
 export type { V4SessionVault, V4SessionVaultFile } from "./local-io"
@@ -94,6 +94,16 @@ export function assertV4ActiveDestinationBaseline(index: V4LocalIndex, head: V4R
       : head.generation <= index.generation)) throw new V4ReencryptionSyncFencedError()
 }
 
+export interface V4ConflictDetails {
+  /** Absent when the file was deleted on that side. */
+  local?: { size: number; mtime: number }
+  remote?: { size: number; mtime: number }
+  /** Later conflicts of this run in which the same side deleted its file, or neither did. */
+  similarRemaining: number
+  readLocal(): Promise<Uint8Array>
+  readRemote(): Promise<Uint8Array>
+}
+
 export interface V4SyncSessionInput {
   /** Manual active-route recovery must hash physical bytes even when stat matches the restored baseline. */
   forceFullLocalHash?: boolean
@@ -107,7 +117,8 @@ export interface V4SyncSessionInput {
   conflictPolicy: V4ConflictPolicy
   abortChangePercent: number
   now?: () => number
-  askConflict?: (input: { path: string; localMtime: number; remoteMtime: number }) => Promise<V4ConflictResolution>
+  /** Rejects with a V4CancelledError when the user stops the sync instead of answering. */
+  askConflict?: (input: { path: string; localMtime: number; remoteMtime: number }, details: V4ConflictDetails) => Promise<V4ConflictResolution>
   includePath?: (path: string) => boolean
   onProgress?: (patch: V4SyncProgressPatch) => void
   onDecryptionMeasured?: (milliseconds: number) => void
@@ -864,8 +875,15 @@ export class V4SyncSession {
       }
       if (resolution.action === "ask") {
         if (!this.input.askConflict) throw new Error(`Conflict requires user decision: ${conflict.path}`)
-        resolution = await this.input.askConflict({ path: conflict.path, localMtime: conflict.local?.mtime ?? 0, remoteMtime: conflict.remote?.mtime ?? 0 })
-        if (resolution.action === "ask") throw new Error(`Conflict cancelled: ${conflict.path}`)
+        const { local, remote: remoteFile } = conflict
+        resolution = await this.input.askConflict({ path: conflict.path, localMtime: local?.mtime ?? 0, remoteMtime: remoteFile?.mtime ?? 0 }, {
+          ...(local ? { local: { size: local.size, mtime: local.mtime } } : {}),
+          ...(remoteFile ? { remote: { size: remoteFile.size, mtime: remoteFile.mtime } } : {}),
+          similarRemaining: plan.conflicts.slice(conflictIndex + 1).filter(other => !other.local === !local && !other.remote === !remoteFile).length,
+          readLocal: () => this.readLocal(local!.path),
+          readRemote: async () => remoteBytes = await this.readRecord(remoteRecord!, remoteCommitSha),
+        })
+        if (resolution.action === "ask") throw new V4CancelledError(`Conflict cancelled: ${conflict.path}`)
       }
       if (remoteBytes && remoteRecord) prefetchedRemoteBodies.set(remoteRecord.fileId, remoteBytes)
 

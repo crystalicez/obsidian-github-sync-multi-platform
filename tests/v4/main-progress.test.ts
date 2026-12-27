@@ -116,7 +116,7 @@ test("status bar subscribes to detailed progress and cleans up once", async () =
   const fixture = createMainProgressFixture();
   await fixture.plugin.onload();
   fixture.runtime.publishProgressForTest(uploadingFixture);
-  assert.equal(fixture.statusSpan.text, "⏳ GH Sync: Uploading · ↓10/10 ↑2/7");
+  assert.equal(fixture.statusSpan.text, "⏳ Sync: Uploading · ↓10/10 ↑2/7");
   assert.match(fixture.statusSpan.title, /Path: Notes\/project\.md/u);
 
   fixture.setBusy(true);

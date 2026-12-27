@@ -19,8 +19,8 @@ export interface V4SyncRequest {
   allowThresholdOverride?: boolean;
 }
 
-export interface V4CoordinatorExecutionResult { changedFiles: number; failed?: true; }
-export interface V4CoordinatorRunResult { changedFiles: number; status: "completed" | "busy" | "skipped" | "failed"; }
+export interface V4CoordinatorExecutionResult { changedFiles: number; failed?: true; cancelled?: true; }
+export interface V4CoordinatorRunResult { changedFiles: number; status: "completed" | "busy" | "skipped" | "failed" | "cancelled"; }
 
 export interface V4SyncCoordinatorOptions {
   execute(request: V4SyncRequest, changes: V4QueuedChange[], signal: AbortSignal): Promise<V4CoordinatorExecutionResult>;
@@ -251,6 +251,13 @@ export class V4SyncCoordinator {
     this.replacePending([])
   }
 
+  /** Asks the running sync to stop at its next safe point. */
+  cancelActive(): boolean {
+    if (this.disposed || !this.activeController || this.activeController.signal.aborted) return false;
+    this.activeController.abort(new V4CancelledError("Sync stopped by the user."));
+    return true;
+  }
+
   enqueue(change: V4QueuedChange): void {
     if (this.disposed) return;
     if (this.reencryptionReserved) { this.reencryptionDirty = true; return; }
@@ -380,6 +387,7 @@ export class V4SyncCoordinator {
       }
     });
     this.active = tracked;
+    // Also used when the user stopped the sync: restarting it by itself would undo that decision.
     const retainFailedChanges = (): void => {
       if (!this.disposed) {
         this.automaticSyncPaused = true;
@@ -396,6 +404,11 @@ export class V4SyncCoordinator {
           if (result.failed) {
             retainFailedChanges();
             resolveExecution({ status: "failed", changedFiles: result.changedFiles });
+            return;
+          }
+          if (result.cancelled) {
+            retainFailedChanges();
+            resolveExecution({ status: "cancelled", changedFiles: result.changedFiles });
             return;
           }
           // A run begun before a Settings Save must never rearm automatic

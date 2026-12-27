@@ -62,7 +62,7 @@ class MemoryVault {
 
 export interface DeviceOptions {
   passphrase?: string
-  conflictPolicy?: "copy" | "merge" | "newer"
+  conflictPolicy?: "copy" | "merge" | "newer" | "ask"
   now?: () => number
   transport?: HttpTransport
   /** Replaces the simulated server. */

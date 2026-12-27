@@ -5,7 +5,9 @@ import {
   type V4SyncProgressSnapshot,
 } from "./progress";
 
-export const V4_SYNC_PAUSED_GUIDANCE = "Automatic Sync is paused for this session. Review GitHub state, then run Sync now manually to reconcile. Do not Force Push just to retry.";
+export const V4_SYNC_PAUSED_GUIDANCE = "Automatic Sync is paused for this session. Review the error, then run Sync now manually to reconcile. Do not Force Push just to retry.";
+
+export const V4_SYNC_STOPPED_GUIDANCE = "You stopped this sync. Your files are safe. Automatic sync waits until you select Sync now or restart Obsidian.";
 
 export interface V4StatusDisplay {
   text: string;
@@ -48,12 +50,13 @@ export function formatV4ActiveSyncStatus(snapshot: V4SyncProgressSnapshot): V4St
       snapshot.errorMessage && `Error: ${snapshot.errorMessage}`,
       V4_SYNC_PAUSED_GUIDANCE,
     ].filter((value): value is string => Boolean(value)).join("\n");
-    return { text: "⏸ GH Sync: Paused", title };
+    return { text: "⏸ Sync: Paused", title };
   }
-  if (snapshot.lifecycle === "success") return { text: "✅ GH Sync: Success", title: ["Success", ...detailLines].join("\n") };
-  if (snapshot.lifecycle === "no-change") return { text: "GH Sync: No changes", title: ["No changes", ...detailLines].join("\n") };
-  if (snapshot.lifecycle === "idle") return { text: "GH Sync: Idle", title: "Idle" };
+  if (snapshot.lifecycle === "success") return { text: "✅ Sync: Success", title: ["Success", ...detailLines].join("\n") };
+  if (snapshot.lifecycle === "no-change") return { text: "Sync: No changes", title: ["No changes", ...detailLines].join("\n") };
+  if (snapshot.lifecycle === "stopped") return { text: "⏸ Sync: Stopped", title: V4_SYNC_STOPPED_GUIDANCE };
+  if (snapshot.lifecycle === "idle") return { text: "Sync: Idle", title: "Idle" };
 
   const suffix = counters.length > 0 ? ` · ${counters.join(" ")}` : "…";
-  return { text: `⏳ GH Sync: ${phase}${suffix}`, title: [phase, ...detailLines].join("\n") };
+  return { text: `⏳ Sync: ${phase}${suffix}`, title: [phase, ...detailLines].join("\n") };
 }
