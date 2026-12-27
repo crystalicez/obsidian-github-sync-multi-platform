@@ -5,7 +5,12 @@ import {
   type V4SyncProgressSnapshot,
 } from "./progress";
 
-export const V4_SYNC_PAUSED_GUIDANCE = "Automatic Sync is paused for this session. Review GitHub state, then run Sync now manually to reconcile. Do not Force Push just to retry.";
+export const V4_SYNC_PAUSED_GUIDANCE = "Automatic sync is paused. Select Sync now to continue; it checks the remote before it changes anything. Do not use Force Push just to retry.";
+export const V4_SYNC_RETRY_GUIDANCE = "Your files are safe and changes stay queued. Sync tries again automatically, or select Sync now.";
+
+export function v4FailureGuidance(snapshot: V4SyncProgressSnapshot): string {
+  return snapshot.willRetry ? V4_SYNC_RETRY_GUIDANCE : V4_SYNC_PAUSED_GUIDANCE;
+}
 
 export interface V4StatusDisplay {
   text: string;
@@ -46,9 +51,9 @@ export function formatV4ActiveSyncStatus(snapshot: V4SyncProgressSnapshot): V4St
       formatCounterTitle("Pull", snapshot.pull),
       formatCounterTitle("Push", snapshot.push),
       snapshot.errorMessage && `Error: ${snapshot.errorMessage}`,
-      V4_SYNC_PAUSED_GUIDANCE,
+      v4FailureGuidance(snapshot),
     ].filter((value): value is string => Boolean(value)).join("\n");
-    return { text: "⏸ GH Sync: Paused", title };
+    return { text: snapshot.willRetry ? "⚠ GH Sync: Will retry" : "⏸ GH Sync: Paused", title };
   }
   if (snapshot.lifecycle === "success") return { text: "✅ GH Sync: Success", title: ["Success", ...detailLines].join("\n") };
   if (snapshot.lifecycle === "no-change") return { text: "GH Sync: No changes", title: ["No changes", ...detailLines].join("\n") };

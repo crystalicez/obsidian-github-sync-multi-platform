@@ -4,6 +4,7 @@ import type { GitHubCreateTreeEntry, GitHubGitCommit, GitHubGitRef } from "../gi
 import { boundedMap } from "../v4/bounded-map"
 import { throwIfV4Aborted } from "../v4/cancellation"
 import type { V4ContentSource } from "../v4/content-source"
+import { V4DecisionRequiredError } from "../v4/decision-required"
 import type { V4RemoteClient } from "../v4/remote-client"
 import type { V4TransportMetrics, V4TransportMetricsSnapshot } from "../v4/transport-metrics"
 import { applyCleanup, planCleanup, type CleanupPlan } from "./retention"
@@ -220,13 +221,13 @@ export class ObjectStoreRemote implements V4RemoteClient {
     const connection = await this.connect()
     const base = connection && this.generationOf(connection, baseSha)
     const tip = connection && this.generationOf(connection, tipSha)
-    if (!connection || !base || !tip) throw new Error("This device was last synced with a different storage repository.")
+    if (!connection || !base || !tip) throw new V4DecisionRequiredError("This device was last synced with a different storage repository.")
     const newest = connection.repository.newestHead
     // The newest head names its last predecessors; only an older base needs its own head.
     const known = newest?.commitId === tipSha ? newest.recent[tip - base] : undefined
     const actual = base < tip ? known ?? (await this.headAt(connection, base))?.commitId : undefined
     if (base >= tip || (actual !== undefined && actual !== baseSha)) {
-      throw new Error("Remote storage does not continue from this device's last sync; it may have been restored from a backup. Review it, then use Force Pull or Force Push.")
+      throw new V4DecisionRequiredError("Remote storage does not continue from this device's last sync; it may have been restored from a backup. Review it, then use Force Pull or Force Push.")
     }
   }
 

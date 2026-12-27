@@ -1,3 +1,6 @@
+// Obsidian runs in a window.
+(globalThis as { window?: unknown }).window ??= globalThis;
+
 export class TAbstractFile {
   path: string;
 
@@ -176,7 +179,9 @@ export class ItemView {
   constructor(public readonly leaf: WorkspaceLeaf) { this.app = leaf.app; }
 }
 
-export class Plugin {}
+export class Plugin {
+  registerDomEvent(): void {}
+}
 export class PluginSettingTab {
   app: unknown;
   plugin: unknown;

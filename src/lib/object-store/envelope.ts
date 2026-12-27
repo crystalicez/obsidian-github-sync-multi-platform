@@ -1,5 +1,6 @@
 import { fromBase64, randomBytes, toBase64, toHex, utf8ToBytes } from "../bytes"
 import { decryptV4Payload, deriveV4Keyring, encryptV4Payload } from "../v4/crypto"
+import { V4DecisionRequiredError } from "../v4/decision-required"
 import { assertV4Pbkdf2Iterations, V4_DEFAULT_PBKDF2_ITERATIONS } from "../v4/kdf-policy"
 import { newestNumber, numberedKey } from "./numbered"
 import type { ObjectStore } from "./types"
@@ -63,7 +64,7 @@ async function sealConfig(repoId: string, dataKey: Uint8Array, passphrase: strin
 
 async function unwrapDataKey(config: RepositoryConfig, passphrase: string): Promise<Uint8Array> {
   const dataKey = await decryptV4Payload(await wrappingKey(config, passphrase), fromBase64(config.wrappedKey), wrapContext(config.repoId))
-    .catch(() => { throw new Error("Object repository passphrase is incorrect or its config was modified.") })
+    .catch(() => { throw new V4DecisionRequiredError("Object repository passphrase is incorrect or its config was modified.") })
   if (dataKey.byteLength !== 32) throw new Error("Invalid object repository data key.")
   return dataKey
 }

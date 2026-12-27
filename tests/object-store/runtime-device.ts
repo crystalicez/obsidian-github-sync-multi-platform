@@ -11,10 +11,10 @@ import { fetchTransport, startFakeS3, type FakeS3 } from "./fake-s3"
 export const enc = (value: string): Uint8Array => new TextEncoder().encode(value)
 
 // The test stub's constructor; Obsidian does not document one.
-const newFile = (path: string, bytes: Uint8Array): TFile => new (TFile as unknown as new (path: string, bytes: Uint8Array) => TFile)(path, bytes)
+export const newFile = (path: string, bytes: Uint8Array): TFile => new (TFile as unknown as new (path: string, bytes: Uint8Array) => TFile)(path, bytes)
 
 /** In-memory Obsidian vault with the binary adapter calls that the mobile code path uses. */
-class MemoryVault {
+export class MemoryVault {
   configDir = ".obsidian"
   readonly bytes = new Map<string, Uint8Array>()
   readonly files = new Map<string, TFile>()

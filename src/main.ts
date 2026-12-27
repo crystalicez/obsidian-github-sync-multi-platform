@@ -230,6 +230,8 @@ export default class FastSync extends Plugin {
       else if (file instanceof TFolder) this.v4Runtime.enqueueFolderRename(oldfile, file.path)
     }))
 
+    this.registerDomEvent(window, "online", () => this.v4Runtime.connectionRestored())
+
     // Register commands
     this.addCommand({
       id: "init-all-files",

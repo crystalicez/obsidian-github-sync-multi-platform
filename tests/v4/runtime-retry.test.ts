@@ -101,7 +101,7 @@ test("one manual sync automatically retries a recoverable stale-ref publication 
   runtime.dispose();
 });
 
-test("D470 a real handled GitHub failure pauses automatic Sync and retains the user's edits", async () => {
+test("D470 a publication with an unknown outcome pauses automatic Sync and retains the user's edits", async () => {
   const { plugin, githubClient, vault } = pluginFixture();
   Object.assign(plugin.settings, { githubToken: "fixture-token" });
   vault.set("note.md", new TextEncoder().encode("before\n"), 1);
@@ -112,15 +112,16 @@ test("D470 a real handled GitHub failure pauses automatic Sync and retains the u
     vault.set("during.md", new TextEncoder().encode("created during failure\n"), 3);
     runtime.enqueueModify("note.md", 2);
     const readRef = githubClient.getGitRefOrNull.bind(githubClient);
+    const updateRef = githubClient.updateGitRef.bind(githubClient);
     let reads = 0;
     let fail = true;
-    githubClient.getGitRefOrNull = async () => {
-      reads++;
+    githubClient.getGitRefOrNull = async () => { reads++; return readRef(); };
+    githubClient.updateGitRef = async (sha: string, expected?: string) => {
       if (fail) {
         runtime.enqueueModify("during.md", 3);
         throw Error("simulated unconfirmed GitHub HEAD");
       }
-      return readRef();
+      return updateRef(sha, expected);
     };
 
     const failed = await runtime.manualSync() as { status: string; changedFiles: number };
@@ -145,5 +146,33 @@ test("D470 a real handled GitHub failure pauses automatic Sync and retains the u
       "a successful explicit manual reconciliation re-enables automatic Sync");
   } finally {
     runtime.dispose();
+  }
+});
+
+test("B1 a failure before anything was sent keeps automatic Sync, except when the user has to act", async () => {
+  const failures: Array<[string, unknown, "retry" | "pause"]> = [
+    ["connection", Error("offline"), "retry"],
+    ["server", Object.assign(Error("bad gateway"), { status: 502 }), "retry"],
+    ["rate limit", Object.assign(Error("rate limit"), { status: 403, headers: { "retry-after": "120" } }), "retry"],
+    ["access", Object.assign(Error("denied"), { status: 403 }), "pause"],
+    ["token", Object.assign(Error("bad credentials"), { status: 401 }), "pause"],
+    ["repository", Object.assign(Error("not found"), { status: 404 }), "pause"],
+  ];
+  for (const [name, error, expected] of failures) {
+    const { plugin, githubClient, vault } = pluginFixture();
+    Object.assign(plugin.settings, { githubToken: "fixture-token" });
+    vault.set("note.md", new TextEncoder().encode("note\n"), 1);
+    const runtime = new V4PluginRuntime(plugin as never);
+    try {
+      githubClient.getGitRefOrNull = async () => { throw error; };
+      runtime.enqueueModify("note.md", 1);
+      assert.equal((await runtime.manualSync() as { status: string }).status, "failed", name);
+      assert.equal(runtime.pendingCount, 1, name);
+      assert.equal(runtime.progressSnapshot.willRetry, expected === "retry", name);
+      runtime.enqueueModify("note.md", 2);
+      assert.equal(runtime.progressSnapshot.lifecycle, "failed", `${name}: an edit must not hide the failure`);
+    } finally {
+      runtime.dispose();
+    }
   }
 });

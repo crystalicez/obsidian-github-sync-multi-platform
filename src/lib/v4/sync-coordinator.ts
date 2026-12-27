@@ -19,7 +19,16 @@ export interface V4SyncRequest {
   allowThresholdOverride?: boolean;
 }
 
-export interface V4CoordinatorExecutionResult { changedFiles: number; failed?: true; }
+/** Nothing was published or left half-applied, so the same work can safely run again on its own. */
+export interface V4SyncRetry {
+  /** The server asked not to be contacted before this time (epoch milliseconds). */
+  notBefore?: number;
+  /** The cause is in the vault, so an edit may already have solved it. */
+  afterEdit?: boolean;
+}
+
+/** A failure without `retry` pauses automatic sync until a sync started by the user completes. */
+export interface V4CoordinatorExecutionResult { changedFiles: number; failed?: true; retry?: V4SyncRetry | undefined; }
 export interface V4CoordinatorRunResult { changedFiles: number; status: "completed" | "busy" | "skipped" | "failed"; }
 
 export interface V4SyncCoordinatorOptions {
@@ -28,12 +37,42 @@ export interface V4SyncCoordinatorOptions {
   schedule?: (callback: () => void, delay: number) => unknown;
   cancel?: (handle: any) => void;
   debounceMs?: number;
+  now?: () => number;
+  /** Asked before a retry, because settings can change while it waits. */
+  automaticSyncEnabled?: () => boolean;
 }
+
+const RETRY_FIRST_MS = 15_000;
+const RETRY_MAX_MS = 15 * 60_000;
+/** Timers stop while the computer sleeps, so a long wait looks at the clock this often. */
+const RETRY_CLOCK_CHECK_MS = 30_000;
+/** Gives a new connection a moment to become usable. */
+const RETRY_ONLINE_MS = 3_000;
 
 function latestV4ChangeMtime(changes: readonly V4QueuedChange[]): number {
   let latest = -Infinity;
   for (const change of changes) latest = Math.max(latest, change.mtime);
   return latest;
+}
+
+/**
+ * Obsidian reports a renamed folder first and then, without anything in between, every item inside it.
+ * The folder change already moves those items, and moving them again would lose their identity. A rename
+ * reported later, or a second time, is a new one.
+ */
+function withoutImpliedRenames(changes: V4PathChange[]): V4PathChange[] {
+  let folder: { oldPath: string; path: string } | undefined;
+  const implied = new Set<string>();
+  return changes.filter(change => {
+    if (folder && (change.type === "rename" || change.type === "folderRename") && !implied.has(change.oldPath)
+      && change.oldPath.startsWith(`${folder.oldPath}/`) && change.path === `${folder.path}${change.oldPath.slice(folder.oldPath.length)}`) {
+      implied.add(change.oldPath);
+      return false;
+    }
+    folder = change.type === "folderRename" ? change : undefined;
+    implied.clear();
+    return true;
+  });
 }
 
 export function coalesceV4Changes(changes: V4QueuedChange[]): V4QueuedChange[] {
@@ -46,11 +85,11 @@ export function coalesceV4Changes(changes: V4QueuedChange[]): V4QueuedChange[] {
       : [{ type: "rescan", mtime: rescanMtime }];
   }
   const byPath = new Map<string | symbol, V4QueuedChange>();
-  const pathChanges = changes
+  const pathChanges = withoutImpliedRenames(changes
     .filter((change): change is V4PathChange => change.type !== "rescan")
     .map((raw): V4PathChange => raw.type === "rename" || raw.type === "replace" || raw.type === "folderRename"
       ? { ...raw, oldPath: normalizeV4VaultPath(raw.oldPath), path: normalizeV4VaultPath(raw.path) }
-      : { ...raw, path: normalizeV4VaultPath(raw.path) });
+      : { ...raw, path: normalizeV4VaultPath(raw.path) }));
 
   if (pathChanges.some(change => change.type === "folderRename" || change.type === "folderDelete")) {
     return pathChanges;
@@ -136,6 +175,10 @@ export class V4SyncCoordinator {
   private timer?: unknown;
   private flushAfterActive = false;
   private automaticSyncPaused = false;
+  private failedAttempts = 0;
+  /** Set while `timer` waits to repeat a failed sync instead of for edits to settle. */
+  private retry: (V4SyncRetry & { deadline: number }) | undefined;
+  private retryInterruptedBySettings = false;
   private settingsSavePending = false;
   private settingsChangeRequiresManual = false;
   private settingsSaveGeneration = 0;
@@ -148,15 +191,18 @@ export class V4SyncCoordinator {
   private readonly schedule: (callback: () => void, delay: number) => unknown;
   private readonly cancel: (handle: any) => void;
   private readonly debounceMs: number;
+  private readonly now: () => number;
 
   constructor(private readonly options: V4SyncCoordinatorOptions) {
     this.schedule = options.schedule ?? ((callback, delay) => globalThis.setTimeout(callback, delay));
     this.cancel = options.cancel ?? (handle => globalThis.clearTimeout(handle));
     this.debounceMs = options.debounceMs ?? 5_000;
+    this.now = options.now ?? (() => Date.now());
   }
 
   get isSyncing(): boolean { return this.active !== undefined; }
   get isAutomaticSyncPaused(): boolean { return this.automaticSyncPaused; }
+  get isWaitingToRetry(): boolean { return this.retry !== undefined; }
   /** Monotonic per-runtime evidence that a Sync started, even after it finished. */
   get syncExecutionGeneration(): number { return this.executionGeneration; }
   get pendingCount(): number { return this.disposed ? 0 : this.countPending(); }
@@ -198,9 +244,8 @@ export class V4SyncCoordinator {
     this.settingsSaveGeneration++;
     this.settingsChangeRequiresManual = true;
     this.automaticSyncPaused = true;
-    this.debounceGeneration++;
-    if (this.timer !== undefined) this.cancel(this.timer);
-    this.timer = undefined;
+    this.retryInterruptedBySettings ||= this.retry !== undefined;
+    this.cancelTimer();
     this.flushAfterActive = false;
   }
 
@@ -218,7 +263,9 @@ export class V4SyncCoordinator {
     if (canResume) {
       this.automaticSyncPaused = false;
       this.settingsChangeRequiresManual = false;
+      if (this.retryInterruptedBySettings) this.waitToRetry({}, this.debounceMs);
     }
+    this.retryInterruptedBySettings = false;
     return !this.automaticSyncPaused;
   }
 
@@ -245,8 +292,7 @@ export class V4SyncCoordinator {
     if (this.disposed) return;
     this.disposed = true;
     this.activeController?.abort(new V4CancelledError("V4 coordinator disposed."))
-    if (this.timer !== undefined) this.cancel(this.timer)
-    this.timer = undefined
+    this.cancelTimer()
     this.flushAfterActive = false
     this.replacePending([])
   }
@@ -258,14 +304,53 @@ export class V4SyncCoordinator {
     // Preserve the historical failure-debounce contract. Only Settings
     // changes retire the old-target timer entirely until Manual Sync.
     if (this.automaticSyncPaused && this.settingsChangeRequiresManual) return;
-    this.scheduleLocalDebounce();
+    if (!this.retry) this.scheduleLocalDebounce();
+    // Otherwise the edit waits for the retry, so that typing while offline does not repeat the failure.
+    else if (this.retry.afterEdit) this.waitToRetry(this.retry, this.debounceMs);
+  }
+
+  /** Call when the computer is online again. */
+  connectionRestored(): void {
+    this.failedAttempts = 0;
+    if (!this.retry) return;
+    this.waitToRetry(this.retry, Math.min(RETRY_ONLINE_MS, this.retry.deadline - this.now()));
+  }
+
+  private cancelTimer(): void {
+    // A callback already queued by the host can fire after cancellation.
+    this.debounceGeneration++;
+    if (this.timer !== undefined) this.cancel(this.timer);
+    this.timer = undefined;
+    this.retry = undefined;
+  }
+
+  private waitToRetry(retry: V4SyncRetry, delay: number): void {
+    this.cancelTimer();
+    const deadline = Math.max(this.now() + delay, retry.notBefore ?? 0);
+    this.retry = { ...retry, deadline };
+    const generation = this.debounceGeneration;
+    // Measured by the clock and by timers: the clock can be set back, and timers stop during sleep.
+    const wait = (remaining: number): void => {
+      const step = Math.min(remaining, RETRY_CLOCK_CHECK_MS);
+      this.timer = this.schedule(() => {
+        if (this.disposed || generation !== this.debounceGeneration) return;
+        const left = Math.min(remaining - step, deadline - this.now());
+        if (left > 0) return wait(left);
+        this.timer = undefined;
+        this.retry = undefined;
+        if (this.automaticSyncPaused || this.options.automaticSyncEnabled?.() === false) return;
+        const changes = this.flushPending();
+        this.observeBackgroundRun(this.start({ operation: "normal", trigger: changes.length > 0 ? "localChange" : "scheduled" }, changes));
+      }, step);
+    };
+    wait(Math.max(0, deadline - this.now()));
   }
 
   private scheduleLocalDebounce(): void {
     // A newer edit supersedes any due follow-up from an older debounce.
     this.flushAfterActive = false;
-    if (this.timer !== undefined) this.cancel(this.timer);
-    const generation = ++this.debounceGeneration;
+    this.cancelTimer();
+    const generation = this.debounceGeneration;
     this.timer = this.schedule(() => {
       // A callback already queued by the host can fire after cancellation.
       if (this.disposed || generation !== this.debounceGeneration) return;
@@ -300,11 +385,7 @@ export class V4SyncCoordinator {
     if (this.timer !== undefined && (request.trigger === "scheduled" || request.trigger === "startup")) {
       return { status: "skipped", changedFiles: 0 };
     }
-    if (this.timer !== undefined) {
-      ++this.debounceGeneration;
-      this.cancel(this.timer);
-      this.timer = undefined;
-    }
+    if (this.timer !== undefined) this.cancelTimer();
     const changes = this.flushPending();
     return this.start(request, changes);
   }
@@ -380,11 +461,14 @@ export class V4SyncCoordinator {
       }
     });
     this.active = tracked;
-    const retainFailedChanges = (): void => {
-      if (!this.disposed) {
-        this.automaticSyncPaused = true;
-        this.replacePending(changes.concat(this.pending));
-      }
+    const retainFailedChanges = (retry?: V4SyncRetry): void => {
+      if (this.disposed) return;
+      this.replacePending(changes.concat(this.pending));
+      // Force Push and Force Pull are never repeated or replaced by a normal sync without the user.
+      if (retry && request.operation === "normal" && !this.automaticSyncPaused) {
+        this.flushAfterActive = false;
+        this.waitToRetry(retry, Math.min(RETRY_MAX_MS, RETRY_FIRST_MS * 2 ** Math.min(this.failedAttempts++, 10)));
+      } else this.automaticSyncPaused = true;
     };
     const fail = (error: unknown): void => {
       retainFailedChanges();
@@ -394,10 +478,11 @@ export class V4SyncCoordinator {
       this.options.execute(request, changes, controller.signal).then(
         result => {
           if (result.failed) {
-            retainFailedChanges();
+            retainFailedChanges(result.retry);
             resolveExecution({ status: "failed", changedFiles: result.changedFiles });
             return;
           }
+          this.failedAttempts = 0;
           // A run begun before a Settings Save must never rearm automatic
           // changes, even if it finishes after an ambiguous failed Save.
           if (!this.disposed && !this.settingsSavePending && startingSettingsSaveGeneration === this.settingsSaveGeneration

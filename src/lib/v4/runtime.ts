@@ -1,6 +1,6 @@
 import { Modal, Notice, Platform, TFile } from "obsidian"
 import type FastSync from "../../main"
-import { GitHubClient } from "../github-api"
+import { GitHubClient, GitHubTransportUnconfirmedError } from "../github-api"
 import type { V4RemoteClient } from "./remote-client"
 import { fromBase64Url, randomBytes, sha256Hex, toBase64Url, utf8ToBytes } from "../bytes"
 import { redactConfiguredSecrets, syncConsoleLog } from "../debug"
@@ -19,12 +19,17 @@ import {
 import { decodeV4RemoteConfig, decodeV4RemoteHead } from "./remote-index"
 import { assertV4GitBlobIdentity } from "./git-blob-identity"
 import { createV4ScopePredicate, isPathInV4SyncScope } from "./scope"
-import { assertV4ActiveDestinationBaseline, sameV4ActiveDestinationConfig, assertV4PathLayoutCompatible, V4ChangeGuardError, V4PublishedLocalApplyError, V4RecoveryReplanRequiredError, V4SyncSession, type V4SyncRunState } from "./sync-session"
+import { assertV4ActiveDestinationBaseline, sameV4ActiveDestinationConfig, assertV4PathLayoutCompatible, V4ChangeGuardError, V4PublishedLocalApplyError, V4RecoveryReplanRequiredError, V4SyncedRemoteMissingError, V4SyncSession, type V4SyncRunState } from "./sync-session"
 import type { V4ConflictResolution } from "./conflicts"
-import { V4SyncCoordinator, type V4CoordinatorExecutionResult, type V4QueuedChange, type V4SyncRequest } from "./sync-coordinator"
+import { V4SyncCoordinator, type V4CoordinatorExecutionResult, type V4QueuedChange, type V4SyncRequest, type V4SyncRetry } from "./sync-coordinator"
+import { V4DecisionRequiredError } from "./decision-required"
+import { V4GitMutationOutcomeUnknownError } from "./git-mutation-policy"
+import { resolveV4RateLimitDelay } from "./transport-policy"
+import { V4_SYNC_PAUSED_GUIDANCE, V4_SYNC_RETRY_GUIDANCE } from "./status"
 import { expectedV4PathLayout, V4_FORMAT_VERSION, V4_CONFIG_PATH, V4_HEAD_PATH, type V4RemoteConfig, type V4StorageMode } from "./protocol-types"
 import { V4HistoryNotInitializedError, V4HistoryService } from "./history-service"
 import type { V4SessionVault } from "./local-io"
+import { normalizeV4VaultPath } from "./paths"
 import { createV4ContentSource, createV4WholeBufferContentSource, DEFAULT_V4_WHOLE_BUFFER_CEILING_BYTES, type V4ContentSource } from "./content-source"
 import { createV4PlatformIo, V4ManualRecoveryRequiredError, type V4BinaryAdapterLike, type V4PlatformIo } from "./platform-io"
 import { isV4UncVaultPath, V4_NETWORK_VAULT_WARNING } from "./network-storage"
@@ -47,10 +52,10 @@ import {
 import { armV4ReencryptionSyncFence, assertV4ReencryptionSyncFenceClear, V4ReencryptionSyncFencedError, type V4ReencryptionSyncFenceReport } from "./reencryption-sync-fence"
 import type { V4InitiatorLocalReader } from "./reencryption-initiator-parity"
 import { createV4StagingStore, type V4StagingStore } from "./staging-store"
-import { V4ProgressStore, type V4SyncProgressSnapshot } from "./progress"
+import { V4ProgressStore, type V4SyncPhase, type V4SyncProgressSnapshot } from "./progress"
 import { createV4RunDiagnostics } from "./run-diagnostics"
 import type { V4TransportMetricsSnapshot } from "./transport-metrics"
-import { createV4RecoveryStore, discardV4RecoveryStages, markV4RecoveryIndexCommitted, recoverV4PendingState, V4RecoveryRequiredError } from "./recovery-store"
+import { createV4RecoveryStore, discardV4RecoveryStages, markV4RecoveryIndexCommitted, recoverV4PendingState, V4RecoveryRequiredError, type V4RecoveryStore } from "./recovery-store"
 import { V4KeyringCache } from "./keyring-cache"
 import { pauseBackgroundThrottling } from "./background-throttling"
 import { boundedMap } from "./bounded-map"
@@ -234,6 +239,28 @@ export class V4OpenEditorConflictError extends Error {
   }
 }
 
+/** The user has to look at the vault, the settings or the remote first; repeating the sync cannot help. */
+const NEEDS_USER = [
+  V4DecisionRequiredError, V4ChangeGuardError, V4SyncedRemoteMissingError, V4OpenEditorConflictError, V4PublishedLocalApplyError,
+  V4ManualRecoveryRequiredError, V4RecoveryRequiredError, V4ReencryptionSyncFencedError, V4InstalledActiveIndexRecoveryError,
+]
+/** A failure here comes from the vault, not from the connection. */
+const LOCAL_PHASES = new Set<V4SyncPhase | undefined>(["scanning-local", "hashing", "planning"])
+
+/**
+ * Decides whether a failed sync may repeat itself. `unfinished` means that the recovery journal was
+ * written, so something may have been published or changed in the vault.
+ */
+function retryAfterV4Failure(error: unknown, unfinished: boolean, phase: V4SyncPhase | undefined): V4SyncRetry | undefined {
+  const lostRace = error instanceof V4RecoveryReplanRequiredError || (isV4PublicationRaceError(error) && error.publicationOutcome === "not-published")
+  if ((unfinished && !lostRace) || NEEDS_USER.some(type => error instanceof type)) return undefined
+  const { status, headers } = (error ?? {}) as { status?: number; headers?: object }
+  // The GitHub client adds headers only to a rate limit.
+  if (status === 429 || (status === 403 && headers)) return { notBefore: Date.now() + (resolveV4RateLimitDelay(error, 1) ?? 0) }
+  if (status === 401 || status === 403 || status === 404) return undefined
+  return LOCAL_PHASES.has(phase) ? { afterEdit: true } : {}
+}
+
 const SETTINGS_SAVE_PAUSE_MESSAGES = {
   pending: "Automatic Sync paused during Settings Save. Review and run Sync now manually to reconcile queued local changes.",
   committed: "Automatic Sync paused after Settings Save. Review the saved repository and run Sync now manually before automatic syncing resumes.",
@@ -262,6 +289,8 @@ export class V4PluginRuntime {
    * already wrote, so everything is compared until a run in this session has completed.
    */
   private fullScanNeeded = true
+  /** Already explained since the last completed sync, so automatic retries stay quiet. */
+  private readonly shownFailures = new Set<string>()
   private readonly keyringCache = new V4KeyringCache()
   private credentialGeneration = 0
   private debounceRunActive = false
@@ -285,6 +314,7 @@ export class V4PluginRuntime {
       execute: (request, changes, signal) => this.execute(request, changes, signal),
       notice: message => new Notice(message),
       debounceMs: 5_000,
+      automaticSyncEnabled: () => this.automaticSyncEnabled,
     })
   }
 
@@ -338,7 +368,10 @@ export class V4PluginRuntime {
         // Settings pause messages are not genuine Sync failures. Reflect the
         // latest Save outcome while preserving actual Sync error evidence.
         if (snapshot.lifecycle === "failed"
-          && !Object.values(SETTINGS_SAVE_PAUSE_MESSAGES).some(message => message === snapshot.errorMessage)) return
+          && !Object.values(SETTINGS_SAVE_PAUSE_MESSAGES).some(message => message === snapshot.errorMessage)) {
+          this.progressStore.update({ willRetry: false })
+          return
+        }
         this.debounceRunActive = false
         this.progressStore.finish("failed", {
           phase: "blocked",
@@ -2370,6 +2403,15 @@ export class V4PluginRuntime {
     return null
   }
 
+  private get automaticSyncEnabled(): boolean {
+    const { settings } = this.plugin
+    return settings.syncEnabled && (settings.syncOnLocalChange || settings.scheduledSyncEnabled || settings.syncOnStartup)
+      && hasGitHubSyncConfig(settings) && !this.reencryptionSyncFenced
+  }
+
+  /** The computer is online again, so a waiting retry need not wait any longer. */
+  connectionRestored(): void { this.coordinator.connectionRestored() }
+
   enqueueModify(path: string, mtime: number): void { this.enqueue({ type: "modify", path, mtime }) }
   enqueueDelete(path: string): void { this.enqueue({ type: "delete", path, mtime: Date.now() }) }
   enqueueRename(oldPath: string, path: string): void { this.enqueue({ type: "rename", oldPath, path, mtime: Date.now() }) }
@@ -2381,25 +2423,23 @@ export class V4PluginRuntime {
     if (this.disposed || this.reencryptionSyncFenced) return
     if (!this.plugin.settings.syncEnabled || !this.plugin.settings.syncOnLocalChange || !this.plugin.isWatchEnabled
       || !hasGitHubSyncConfig(this.plugin.settings)) return
-    if (change.type === "rescan") {
-      this.coordinator.enqueue(change)
-      this.markWaiting()
-      return
-    }
-    if (this.plugin.ignoredFiles.has(change.path)) return
-    try {
-      const oldPath = change.type === "rename" || change.type === "replace" || change.type === "folderRename" ? change.oldPath : undefined
-      if (!this.inScope(change.path) && (!oldPath || !this.inScope(oldPath))) return
-    } catch (error) {
-      new Notice(`GitHub Sync: Invalid ignore regex: ${(error as Error).message}`)
-      return
+    if (change.type !== "rescan") {
+      if (this.plugin.ignoredFiles.has(change.path)) return
+      const paths = "oldPath" in change ? [change.path, change.oldPath] : [change.path]
+      let usable = true
+      try {
+        if (!paths.some(path => this.inScope(path))) return
+        paths.forEach(normalizeV4VaultPath)
+      } catch { usable = false }
+      // Sync cannot follow a name that not every device allows, so it compares all files and reports the problem.
+      if (!usable) change = { type: "rescan", mtime: change.mtime }
     }
     this.coordinator.enqueue(change)
     this.markWaiting()
   }
 
   private markWaiting(): void {
-    if (this.coordinator.isSyncing || this.coordinator.isAutomaticSyncPaused) return
+    if (this.coordinator.isSyncing || this.coordinator.isAutomaticSyncPaused || this.coordinator.isWaitingToRetry) return
     this.beginWaitingRun()
   }
 
@@ -2856,6 +2896,7 @@ export class V4PluginRuntime {
       errorMessage: undefined,
       failurePhase: undefined,
       failurePath: undefined,
+      willRetry: undefined,
     } as const
     if (continuingDebounceRun) this.progressStore.update({ ...runPatch, lifecycle: "active", phase: "checking-remote" })
     else {
@@ -2865,6 +2906,7 @@ export class V4PluginRuntime {
     this.plugin.isSyncInProgress = true
     const fullScanNeeded = this.fullScanNeeded
     this.fullScanNeeded = true
+    let unfinished = false
     let bootstrapRecoveryKeyCache: { repoId: string; credentialGeneration: number; key: Uint8Array } | undefined
     const bootstrapRecoveryKeyFor = async (passphrase: string, repoId: string): Promise<Uint8Array> => {
       if (bootstrapRecoveryKeyCache?.repoId === repoId && bootstrapRecoveryKeyCache.credentialGeneration === runCredentialGeneration) {
@@ -2886,7 +2928,7 @@ export class V4PluginRuntime {
         this.networkStorageNoticeShown = true
         new Notice(`GitHub Sync: UNC network vault detected. ${V4_NETWORK_VAULT_WARNING}`, 10000)
       }
-      if (!github) throw new Error("GitHub connection is not configured.")
+      if (!github) throw new V4DecisionRequiredError("The connection is not configured. Complete it in Settings.")
       ;(github as unknown as { setV4AbortSignal?(signal?: AbortSignal): void }).setV4AbortSignal?.(signal)
       throwIfV4Aborted(signal)
       let lastError: unknown
@@ -2912,10 +2954,10 @@ export class V4PluginRuntime {
           const discovered = configSelection.config
           const desiredMode = settings.encryptionMode
           if (discovered.mode !== desiredMode && desiredMode === "encrypted") {
-            throw new Error("Encrypted V4 requires a new empty repository or branch; plaintext history cannot be retained.")
+            throw new V4DecisionRequiredError("Encrypted V4 requires a new empty repository or branch; plaintext history cannot be retained.")
           }
           if (discovered.mode !== desiredMode && request.operation !== "forcePush") {
-            throw new Error("Remote storage mode differs. Force Push is required.")
+            throw new V4DecisionRequiredError("Remote storage mode differs. Force Push is required.")
           }
           const config = selectV4RuntimeConfig(discovered, desiredMode, repoId, settings.newVaultKdfIterations)
           this.progressStore.update({ phase: "loading-index", currentPath: undefined, currentDirection: undefined })
@@ -2924,7 +2966,7 @@ export class V4PluginRuntime {
           }
           const passphrase = settings.encryptionPassphrase && await this.passphraseFor(github, settings)
           const authenticationConfig = discovered.mode === "encrypted" ? discovered : config.mode === "encrypted" ? config : null
-          if (authenticationConfig && !passphrase) throw new Error("Encryption passphrase is required.")
+          if (authenticationConfig && !passphrase) throw new V4DecisionRequiredError("Encryption passphrase is required.")
           const keyring = authenticationConfig
             ? await this.keyringForConfig(authenticationConfig, passphrase, signal, runCredentialGeneration)
             : undefined
@@ -2949,12 +2991,19 @@ export class V4PluginRuntime {
               ? await bootstrapRecoveryKeyFor(passphrase, config.repoId)
               : keyring?.journalKey
           }
-          let recoveryStore = createV4RecoveryStore({
+          const journaled = (store: V4RecoveryStore): V4RecoveryStore => ({
+            load: () => store.load(),
+            save: input => {
+              unfinished = true
+              return store.save(input)
+            },
+          })
+          let recoveryStore = journaled(createV4RecoveryStore({
             adapter: this.adapter,
             root: recoveryRoot,
             repoId: config.repoId,
             payloadKey: recoveryPayloadKey,
-          })
+          }))
           let pendingRecovery
           try {
             pendingRecovery = await recoveryStore.load()
@@ -2966,12 +3015,12 @@ export class V4PluginRuntime {
               || !passphrase
             ) throw error
             const bootstrapKey = await bootstrapRecoveryKeyFor(passphrase, config.repoId)
-            const bootstrapStore = createV4RecoveryStore({
+            const bootstrapStore = journaled(createV4RecoveryStore({
               adapter: this.adapter,
               root: recoveryRoot,
               repoId: config.repoId,
               payloadKey: bootstrapKey,
-            })
+            }))
             try {
               pendingRecovery = await bootstrapStore.load()
               recoveryStore = bootstrapStore
@@ -3000,6 +3049,8 @@ export class V4PluginRuntime {
               await discardV4RecoveryStages(recovered.snapshot, this.sessionVault(() => true), keepStageIds)
             }
           }
+          // What an earlier attempt or session began is settled now.
+          unfinished = false
           const includePath = (path: string): boolean => {
             for (const copy of runState.conflictCopies.values()) {
               if (copy.path === path) return copy.includeInSync
@@ -3086,6 +3137,7 @@ export class V4PluginRuntime {
             new Notice("GitHub Sync: No changes")
           }
           if (this.credentialGeneration === runCredentialGeneration) this.fullScanNeeded = false
+          this.shownFailures.clear()
           this.progressStore.finish(result.changedFiles === 0 && !initializedEmptyBranch ? "no-change" : "success", { lastSyncTime: Date.now() })
           syncConsoleLog(settings, "info", "V4 sync completed", {
             operation: request.operation,
@@ -3099,7 +3151,7 @@ export class V4PluginRuntime {
           if (error instanceof V4ChangeGuardError && !request.allowThresholdOverride && request.operation !== "normal") {
             this.progressStore.update({ phase: "blocked", currentPath: undefined, currentDirection: undefined })
             const confirmed = await this.confirmThresholdOverride(error, request.operation)
-            if (!confirmed) throw new Error("Sync cancelled because the modification threshold was exceeded.")
+            if (!confirmed) throw new V4DecisionRequiredError("Sync cancelled because the modification threshold was exceeded.")
             request.allowThresholdOverride = true
             casAttempt--
             continue
@@ -3139,12 +3191,17 @@ export class V4PluginRuntime {
         this.progressStore.update({ phase: "blocked" })
       }
       if (error instanceof V4CancelledError) return { changedFiles: 0 }
+      const retry = request.operation === "normal" && !this.coordinator.isAutomaticSyncPaused
+        ? retryAfterV4Failure(error, unfinished, this.progressStore.snapshot.phase) : undefined
+      const willRetry = !!retry && this.automaticSyncEnabled
       // Third-party adapters can reject with null, a string, or an arbitrary
       // value. Never throw again while publishing the terminal failed state,
       // or expose a raw non-Error payload (which may contain credentials).
-      const message = error instanceof Error && typeof error.message === "string" && error.message.trim()
+      const message = retry && (error instanceof GitHubTransportUnconfirmedError || error instanceof V4GitMutationOutcomeUnknownError)
+        ? "GitHub could not be reached."
+        : error instanceof Error && typeof error.message === "string" && error.message.trim()
         ? redactConfiguredSecrets(error.message, settings)
-        : "Unexpected Sync failure. Review Sync status before retrying manually."
+        : "Unexpected Sync failure."
       const snapshot = this.progressStore.snapshot
       const publicationRace = isV4PublicationRaceError(error) ? error : undefined
       syncConsoleLog(settings, "warn", "V4 sync failed", {
@@ -3161,7 +3218,7 @@ export class V4PluginRuntime {
         publicationCause: publicationRace?.cause,
         error,
       })
-      this.progressStore.finish("failed", { errorMessage: message })
+      this.progressStore.finish("failed", { errorMessage: message, willRetry })
       if (error instanceof V4OpenEditorConflictError) {
         this.askUserToReviewOpenEditor(error)
       } else if (error instanceof V4ManualRecoveryRequiredError) {
@@ -3169,10 +3226,11 @@ export class V4PluginRuntime {
         this.askUserToReviewRecovery(error, message)
       } else if (error instanceof V4PublishedLocalApplyError) {
         this.askUserToReviewPublishedMerge(error, message)
-      } else {
-        new Notice(`GitHub Sync failed: ${message}`)
+      } else if (!willRetry || request.trigger === "manual" || !this.shownFailures.has(message)) {
+        this.shownFailures.add(message)
+        new Notice(`GitHub Sync failed: ${/[.!?]$/u.test(message) ? message : `${message}.`} ${willRetry ? V4_SYNC_RETRY_GUIDANCE : V4_SYNC_PAUSED_GUIDANCE}`, 10000)
       }
-      return { changedFiles: 0, failed: true }
+      return { changedFiles: 0, failed: true, retry }
     } finally {
       restoreThrottling()
       bootstrapRecoveryKeyCache?.key.fill(0)
@@ -3192,6 +3250,7 @@ export class V4PluginRuntime {
     modal.contentEl.createEl("p", { text: `Affected note: ${error.targetPath}` })
     modal.contentEl.createEl("p", { text: `Published commit: ${error.publishedCommitSha}` })
     modal.contentEl.createEl("p", { text: "Preserve the current Vault and remote branch. Back up the Vault, inspect all recently merged notes (some may already be written), compare the published commit, and resolve differences manually before retrying. Do not Force Push or Force Pull to dismiss this warning." })
+    modal.contentEl.createEl("p", { text: V4_SYNC_PAUSED_GUIDANCE })
     const buttons = modal.contentEl.createDiv()
     buttons.createEl("button", { text: "Keep files unchanged" }).onclick = () => modal.close()
     buttons.createEl("button", { text: "Copy recovery details" }).onclick = () => {
@@ -3206,6 +3265,7 @@ export class V4PluginRuntime {
     modal.contentEl.createEl("p", { text: `Sync paused to protect edits in ${error.targetPath}.` })
     modal.contentEl.createEl("p", { text: "Save your edits, close this note in all Obsidian panes, then retry Sync. The pending recovery journal and staged data are retained until the conflict is reviewed. No overwrite or deletion is authorized by closing this dialog." })
     modal.contentEl.createEl("p", { text: "If the editor contains changes you want to keep, copy or save them before closing the note." })
+    modal.contentEl.createEl("p", { text: V4_SYNC_PAUSED_GUIDANCE })
     modal.contentEl.createEl("button", { text: "Keep files unchanged" }).onclick = () => modal.close()
     modal.open()
   }
@@ -3217,6 +3277,7 @@ export class V4PluginRuntime {
     modal.contentEl.createEl("p", { text: `Affected file: ${error.targetPath}` })
     modal.contentEl.createEl("p", { text: safeMessage })
     modal.contentEl.createEl("p", { text: "No automatic overwrite or backup deletion will be attempted. Keep the .target-backup and .replacement-residue files. Review a copy of the vault before making any manual changes." })
+    modal.contentEl.createEl("p", { text: V4_SYNC_PAUSED_GUIDANCE })
     const buttons = modal.contentEl.createDiv()
     buttons.createEl("button", { text: "Keep files unchanged" }).onclick = () => modal.close()
     buttons.createEl("button", { text: "Copy recovery details" }).onclick = () => {

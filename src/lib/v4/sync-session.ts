@@ -35,6 +35,7 @@ import { hashV4StableContentSource, V4SourceChangedError } from "./object-stream
 import { selectV4WriterPartBytes } from "./part-write-policy"
 import type { V4PullBinding, V4PushBinding, V4ResolvedBatch, V4StagedWriteBinding } from "./resolved-batch"
 import { boundedMap } from "./bounded-map"
+import { V4DecisionRequiredError } from "./decision-required"
 import { V4ByteCache } from "./byte-cache"
 import {
   estimateV4PackGroupResources,
@@ -472,10 +473,10 @@ export class V4SyncSession {
       assertV4ActiveDestinationBaseline(this.input.index, remote.head, ref.sha)
     }
     if (!remote && ref && this.input.config.mode === "encrypted") {
-      throw new Error("Encrypted V4 requires a new empty repository or branch to avoid retaining plaintext history.")
+      throw new V4DecisionRequiredError("Encrypted V4 requires a new empty repository or branch to avoid retaining plaintext history.")
     }
     if (!remote && options.operation !== "forcePush" && (ref !== null || options.operation !== "normal")) {
-      throw new Error("Remote is not V4. Force Push is required before sync or Force Pull.")
+      throw new V4DecisionRequiredError("Remote is not V4. Force Push is required before sync or Force Pull.")
     }
     if (remote && remote.config.mode !== this.input.config.mode) {
       if (this.input.config.mode === "encrypted") {
@@ -865,7 +866,7 @@ export class V4SyncSession {
       if (resolution.action === "ask") {
         if (!this.input.askConflict) throw new Error(`Conflict requires user decision: ${conflict.path}`)
         resolution = await this.input.askConflict({ path: conflict.path, localMtime: conflict.local?.mtime ?? 0, remoteMtime: conflict.remote?.mtime ?? 0 })
-        if (resolution.action === "ask") throw new Error(`Conflict cancelled: ${conflict.path}`)
+        if (resolution.action === "ask") throw new V4DecisionRequiredError(`Conflict cancelled: ${conflict.path}`)
       }
       if (remoteBytes && remoteRecord) prefetchedRemoteBodies.set(remoteRecord.fileId, remoteBytes)
 
@@ -1527,11 +1528,11 @@ export class V4SyncSession {
 
   private async reconcileExternalCommit(remote: V4RemoteState, treeSha: string, verifiedTree?: GitHubTree): Promise<void> {
     if (remote.config.mode === "encrypted") {
-      throw new Error("External GitHub changes touched an encrypted V4 branch without updating its journal. Use Force Push or Force Pull after reviewing the commit.")
+      throw new V4DecisionRequiredError("External GitHub changes touched an encrypted V4 branch without updating its journal. Use Force Push or Force Pull after reviewing the commit.")
     }
     if (!this.input.github.getTreeAt) throw new Error("External GitHub changes require recursive tree support.")
     if (remote.records.some(record => record.storage !== "single")) {
-      throw new Error("External GitHub changes cannot be safely reconciled while large or packed V4 objects exist.")
+      throw new V4DecisionRequiredError("External GitHub changes cannot be safely reconciled while large or packed V4 objects exist.")
     }
     const tree = verifiedTree ?? await this.input.github.getTreeAt(treeSha, true)
     assertV4CompleteRecursiveGitTree(tree, treeSha, "External")

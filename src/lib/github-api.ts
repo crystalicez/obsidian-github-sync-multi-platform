@@ -42,7 +42,7 @@ function parseGitHubCommitParentShas(parents: unknown): string[] {
   });
 }
 
-class GitHubTransportUnconfirmedError extends Error {
+export class GitHubTransportUnconfirmedError extends Error {
   constructor() {
     super("GitHub transport request failed; remote result is unconfirmed.");
     this.name = "GitHubTransportUnconfirmedError";

@@ -99,7 +99,7 @@ test("D469 status bar keeps failed automatic Sync visible as paused until explic
       ...uploadingFixture, lifecycle: "failed", errorMessage: "Remote state may have changed",
     });
     assert.match(fixture.statusSpan.text, /Paused/u);
-    assert.match(fixture.statusSpan.title, /Automatic Sync.*paused/u);
+    assert.match(fixture.statusSpan.title, /Automatic sync is paused/u);
     assert.match(fixture.statusSpan.title, /Sync now/u);
     fixture.statusSpan.click();
     assert.equal(fixture.manualSyncCalls, 1, "paused status bar remains an explicit manual recovery action");

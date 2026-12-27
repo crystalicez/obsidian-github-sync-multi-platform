@@ -1,0 +1,172 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { Notice, setRequestUrlHandler } from "obsidian"
+import { PluginHost, speedUpTimers } from "../helpers/plugin-host"
+import { waitForCondition } from "../helpers/wait-for"
+import { type Device, withServer } from "./runtime-device"
+
+/** A phone with the same storage, and a computer whose whole plugin runs with nothing done by hand. */
+async function withHost(settings: Record<string, unknown>, run: (host: PluginHost, phone: Device) => Promise<void>): Promise<void> {
+  const restore = speedUpTimers()
+  try {
+    await withServer(async (server, device) => {
+      const phone = device("phone")
+      phone.write("start.md", "start")
+      phone.write("Old/a.md", "a")
+      phone.write("Old/Sub/b.md", "b")
+      await phone.mustSync("forcePush")
+      const host = PluginHost.storage(server.endpoint, settings)
+      try {
+        await host.start()
+        await run(host, phone)
+      } finally { host.stop() }
+    })
+  } finally {
+    restore()
+    setRequestUrlHandler(null)
+  }
+}
+
+const synced = (host: PluginHost) => waitForCondition(
+  () => ["success", "no-change"].includes(host.status) && host.plugin.v4Runtime.pendingCount === 0, "the sync",
+).catch(error => { throw new Error(`${(error as Error).message} (${host.status}: ${host.error})`) })
+
+/** Waits until what happens in the vault has reached the storage. */
+async function sends(host: PluginHost, phone: Device, act: () => void): Promise<Record<string, string>> {
+  act()
+  assert.ok(host.plugin.v4Runtime.pendingCount > 0, "the vault event was not queued")
+  await synced(host)
+  await phone.mustSync()
+  return phone.text
+}
+
+test("F7 startup sync downloads, and every kind of edit is sent without a click", async () => {
+  await withHost({ syncOnStartup: true }, async (host, phone) => {
+    await synced(host)
+    assert.deepEqual(host.vault.text, { "Old/Sub/b.md": "b", "Old/a.md": "a", "start.md": "start" })
+    assert.equal(host.plugin.v4Runtime.pendingCount, 0, "downloads must not come back as edits")
+
+    assert.equal((await sends(host, phone, () => host.vault.write("new.md", "created")))["new.md"], "created")
+    assert.equal((await sends(host, phone, () => host.vault.write("new.md", "changed")))["new.md"], "changed")
+    const renamed = await sends(host, phone, () => host.vault.rename("new.md", "moved.md"))
+    assert.deepEqual([renamed["new.md"], renamed["moved.md"]], [undefined, "changed"])
+    assert.equal((await sends(host, phone, () => host.vault.remove("moved.md")))["moved.md"], undefined)
+    assert.deepEqual(await sends(host, phone, () => host.vault.renameFolder("Old", "New")), { "New/Sub/b.md": "b", "New/a.md": "a", "start.md": "start" })
+  })
+})
+
+test("F1 a renamed folder keeps the history of its notes", async () => {
+  await withHost({ syncOnStartup: true }, async (host, phone) => {
+    await synced(host)
+    const result = await sends(host, phone, () => {
+      host.vault.renameFolder("Old", "New")
+      host.vault.rename("New/a.md", "New/c.md")
+    })
+    assert.deepEqual(result, { "New/Sub/b.md": "b", "New/c.md": "a", "start.md": "start" })
+    const history = await phone.runtime.createHistoryService()
+    const { items } = await history.listCommits()
+    const changes = await history.getCommitChanges(items[0]!)
+    assert.deepEqual(changes.map(change => [change.kind, change.previousPath, change.path]).sort(), [
+      ["rename", "Old/Sub/b.md", "New/Sub/b.md"], ["rename", "Old/a.md", "New/c.md"],
+    ])
+  })
+})
+
+test("F7 scheduled sync runs repeatedly and downloads what another device sent", async () => {
+  await withHost({ syncOnStartup: false, scheduledSyncEnabled: true, scheduledSyncIntervalSeconds: 30 }, async (host, phone) => {
+    await waitForCondition(() => host.vault.text["start.md"] === "start", "the first scheduled sync", 10_000)
+    phone.write("later.md", "later")
+    await phone.mustSync()
+    await waitForCondition(() => host.vault.text["later.md"] === "later", "the next scheduled sync", 10_000)
+  })
+})
+
+test("B1 sync resumes by itself after the connection was lost", async () => {
+  await withHost({ syncOnStartup: true }, async (host, phone) => {
+    await synced(host)
+    host.offline = true
+    const notices = Notice.messages.length
+    host.vault.write("offline.md", "written offline")
+    await waitForCondition(() => host.status === "failed", "the failure")
+    assert.match(host.error, /could not be reached/u)
+    assert.equal(host.plugin.v4Runtime.progressSnapshot.willRetry, true)
+    assert.deepEqual(Notice.messages.slice(notices), ["GitHub Sync failed: Object storage could not be reached. Your files are safe and changes stay queued. Sync tries again automatically, or select Sync now."])
+
+    // Typing on must neither hide the state nor start a sync for each edit.
+    const { requests } = host
+    host.vault.write("offline.md", "still offline")
+    await new Promise(resolve => setTimeout(resolve, 6_000))
+    assert.deepEqual([host.status, host.requests], ["failed", requests])
+    await waitForCondition(() => host.requests > requests, "a retry")
+    await waitForCondition(() => host.status === "failed", "the second failure")
+    assert.equal(Notice.messages.length, notices + 1, "the same problem is reported once")
+
+    host.goOnline()
+    await synced(host)
+    await phone.mustSync()
+    assert.equal(phone.text["offline.md"], "still offline")
+  })
+})
+
+test("B1 a startup without a connection is repeated", async () => {
+  const restore = speedUpTimers()
+  try {
+    await withServer(async (server, device) => {
+      const phone = device("phone")
+      phone.write("start.md", "start")
+      await phone.mustSync("forcePush")
+      const host = PluginHost.storage(server.endpoint, { syncOnStartup: true })
+      host.offline = true
+      try {
+        await host.start()
+        await waitForCondition(() => host.status === "failed", "the failure")
+        host.offline = false
+        await waitForCondition(() => host.vault.text["start.md"] === "start", "the retry")
+      } finally { host.stop() }
+    })
+  } finally {
+    restore()
+    setRequestUrlHandler(null)
+  }
+})
+
+test("B1 a wrong passphrase pauses automatic sync and says how to resume", async () => {
+  await withHost({ syncOnStartup: false, syncOnLocalChange: true }, async host => {
+    host.stop()
+    host.secrets.set("storage-passphrase-1", "wrong")
+    await host.start()
+    const notices = Notice.messages.length
+    host.vault.write("note.md", "note")
+    await waitForCondition(() => host.status === "failed", "the failure")
+    assert.match(Notice.messages.slice(notices).join(), /passphrase is incorrect.*Automatic sync is paused\. Select Sync now to continue/u)
+    const { requests } = host
+    host.vault.write("note.md", "more")
+    await new Promise(resolve => setTimeout(resolve, 40_000))
+    assert.equal(host.requests, requests)
+  })
+})
+
+test("B7 edits made while sync on change is off are sent after it is turned on", async () => {
+  await withHost({ syncOnStartup: true, githubOwner: "o" }, async (host, phone) => {
+    await synced(host)
+    await host.plugin.saveSettings({ ...host.plugin.settings, syncOnLocalChange: false })
+    host.vault.write("start.md", "edited while off")
+    host.vault.rename("Old/a.md", "a.md")
+    await host.plugin.saveSettings({ ...host.plugin.settings, syncOnLocalChange: true })
+    const result = await sends(host, phone, () => host.vault.write("later.md", "later"))
+    assert.deepEqual(result, { "Old/Sub/b.md": "b", "a.md": "a", "later.md": "later", "start.md": "edited while off" })
+  })
+})
+
+test("a note with a name that sync refuses is sent once it has a usable name", async () => {
+  await withHost({ syncOnStartup: true }, async (host, phone) => {
+    await synced(host)
+    host.vault.write("what?.md", "question")
+    host.vault.rename("start.md", "start?.md")
+    const result = await sends(host, phone, () => {
+      host.vault.rename("what?.md", "what.md")
+      host.vault.rename("start?.md", "begin.md")
+    })
+    assert.deepEqual(result, { "Old/Sub/b.md": "b", "Old/a.md": "a", "begin.md": "start", "what.md": "question" })
+  })
+})

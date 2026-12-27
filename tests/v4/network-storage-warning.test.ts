@@ -50,7 +50,7 @@ test("D13 known UNC vault warns only once while allowing sync to reach ordinary 
     const warnings = Notice.messages.filter(message => message.includes(V4_NETWORK_VAULT_WARNING))
     assert.equal(warnings.length, 1)
     assert.match(warnings[0], /UNC network vault detected/)
-    assert.equal(Notice.messages.filter(message => message.includes("GitHub connection is not configured.")).length, 2)
+    assert.equal(Notice.messages.filter(message => message.includes("The connection is not configured.")).length, 2)
   } finally {
     runtime.dispose()
     Notice.messages.length = 0

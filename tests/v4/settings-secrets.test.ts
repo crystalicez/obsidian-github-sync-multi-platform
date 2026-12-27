@@ -8,6 +8,7 @@ import { DEFAULT_SETTINGS, SettingTab } from "../../src/setting";
 import FastSync from "../../src/main";
 import { V4SyncCenterView, V4_SYNC_CENTER_VIEW } from "../../src/views/sync-center";
 import { createIdleV4Progress, V4ProgressStore } from "../../src/lib/v4/progress";
+import { V4_SYNC_PAUSED_GUIDANCE } from "../../src/lib/v4/status";
 import type { GitHubCreateTreeEntry } from "../../src/lib/github-git-types";
 import { deriveV4Keyring } from "../../src/lib/v4/crypto";
 import { publishV4TreeChanges } from "../../src/lib/v4/git-tree-writer";
@@ -870,7 +871,7 @@ test("v4 runtime keeps the exact upload failure phase and logical path", async (
 });
 
 test("D160 runtime records failed state for unusual adapter throws without reflecting opaque payloads", async () => {
-  const unexpected = "Unexpected Sync failure. Review Sync status before retrying manually.";
+  const unexpected = "Unexpected Sync failure.";
   for (const thrown of [
     null,
     "private-token: sensitive data in an arbitrary rejection",
@@ -888,7 +889,7 @@ test("D160 runtime records failed state for unusual adapter throws without refle
       assert.equal(fixture.runtime.progressSnapshot.failurePhase, "uploading");
       assert.equal(fixture.runtime.progressSnapshot.errorMessage, unexpected);
       assert.deepEqual(Notice.messages.filter(text => text.startsWith("GitHub Sync failed:")), [
-        `GitHub Sync failed: ${unexpected}`,
+        `GitHub Sync failed: ${unexpected} ${V4_SYNC_PAUSED_GUIDANCE}`,
       ]);
       assert.ok(fixture.github.blobAttempts > 0, "injected failure must be reached during real upload");
       assert.equal(fixture.github.ref, null, "failed upload must not publish a remote ref");
@@ -909,7 +910,7 @@ test("D160 genuine Error upload failure still retains actionable terminal phase 
     assert.equal(fixture.runtime.progressSnapshot.lifecycle, "failed");
     assert.equal(fixture.runtime.progressSnapshot.failurePhase, "uploading");
     assert.equal(fixture.runtime.progressSnapshot.errorMessage, "synthetic upstream rejection");
-    assert.ok(Notice.messages.includes("GitHub Sync failed: synthetic upstream rejection"));
+    assert.ok(Notice.messages.includes(`GitHub Sync failed: synthetic upstream rejection. ${V4_SYNC_PAUSED_GUIDANCE}`));
     assert.ok(fixture.github.blobAttempts > 0);
     assert.equal(fixture.github.ref, null, "failed upload must not publish a remote ref");
   } finally {
@@ -2606,7 +2607,11 @@ test("D491 two Runtime devices converge after failed upload and a queued edit du
     assert.equal((await reader.runtime.forcePull() as { status: string }).status, "completed")
     const initialHead = github.ref?.sha
     modify("first.md", "first recovered edit", 2)
-    github.blobFailuresRemaining = 1
+    // Only the user can restore access, so this failure pauses automatic Sync.
+    github.createBlobOverride = async () => {
+      delete github.createBlobOverride
+      throw Object.assign(new Error("simulated denied upload"), { status: 403 })
+    }
     fire()
     await coordinator.whenIdle()
     assert.equal(writer.runtime.progressSnapshot.lifecycle, "failed")

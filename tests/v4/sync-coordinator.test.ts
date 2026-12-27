@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { coalesceV4Changes, V4SyncCoordinator, type V4QueuedChange, type V4SyncRequest } from "../../src/lib/v4/sync-coordinator";
+import { coalesceV4Changes, V4SyncCoordinator, type V4CoordinatorExecutionResult, type V4QueuedChange, type V4SyncRequest, type V4SyncRetry } from "../../src/lib/v4/sync-coordinator";
 
 class FakeTimers {
   next = 1;
@@ -995,4 +995,135 @@ test("the pending count matches the coalesced queue and stays cheap for long que
   }
   // Recounting everything on each event takes minutes here.
   assert.ok(performance.now() - started < 5_000);
+});
+
+/** Lets a test move the clock and the timers separately, as sleep does. */
+function retryFixture(result: () => V4CoordinatorExecutionResult) {
+  const timers = new FakeTimers();
+  const clock = { now: 1_000_000 };
+  const runs: Array<{ request: V4SyncRequest; changes: V4QueuedChange[]; at: number }> = [];
+  const enabled = { value: true };
+  const coordinator = new V4SyncCoordinator({
+    schedule: timers.schedule, cancel: timers.cancel, now: () => clock.now, automaticSyncEnabled: () => enabled.value,
+    execute: async (request, changes) => { runs.push({ request, changes, at: clock.now }); return result(); },
+  });
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+  /** Runs all due timers. */
+  const pass = async (ms: number) => {
+    const end = clock.now + ms;
+    for (;;) {
+      const next = [...timers.timers.values()][0];
+      if (!next || clock.now + next.delay > end) break;
+      clock.now += next.delay;
+      timers.fireLatest();
+      await settle();
+    }
+    clock.now = end;
+  };
+  return { timers, clock, runs, enabled, coordinator, pass, settle };
+}
+
+test("B1 a clean failure is retried with growing delays up to 15 minutes, and success resets them", async () => {
+  let fail = true;
+  const { runs, coordinator, pass } = retryFixture(() => fail ? { changedFiles: 0, failed: true, retry: {} } : { changedFiles: 1 });
+  coordinator.enqueue({ type: "modify", path: "a.md", mtime: 1 });
+  await pass(2 * 60 * 60_000);
+  const delays = runs.slice(1).map((run, i) => (run.at - runs[i]!.at) / 1_000);
+  assert.deepEqual(delays.slice(0, 8), [15, 30, 60, 120, 240, 480, 900, 900]);
+  assert.equal(coordinator.isAutomaticSyncPaused, false);
+  assert.deepEqual(runs.at(-1)!.changes.map(change => change.type), ["modify"], "the queued edit stays in every attempt");
+
+  fail = false;
+  await pass(900_000);
+  assert.deepEqual([coordinator.isWaitingToRetry, coordinator.pendingCount], [false, 0]);
+  fail = true;
+  const before = runs.length;
+  coordinator.enqueue({ type: "modify", path: "b.md", mtime: 2 });
+  await pass(5_000 + 15_000);
+  assert.equal(runs.length, before + 2, "the first delay applies again");
+  coordinator.dispose();
+});
+
+test("B1 a waiting retry ignores the scheduled sync, and edits only bring it forward when they can help", async () => {
+  for (const afterEdit of [false, true]) {
+    const { runs, coordinator, pass } = retryFixture(() => ({ changedFiles: 0, failed: true, retry: { afterEdit } }));
+    await coordinator.run({ operation: "normal", trigger: "scheduled" });
+    assert.equal((await coordinator.run({ operation: "normal", trigger: "scheduled" })).status, "skipped");
+    coordinator.enqueue({ type: "modify", path: "a.md", mtime: 1 });
+    await pass(6_000);
+    assert.equal(runs.length, afterEdit ? 2 : 1);
+    coordinator.dispose();
+  }
+});
+
+test("B1 a retry follows soon after sleep and after a new connection, but not before a rate limit ends", async () => {
+  let retry: V4SyncRetry = {};
+  const { timers, clock, runs, coordinator, pass, settle } = retryFixture(() => ({ changedFiles: 0, failed: true, retry }));
+  for (let i = 0; i < 8; i++) await coordinator.run({ operation: "normal", trigger: "manual" });
+  let count = runs.length;
+  clock.now += 8 * 60 * 60_000;
+  assert.ok([...timers.timers.values()][0]!.delay <= 30_000);
+  timers.fireLatest();
+  await settle();
+  assert.equal(runs.length, ++count, "the first timer after sleep starts the overdue retry");
+
+  coordinator.connectionRestored();
+  await pass(3_000);
+  assert.equal(runs.length, ++count);
+  await pass(15_000);
+  assert.equal(runs.length, ++count, "a new connection starts with short delays again");
+
+  retry = { notBefore: clock.now + 1_000_000 };
+  await coordinator.run({ operation: "normal", trigger: "manual" });
+  count = runs.length;
+  coordinator.connectionRestored();
+  await pass(990_000);
+  assert.equal(runs.length, count, "the server asked to wait");
+  await pass(20_000);
+  assert.equal(runs.length, count + 1);
+  coordinator.dispose();
+});
+
+test("B1 force operations, a paused queue and disabled automatic sync are never retried", async () => {
+  let result: V4CoordinatorExecutionResult = { changedFiles: 0, failed: true, retry: {} };
+  const force = retryFixture(() => result);
+  await force.coordinator.run({ operation: "forcePush", trigger: "manual" });
+  assert.deepEqual([force.coordinator.isAutomaticSyncPaused, force.timers.timers.size], [true, 0]);
+
+  const paused = retryFixture(() => result);
+  result = { changedFiles: 0, failed: true };
+  await paused.coordinator.run({ operation: "normal", trigger: "manual" });
+  result = { changedFiles: 0, failed: true, retry: {} };
+  await paused.coordinator.run({ operation: "normal", trigger: "manual" });
+  assert.deepEqual([paused.coordinator.isAutomaticSyncPaused, paused.timers.timers.size], [true, 0]);
+
+  const off = retryFixture(() => result);
+  await off.coordinator.run({ operation: "normal", trigger: "manual" });
+  off.enabled.value = false;
+  await off.pass(60_000);
+  assert.equal(off.runs.length, 1);
+  for (const { coordinator } of [force, paused, off]) coordinator.dispose();
+});
+
+test("B1 a Settings save replaces a waiting retry by a prompt one", async () => {
+  const { runs, coordinator, pass } = retryFixture(() => ({ changedFiles: 0, failed: true, retry: {} }));
+  for (let i = 0; i < 6; i++) await coordinator.run({ operation: "normal", trigger: "manual" });
+  coordinator.pauseAutomaticForSettingsSave();
+  await pass(3_600_000);
+  assert.equal(runs.length, 6, "nothing runs while Settings are saved");
+  coordinator.finishSettingsSave(true);
+  await pass(5_000);
+  assert.equal(runs.length, 7);
+  coordinator.dispose();
+});
+
+test("F1 only the renames that a folder rename already contains are dropped", () => {
+  const folder = (oldPath: string, path: string): V4QueuedChange => ({ type: "folderRename", oldPath, path, mtime: 1 });
+  const file = (oldPath: string, path: string): V4QueuedChange => ({ type: "rename", oldPath, path, mtime: 1 });
+  const nested = [folder("A", "B"), folder("A/s", "B/s"), file("A/s/x.md", "B/s/x.md"), file("A/y.md", "B/y.md")];
+  assert.deepEqual(coalesceV4Changes(nested), [folder("A", "B")]);
+  const later = [file("B/y.md", "B/z.md"), file("other.md", "B/other.md"), folder("B", "C")];
+  assert.deepEqual(coalesceV4Changes([...nested, ...later]), [folder("A", "B"), ...later]);
+  const again: V4QueuedChange[] = [folder("A", "B"), file("A/y.md", "B/y.md"), { type: "modify", path: "A/y.md", mtime: 1 }, file("A/y.md", "B/y.md")];
+  assert.deepEqual(coalesceV4Changes(again), [again[0], again[2], again[3]], "a new note at the old place moved by hand");
 });

@@ -37,9 +37,11 @@ test("D469 failed Sync status explains automatic pause and safe explicit recover
   };
   const failed = formatV4ActiveSyncStatus(snapshot);
   assert.match(failed.text, /Paused/u, "failed Sync must not look like an ordinary idle state");
-  assert.match(failed.title, /Automatic Sync.*paused/u);
-  assert.match(failed.title, /Sync now/u);
-  assert.match(failed.title, /review.*GitHub|inspect.*GitHub/i);
+  assert.match(failed.title, /Automatic sync is paused\. Select Sync now/u);
+  const retrying = formatV4ActiveSyncStatus({ ...snapshot, willRetry: true });
+  assert.match(retrying.text, /Will retry/u);
+  assert.match(retrying.title, /changes stay queued\. Sync tries again automatically/u);
+  assert.doesNotMatch(retrying.text + retrying.title, /paused/iu);
   const resumed = formatV4ActiveSyncStatus({ ...snapshot, lifecycle: "success", errorMessage: undefined });
   assert.doesNotMatch(resumed.text + resumed.title, /paused/i, "a completed explicit reconciliation clears pause messaging");
 });

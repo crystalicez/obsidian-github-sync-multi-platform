@@ -1675,8 +1675,10 @@ test("D469 failed Sync Center shows automatic pause and safe manual recovery gui
     });
     const message = view.contentEl.flattenText();
     assert.match(message, /Auto-Sync paused/u);
-    assert.match(message, /Sync now/u);
-    assert.match(message, /inspect.*GitHub|review.*GitHub/iu);
+    assert.match(message, /Automatic sync is paused\. Select Sync now/u);
+    source.publish({ ...uploadingFixture, lifecycle: "failed", errorMessage: "Offline", willRetry: true });
+    assert.match(view.contentEl.flattenText(), /Failed · Will retry/u);
+    assert.doesNotMatch(view.contentEl.flattenText(), /paused/iu);
     source.publish({ ...createIdleV4Progress(), lifecycle: "success", lastSyncTime: Date.now() });
     assert.doesNotMatch(view.contentEl.flattenText(), /Auto-Sync paused/u);
   } finally {
