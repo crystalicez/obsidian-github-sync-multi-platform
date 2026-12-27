@@ -255,6 +255,11 @@ export class V4PluginRuntime {
   private networkStorageNoticeShown = false
   private readonly stagingStore: V4StagingStore
   private readonly recentlyStagedPaths = new Set<string>()
+  /**
+   * Queued events do not cover edits made while Obsidian was closed or files that an unfinished run
+   * already wrote, so everything is compared until a run in this session has completed.
+   */
+  private fullScanNeeded = true
   private readonly keyringCache = new V4KeyringCache()
   private credentialGeneration = 0
   private debounceRunActive = false
@@ -2835,6 +2840,8 @@ export class V4PluginRuntime {
       this.progressStore.update({ phase: "checking-remote" })
     }
     this.plugin.isSyncInProgress = true
+    const fullScanNeeded = this.fullScanNeeded
+    this.fullScanNeeded = true
     let bootstrapRecoveryKeyCache: { repoId: string; credentialGeneration: number; key: Uint8Array } | undefined
     const bootstrapRecoveryKeyFor = async (passphrase: string, repoId: string): Promise<Uint8Array> => {
       if (bootstrapRecoveryKeyCache?.repoId === repoId && bootstrapRecoveryKeyCache.credentialGeneration === runCredentialGeneration) {
@@ -3009,7 +3016,11 @@ export class V4PluginRuntime {
               if (patch.phase === "checking-remote") return
               this.progressStore.update(patch)
             },
-          }).sync({ operation: request.operation, allowThresholdOverride: !!request.allowThresholdOverride, changes })
+          }).sync({
+            operation: request.operation,
+            allowThresholdOverride: !!request.allowThresholdOverride,
+            changes: changes.length > 0 && (fullScanNeeded || progressAttempt > 1) ? [...changes, { type: "rescan", mtime: Date.now() }] : changes,
+          })
           this.progressStore.update({ phase: "saving-index", currentPath: undefined, currentDirection: undefined })
           if (await this.resolveInstalledSyncIndexRoot(routeInput) !== indexRoot) throw new V4ReencryptionSyncFencedError()
           await this.saveIndex(index, previousShardHashes, indexRoot)
@@ -3047,6 +3058,7 @@ export class V4PluginRuntime {
           if (result.changedFiles === 0 && request.trigger === "manual" && !initializedEmptyBranch) {
             new Notice("GitHub Sync: No changes")
           }
+          this.fullScanNeeded = false
           this.progressStore.finish(result.changedFiles === 0 && !initializedEmptyBranch ? "no-change" : "success", { lastSyncTime: Date.now() })
           syncConsoleLog(settings, "info", "V4 sync completed", {
             operation: request.operation,

@@ -122,6 +122,24 @@ for (const [name, act, notes] of [
   }))
 }
 
+test("edits made while Obsidian was closed are found even when the first sync has other queued edits", () => withGitHub(async (_github, device) => {
+  const a = device("a")
+  const b = device("b")
+  for (const path of ["1.md", "2.md", "3.md"]) a.write(path, path)
+  await a.mustSync()
+  await b.mustSync()
+  b.write("1.md", "from b")
+  await b.mustSync()
+  a.vault.set("1.md", enc("closed 1"))
+  a.vault.set("2.md", enc("closed 2"))
+  a.restart()
+  a.write("3.md", "open")
+  await a.mustSync()
+  await b.mustSync()
+  assert.deepEqual(a.text, b.text)
+  assert.deepEqual(Object.values(a.text).sort(), ["closed 1", "closed 2", "from b", "open"])
+}))
+
 for (const [name, tree] of [["emptied", {}], ["replaced by unrelated files", { "README.md": "hello" }]] as const) {
   test(`a GitHub branch ${name} does not delete local notes`, () => withGitHub(async (github, device) => {
     const a = device("a")
