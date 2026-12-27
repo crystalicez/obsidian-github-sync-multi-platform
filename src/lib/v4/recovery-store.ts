@@ -322,7 +322,8 @@ export async function applyV4RecoveryLocalMutations(input: {
   snapshot: V4RecoverySnapshot
   io: V4LocalIo
   onApplying?: (mutation: V4RecoveryPayload["mutations"][number]) => void
-  onApplied?: (mutation: V4RecoveryPayload["mutations"][number]) => void
+  /** `committed` is present when the written file was verified and its time is known. */
+  onApplied?: (mutation: V4RecoveryPayload["mutations"][number], committed?: { mtime: number } | void) => void
   signal?: AbortSignal | undefined
 }): Promise<V4RecoveryLocalApplyResult> {
   let snapshot = input.snapshot
@@ -356,7 +357,7 @@ export async function applyV4RecoveryLocalMutations(input: {
     // Stages and original backups must outlive the crash window of their receipts.
     for (const mutation of batch) await finalize(mutation)
   }
-  const applied = async (mutation: Mutation): Promise<void> => {
+  const applied = async (mutation: Mutation, committed?: { mtime: number } | void): Promise<void> => {
     unsaved.push(mutation)
     unsavedPaths.add(pathKey(mutation.path))
     if (mutation.kind === "stage-write") unsavedBytes += mutation.stage.size
@@ -365,7 +366,7 @@ export async function applyV4RecoveryLocalMutations(input: {
     const hasBackup = !!input.io.preferStagedCommit && mutation.kind === "stage-write" && mutation.precondition.exists
     if (hasBackup || unsaved.length >= RECEIPT_BATCH_FILES || unsavedBytes >= RECEIPT_BATCH_BYTES) await saveReceipts()
     throwIfV4Aborted(input.signal)
-    input.onApplied?.(mutation)
+    input.onApplied?.(mutation, committed)
   }
   /** Replay runs in order, so a later change to the same name must not be mistaken for an earlier one. */
   const reusesUnsavedPath = (path: string): boolean => {
@@ -402,9 +403,10 @@ export async function applyV4RecoveryLocalMutations(input: {
         return undefined
       }
       await assertV4LocalTargetPrecondition(input.io, mutation.precondition)
+      let committed: { mtime: number } | void = undefined
       if (input.io.preferStagedCommit || mutation.stage.size > DEFAULT_V4_WHOLE_BUFFER_CEILING_BYTES) {
         if (!input.io.commitStage) throw new V4RecoveryRequiredError(`V4 recovery cannot commit staged content: ${mutation.id}`)
-        await input.io.commitStage({ stage: mutation.stage, path: mutation.path, precondition: mutation.precondition })
+        committed = await input.io.commitStage({ stage: mutation.stage, path: mutation.path, precondition: mutation.precondition })
       } else {
         if (!input.io.staging) throw new V4RecoveryRequiredError(`V4 recovery stage is unavailable: ${mutation.id}`)
         const source = await input.io.staging.open(mutation.stage)
@@ -412,7 +414,7 @@ export async function applyV4RecoveryLocalMutations(input: {
         if (await sha256Hex(bytes) !== mutation.stage.hash) throw new V4RecoveryRequiredError(`V4 recovery stage hash mismatch: ${mutation.id}`)
         await input.io.write(mutation.path, bytes, mutation.stage.mtime)
       }
-      await applied(mutation)
+      await applied(mutation, committed)
       return undefined
     } catch (error) {
       if (error instanceof V4LocalTargetChangedError || /local target changed/i.test((error as Error).message)) return replan()

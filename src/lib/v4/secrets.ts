@@ -10,7 +10,15 @@ export interface V4SecretBackedSettings {
   githubTokenSecretId?: string
   encryptionPassphraseSecretId?: string
   s3SecretAccessKeySecretId?: string
+  s3EncryptionPassphrase?: string
+  s3EncryptionPassphraseSecretId?: string
 }
+
+/** Object storage has its own passphrase, so that trying it never touches the one of a GitHub repository. */
+export const V4_STORAGE_SECRETS = [
+  ["s3SecretAccessKey", "s3SecretAccessKeySecretId"],
+  ["s3EncryptionPassphrase", "s3EncryptionPassphraseSecretId"],
+] as const
 
 export interface SecretMigrationResult<T extends V4SecretBackedSettings> {
   settings: T & {
@@ -29,15 +37,18 @@ export function assertDistinctV4SecretIds(settings: V4SecretBackedSettings): voi
   if (tokenId && passphraseId && tokenId === passphraseId) {
     throw new Error("GitHub token and encryption passphrase secret IDs must be distinct.")
   }
-  const storageId = settings.s3SecretAccessKeySecretId ?? ""
-  if (storageId && (storageId === tokenId || storageId === passphraseId)) {
-    throw new Error("Storage secret ID must be distinct.")
+  const used = new Set([tokenId, passphraseId])
+  for (const [, idKey] of V4_STORAGE_SECRETS) {
+    const id = settings[idKey]
+    if (!id) continue
+    if (used.has(id)) throw new Error("Storage secret ID must be distinct.")
+    used.add(id)
   }
 }
 
-/** Unlike the older credentials, this one was never saved in plaintext, so there is nothing to migrate. */
-function hydratedStorageSecret(settings: V4SecretBackedSettings, storage: SecretStorageLike): { s3SecretAccessKey?: string } {
-  return settings.s3SecretAccessKeySecretId ? { s3SecretAccessKey: loadSecret(storage, settings.s3SecretAccessKeySecretId) } : {}
+/** Unlike the older credentials, these were never saved in plaintext, so there is nothing to migrate. */
+function hydratedStorageSecrets(settings: V4SecretBackedSettings, storage: SecretStorageLike): Pick<V4SecretBackedSettings, "s3SecretAccessKey" | "s3EncryptionPassphrase"> {
+  return Object.fromEntries(V4_STORAGE_SECRETS.flatMap(([key, idKey]) => settings[idKey] ? [[key, loadSecret(storage, settings[idKey])]] : []))
 }
 
 function loadSecret(storage: SecretStorageLike, id: string): string {
@@ -63,7 +74,7 @@ export function hydrateV4SecretsReadOnly<T extends V4SecretBackedSettings>(
   const encryptionPassphraseSecretId = settings.encryptionPassphraseSecretId ?? ""
   return {
     ...settings,
-    ...hydratedStorageSecret(settings, storage),
+    ...hydratedStorageSecrets(settings, storage),
     githubTokenSecretId,
     encryptionPassphraseSecretId,
     githubToken: loadSecret(storage, githubTokenSecretId)
@@ -119,7 +130,7 @@ export function migrateV4Secrets<T extends V4SecretBackedSettings>(
   return {
     settings: {
       ...settings,
-      ...hydratedStorageSecret(settings, storage),
+      ...hydratedStorageSecrets(settings, storage),
       githubTokenSecretId,
       encryptionPassphraseSecretId,
       githubToken: legacyToken || loadSecret(storage, githubTokenSecretId),
@@ -144,9 +155,11 @@ export function storeV4Secrets(
       settings.encryptionPassphrase ?? "",
     )
   }
-  if (settings.s3SecretAccessKeySecretId) {
-    storage.setSecret(settings.s3SecretAccessKeySecretId, settings.s3SecretAccessKey ?? "")
-    assertSecretReadback(storage, settings.s3SecretAccessKeySecretId, settings.s3SecretAccessKey ?? "")
+  for (const [key, idKey] of V4_STORAGE_SECRETS) {
+    const id = settings[idKey]
+    if (!id) continue
+    storage.setSecret(id, settings[key] ?? "")
+    assertSecretReadback(storage, id, settings[key] ?? "")
   }
   if (settings.githubTokenSecretId) {
     assertSecretReadback(storage, settings.githubTokenSecretId, settings.githubToken ?? "")
@@ -158,7 +171,7 @@ export function storeV4Secrets(
 
 export function sanitizeV4SettingsForPersistence<T extends V4SecretBackedSettings>(
   settings: T,
-): Omit<T, "githubToken" | "encryptionPassphrase" | "s3SecretAccessKey"> {
-  const { githubToken: _githubToken, encryptionPassphrase: _passphrase, s3SecretAccessKey: _storageSecret, ...safe } = settings
+): Omit<T, "githubToken" | "encryptionPassphrase" | "s3SecretAccessKey" | "s3EncryptionPassphrase"> {
+  const { githubToken: _githubToken, encryptionPassphrase: _passphrase, s3SecretAccessKey: _storageSecret, s3EncryptionPassphrase: _storagePassphrase, ...safe } = settings
   return safe
 }

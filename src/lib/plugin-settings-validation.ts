@@ -58,6 +58,8 @@ function assertPluginSettingsSafe(value: unknown, allowUnsafeLegacyRouting: bool
     "s3AccessKeyId",
     "s3SecretAccessKey",
     "s3SecretAccessKeySecretId",
+    "s3EncryptionPassphrase",
+    "s3EncryptionPassphraseSecretId",
   ]) optionalString(settings, key)
   if (settings["storageProvider"] !== undefined && settings["storageProvider"] !== "github" && settings["storageProvider"] !== "s3") {
     throw new Error("Invalid plugin settings: storageProvider is unsupported.")
@@ -153,7 +155,6 @@ export function assertPluginSettingsSavable(value: unknown): void {
     throw new Error("GitHub token must not contain only spaces.")
   }
   if (settings["storageProvider"] === "s3") {
-    if (settings["encryptionMode"] !== "encrypted") throw new Error("Object storage requires encryption.")
     const text = (key: string): string => ((settings[key] as string | undefined) ?? "").trim()
     assertS3Location({ endpoint: text("s3Endpoint"), bucket: text("s3Bucket"), prefix: text("s3Prefix") })
   } else if (!(settings["githubBranch"] as string).trim()) throw new Error("GitHub branch is required.")

@@ -130,6 +130,7 @@ export function coalesceV4Changes(changes: V4QueuedChange[]): V4QueuedChange[] {
 
 export class V4SyncCoordinator {
   private pending: V4QueuedChange[] = [];
+  private counted: { seen: number; paths: Set<string> | undefined; at: number; count: number } = { seen: 0, paths: new Set(), at: 0, count: 0 };
   private active: Promise<V4CoordinatorRunResult> | undefined;
   private activeController: AbortController | undefined;
   private timer?: unknown;
@@ -158,7 +159,32 @@ export class V4SyncCoordinator {
   get isAutomaticSyncPaused(): boolean { return this.automaticSyncPaused; }
   /** Monotonic per-runtime evidence that a Sync started, even after it finished. */
   get syncExecutionGeneration(): number { return this.executionGeneration; }
-  get pendingCount(): number { return this.disposed ? 0 : coalesceV4Changes(this.pending).length; }
+  get pendingCount(): number { return this.disposed ? 0 : this.countPending(); }
+
+  /**
+   * Every vault event shows this number, so it must not go through the whole queue each time. Edits and
+   * deletions are counted by path. With other kinds, a long queue is recounted after it grew by 5%.
+   */
+  private countPending(): number {
+    const { pending, counted } = this;
+    if (pending.length === 0) return 0;
+    while (counted.paths && counted.seen < pending.length) {
+      const change = pending[counted.seen++]!;
+      if (change.type === "modify" || change.type === "delete") counted.paths.add(normalizeV4VaultPath(change.path));
+      else counted.paths = undefined;
+    }
+    if (counted.paths) return counted.paths.size;
+    if (pending.length <= 200 || counted.at === 0 || pending.length - counted.at > pending.length / 20) {
+      counted.at = pending.length;
+      counted.count = coalesceV4Changes(pending).length;
+    }
+    return counted.count;
+  }
+
+  private replacePending(changes: V4QueuedChange[]): void {
+    this.pending = changes;
+    this.counted = { seen: 0, paths: new Set(), at: 0, count: 0 };
+  }
 
   /**
    * A Settings write can commit even if saveData rejects. Retire the queued
@@ -222,7 +248,7 @@ export class V4SyncCoordinator {
     if (this.timer !== undefined) this.cancel(this.timer)
     this.timer = undefined
     this.flushAfterActive = false
-    this.pending.length = 0
+    this.replacePending([])
   }
 
   enqueue(change: V4QueuedChange): void {
@@ -319,7 +345,7 @@ export class V4SyncCoordinator {
 
   private flushPending(): V4QueuedChange[] {
     const changes = coalesceV4Changes(this.pending);
-    this.pending.length = 0;
+    this.replacePending([]);
     return changes;
   }
 
@@ -340,7 +366,7 @@ export class V4SyncCoordinator {
       if (this.active === tracked) this.active = undefined;
       if (this.activeController === controller) this.activeController = undefined;
       if (this.disposed) {
-        this.pending.length = 0;
+        this.replacePending([]);
         this.flushAfterActive = false;
         return;
       }
@@ -357,7 +383,7 @@ export class V4SyncCoordinator {
     const retainFailedChanges = (): void => {
       if (!this.disposed) {
         this.automaticSyncPaused = true;
-        this.pending = changes.concat(this.pending);
+        this.replacePending(changes.concat(this.pending));
       }
     };
     const fail = (error: unknown): void => {

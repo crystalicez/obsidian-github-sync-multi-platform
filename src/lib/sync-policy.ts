@@ -13,12 +13,23 @@ export interface SyncPolicySettings {
   s3Prefix?: string;
   s3AccessKeyId?: string;
   s3SecretAccessKey?: string;
+  s3EncryptionPassphrase?: string;
   vault?: string;
   encryptionMode?: "plaintext" | "encrypted";
   encryptionPassphrase?: string;
   syncOnStartup?: boolean;
   scheduledSyncEnabled?: boolean;
   scheduledSyncIntervalSeconds?: unknown;
+}
+
+/**
+ * The encryption mode and passphrase of the storage in use. Object storage is always encrypted and has a
+ * passphrase of its own; `encryptionMode` and `encryptionPassphrase` are saved for GitHub.
+ */
+export function withActiveEncryption<T extends SyncPolicySettings & { encryptionMode: "plaintext" | "encrypted"; encryptionPassphrase: string }>(settings: T): T {
+  return settings.storageProvider === "s3"
+    ? { ...settings, encryptionMode: "encrypted", encryptionPassphrase: settings.s3EncryptionPassphrase ?? "" }
+    : { ...settings }
 }
 
 const MIN_SCHEDULED_SYNC_INTERVAL_SECONDS = 30;
@@ -39,8 +50,7 @@ export function missingGitHubSyncConfigFields(settings: SyncPolicySettings): str
     if (!settings.s3AccessKeyId?.trim()) missing.push("access key ID")
     if (!settings.s3SecretAccessKey?.trim()) missing.push("secret access key")
     if (settings.vault !== undefined && !settings.vault.trim()) missing.push("Device ID")
-    // Object storage is always encrypted, whatever an imported setting says.
-    if (settings.encryptionMode !== "encrypted" || !settings.encryptionPassphrase) missing.push("encryption passphrase")
+    if (!settings.s3EncryptionPassphrase) missing.push("encryption passphrase")
     return missing
   }
   if (!hasValidGitHubRoutingField(settings.githubOwner, assertSafeGitHubOwner)) missing.push("GitHub owner")

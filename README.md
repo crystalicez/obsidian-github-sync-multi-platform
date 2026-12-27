@@ -48,7 +48,7 @@ Unlike traditional Git-based plugins, this tool interacts directly with the GitH
 To use S3-compatible storage instead of GitHub (preview):
 
 1.  Create a **private, empty bucket** and an access key, limited to that bucket if the provider allows it. (Supabase S3 keys can reach every bucket in the project.)
-2.  In Settings choose **Sync storage → S3-compatible storage** and enter the endpoint, bucket, access key and an encryption passphrase. Leave **Region** at `auto`. Without the passphrase the data cannot be recovered.
+2.  In Settings choose **Sync storage → S3-compatible storage** and enter the endpoint, bucket, access key and an encryption passphrase. Leave **Region** at `auto`. Without the passphrase the data cannot be recovered. It is separate from the GitHub passphrase, and switching back to GitHub later keeps the GitHub settings and sync state.
 3.  Select **Test storage**, then **Save changes**, then **Sync now**.
 4.  On other devices use the same endpoint, bucket, folder and passphrase, but a different Device ID.
 

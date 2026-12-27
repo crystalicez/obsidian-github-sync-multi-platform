@@ -21,7 +21,8 @@ export interface V4SessionVault {
   maxSyncFileBytes?: number
   /** Desktop: small WAL writes must use a crash-recoverable staged commit. */
   preferStagedCommit?: boolean
-  commitStage?(input: { stage: V4StageRef; path: string; precondition: V4LocalTargetPrecondition }): Promise<void>
+  /** May return the modification time the file had when its final content was verified. */
+  commitStage?(input: { stage: V4StageRef; path: string; precondition: V4LocalTargetPrecondition }): Promise<{ mtime: number } | void>
   rollbackStage?(input: { stage: V4StageRef; path: string; precondition: V4LocalTargetPrecondition }): Promise<void>
   finalizeStage?(input: { stage: V4StageRef; path: string; precondition: V4LocalTargetPrecondition }): Promise<void>
 }

@@ -9,7 +9,7 @@ import { ObjectStoreRemote } from "./lib/object-store/object-store-remote";
 import { createObjectStoreRemote } from "./lib/object-store/settings";
 import type { V4RemoteClient } from "./lib/v4/remote-client";
 import { hasGitHubSyncConfig, missingGitHubSyncConfigFields, normalizeScheduledSyncIntervalSeconds, shouldRunScheduledSync, shouldRunStartupSync } from "./lib/sync-policy";
-import { hydrateV4SecretsReadOnly, migrateV4Secrets, sanitizeV4SettingsForPersistence, storeV4Secrets } from "./lib/v4/secrets";
+import { hydrateV4SecretsReadOnly, migrateV4Secrets, sanitizeV4SettingsForPersistence, storeV4Secrets, V4_STORAGE_SECRETS } from "./lib/v4/secrets";
 import { assertV4ReencryptionSyncFenceClear } from "./lib/v4/reencryption-sync-fence";
 import { V4PluginRuntime } from "./lib/v4/runtime";
 import { createV4ScopePredicate } from "./lib/v4/scope";
@@ -23,6 +23,15 @@ import { StorageCleanupModal } from "./views/storage-cleanup";
 
 
 // Obsidian initializes these fields in onload(), not in the Plugin constructor.
+/**
+ * The first preview of object storage kept its passphrase in the field that now belongs to GitHub. The
+ * missing ID marks such settings until the next save.
+ */
+function adoptStoragePassphrase(settings: PluginSettings): PluginSettings {
+  return settings.storageProvider === "s3" && settings.s3EncryptionPassphraseSecretId === undefined
+    ? { ...settings, s3EncryptionPassphrase: settings.encryptionPassphrase } : settings
+}
+
 export default class FastSync extends Plugin {
   settingTab!: SettingTab
   settings!: PluginSettings
@@ -119,7 +128,7 @@ export default class FastSync extends Plugin {
       new Notice("GitHub Sync: Obsidian SecretStorage is unavailable. Sync cannot run or save Settings; restore secure storage and restart Obsidian.", 12000)
     } else if (this.settings.storageProvider === "s3") {
       if ((this.settings.s3SecretAccessKeySecretId && !this.settings.s3SecretAccessKey)
-        || (this.settings.encryptionPassphraseSecretId && !this.settings.encryptionPassphrase)) {
+        || (this.settings.s3EncryptionPassphraseSecretId && !this.settings.s3EncryptionPassphrase)) {
         new Notice("GitHub Sync: Saved storage credentials are unavailable after restart. Re-enter them in Settings before Sync.")
       }
     } else if (this.settings.githubOwner && this.settings.githubRepo) {
@@ -649,20 +658,20 @@ export default class FastSync extends Plugin {
     try {
       if (unsafeLegacyRouting || !await this.canMigrateStartupSecrets()) {
         // Fenced startup must not overwrite existing SecretStorage values.
-        this.settings = hydrateV4SecretsReadOnly(merged, observedStorage) as PluginSettings
+        this.settings = adoptStoragePassphrase(hydrateV4SecretsReadOnly(merged, observedStorage) as PluginSettings)
         this.secretsMigrated = false
         return
       }
       const result = migrateV4Secrets(
         merged, observedStorage, prefix => this.createSecretId(prefix),
       )
-      this.settings = result.settings as PluginSettings
+      this.settings = adoptStoragePassphrase(result.settings as PluginSettings)
       this.secretsMigrated = result.migrated
     } catch (error) {
       if (!storageUnavailable) throw error
       // Keep persisted IDs and legacy values unchanged. Never use unverified
       // credentials or allow a Settings save to scrub them during this session.
-      this.settings = { ...merged, githubToken: "", encryptionPassphrase: "", s3SecretAccessKey: "",
+      this.settings = { ...merged, githubToken: "", encryptionPassphrase: "", s3SecretAccessKey: "", s3EncryptionPassphrase: "",
         githubTokenSecretId: merged.githubTokenSecretId || "",
         encryptionPassphraseSecretId: merged.encryptionPassphraseSecretId || "" } as PluginSettings
       this.secretsMigrated = false
@@ -734,13 +743,15 @@ export default class FastSync extends Plugin {
     if (!prepared.encryptionPassphraseSecretId || prepared.encryptionPassphrase !== previous.encryptionPassphrase) {
       prepared.encryptionPassphraseSecretId = this.createSecretId("encryption-passphrase")
     }
-    if ((prepared.s3SecretAccessKey ?? "") !== (previous.s3SecretAccessKey ?? "")
-      || (prepared.s3SecretAccessKey && !prepared.s3SecretAccessKeySecretId)) {
-      prepared.s3SecretAccessKeySecretId = prepared.s3SecretAccessKey ? this.createSecretId("storage-secret") : ""
+    for (const [key, idKey] of V4_STORAGE_SECRETS) {
+      prepared[idKey] ??= ""
+      if ((prepared[key] ?? "") !== (previous[key] ?? "") || (prepared[key] && !prepared[idKey])) {
+        prepared[idKey] = prepared[key] ? this.createSecretId(key === "s3SecretAccessKey" ? "storage-secret" : "storage-passphrase") : ""
+      }
     }
     assertPluginSettingsSavable(prepared)
-    const newStorageId = prepared.s3SecretAccessKeySecretId !== previous.s3SecretAccessKeySecretId
-      ? prepared.s3SecretAccessKeySecretId ?? "" : ""
+    const newStorageIds = Object.fromEntries(V4_STORAGE_SECRETS
+      .map(([, idKey]) => [idKey, prepared[idKey] !== previous[idKey] ? prepared[idKey] ?? "" : ""] as const))
     const newTokenId = prepared.githubTokenSecretId !== previous.githubTokenSecretId
       ? prepared.githubTokenSecretId : ""
     const newPassphraseId = prepared.encryptionPassphraseSecretId !== previous.encryptionPassphraseSecretId
@@ -757,20 +768,21 @@ export default class FastSync extends Plugin {
       // Allocate immutable IDs for replacements so failed writes cannot
       // corrupt credentials still referenced by the durable previous record.
       try {
-        if (newTokenId || newPassphraseId || newStorageId) {
+        if (newTokenId || newPassphraseId || Object.values(newStorageIds).some(Boolean)) {
           storeV4Secrets({
             githubTokenSecretId: newTokenId,
             githubToken: prepared.githubToken,
             encryptionPassphraseSecretId: newPassphraseId,
             encryptionPassphrase: prepared.encryptionPassphrase,
-            s3SecretAccessKeySecretId: newStorageId,
+            ...newStorageIds,
             s3SecretAccessKey: prepared.s3SecretAccessKey,
+            s3EncryptionPassphrase: prepared.s3EncryptionPassphrase,
           }, storage)
         }
       } catch (error) {
         // No settings-file write was attempted: only these newly allocated IDs
         // can have changed, so a best-effort scrub is safe.
-        for (const id of [newTokenId, newPassphraseId, newStorageId].filter(Boolean)) {
+        for (const id of [newTokenId, newPassphraseId, ...Object.values(newStorageIds)].filter(Boolean)) {
           try { storage.setSecret(id, "") } catch { /* Preserve first error. */ }
         }
         throw error
@@ -819,8 +831,9 @@ export default class FastSync extends Plugin {
           if (!this.unloaded) new Notice("GitHub Sync: Settings saved, but an old credential could not be cleared from secure storage.")
         }
       }
-      const oldStorageId = previous.s3SecretAccessKeySecretId
-      if (oldStorageId && oldStorageId !== prepared.s3SecretAccessKeySecretId) {
+      for (const [, idKey] of V4_STORAGE_SECRETS) {
+        const oldStorageId = previous[idKey]
+        if (!oldStorageId || oldStorageId === prepared[idKey]) continue
         try { storage.setSecret(oldStorageId, "") }
         catch {
           if (!this.unloaded) new Notice("GitHub Sync: Settings saved, but an old credential could not be cleared from secure storage.")

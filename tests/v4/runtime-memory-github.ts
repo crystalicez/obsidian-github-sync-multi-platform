@@ -48,7 +48,10 @@ export class MemoryGitHub {
   async createGitTree(entries: GitHubCreateTreeEntry[], baseTree?: string) {
     const tree = new Map(baseTree ? this.trees.get(baseTree) : undefined);
     for (const entry of entries) {
-      if (entry.sha === null) tree.delete(entry.path);
+      if (entry.sha === null) {
+        // Like GitHub, which answers 422.
+        if (!tree.delete(entry.path)) throw new Error(`Cannot delete a missing path: ${entry.path}`);
+      }
       else tree.set(entry.path, new Uint8Array(this.blobs.get(entry.sha)!));
     }
     const sha = `tree-${this.trees.size + 1}`;

@@ -1,6 +1,6 @@
 # Whole-plugin audit: redundant work and architecture — 2026-12-27
 
-Two independent reviewers read the code at `63642c2`: one for repeated work at run time, one for structure. No code was changed. "Checked" says how each claim was confirmed afterwards; everything else is the reviewers' measurement or estimate.
+Two independent reviewers read the code at `63642c2`: one for repeated work at run time, one for structure. The review itself changed no code; the five "Fix first" items were fixed afterwards, see "Fixed". "Checked" says how each claim was confirmed afterwards; everything else is the reviewers' measurement or estimate.
 
 ## Fix first
 
@@ -12,7 +12,15 @@ Two independent reviewers read the code at `63642c2`: one for repeated work at r
 | 4 | Encrypted GitHub receive decrypts and parses a whole pack once per file in it (`storage-codec.ts` `read`). | 1,000 notes of 8 KB: 13.5 s encrypted, 0.7 s plaintext. | Code | S |
 | 5 | Each vault event recounts the whole pending queue (`coordinator.pendingCount`). | UI thread: 1,000 events 0.7 s, 4,000 events 11.1 s. | Code | S |
 
-Journal deletion must name only paths known to exist: GitHub rejects deleting a missing one. Existing backlogs need trimming too.
+## Fixed
+
+1. **Received files.** A local index shard has an optional `localStats`: the file's time on this device plus the start of the content hash verified with it. It stays on the device and is outside `contentDigest`, because earlier versions would otherwise discard the index. On desktop the time comes from `commitStage`, read before its final hash check, so nothing is read again. On mobile a received file is read once more, by the next full scan. A stored time counts only for the same content hash.
+2. **History journals.** A commit removes the journals before it; history reads each one at its own commit. `V4RemoteHead.journalPages` names the paths to delete without listing the tree. It is trusted only when the base commit is the plugin's own, because GitHub rejects deleting a missing path and somebody may have removed journals on github.com. Otherwise the folder is listed, and at most 2,000 are removed per commit. A tree that GitHub already truncates must first be synced from the device that synced last.
+3. **Separate storages.** The index of the storage not in use is set aside under `github-sync-v4-index-other/<hash of the repository ID>`. Object storage has its own passphrase (`s3EncryptionPassphrase`); `encryptionMode` and `encryptionPassphrase` belong to GitHub, and `withActiveEncryption` picks the right ones. Preview installations keep their passphrase: a missing `s3EncryptionPassphraseSecretId` means it still has to be copied.
+4. **Packs.** The codec keeps the last decoded pack.
+5. **Pending count.** Edits and deletions are counted by path as they arrive. With renames or folder operations, a queue over 200 is recounted after growing 5%, so the number shown can briefly be that much too low; the queue itself is exact.
+
+Real Obsidian, simulated server, 1,000 notes, one run before and one after: files read by the second device's no-op 1,003 -> 0, edit on that device 2.5 s -> 0.75 s, first sync of the second device unchanged (18.9 s and 18.3 s). An earlier run on a busier computer took 47 s for that last step. Not run: real GitHub, Android.
 
 ## Needs the owner's decision: re-encryption
 
@@ -26,6 +34,7 @@ If removed: tag the current commit first, keep a check that stops sync when fenc
 - **Recovery journal** still grows quadratically: about 300 MB written while receiving 6,000 files.
 - **Current-file history** on S3: 1,266 requests for 71 commits, repeated after each sync while the panel is open, even one without changes.
 - **Large received file on desktop** is read about nine times when it replaces an old one (read from code). The most delicate item; needs crash tests.
+- **First sync of a second device:** 18 s for 1,000 small notes against a local simulated server, so mostly local work. Not yet analysed.
 - **Every sync** reloads the whole index and re-imports the HMAC key per record: 1.0–1.5 s CPU at 5,000 files.
 - **GitHub** re-reads the ref and config within a run and uploads an unchanged config.
 - **GitHub rules inside the shared engine:** `V4SyncSession.sync()` is about 1,030 lines. Move ancestry checks and packing into a GitHub part without changing them.

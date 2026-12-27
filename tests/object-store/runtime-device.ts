@@ -19,6 +19,8 @@ class MemoryVault {
   readonly bytes = new Map<string, Uint8Array>()
   readonly files = new Map<string, TFile>()
   readonly data = new Map<string, string | Uint8Array>()
+  /** Notes whose content was read. */
+  readonly reads: string[] = []
   mtime = 1
 
   readonly adapter = {
@@ -33,6 +35,7 @@ class MemoryVault {
     readBinary: async (path: string): Promise<ArrayBuffer> => {
       const value = this.data.get(path) ?? this.bytes.get(path)
       if (!(value instanceof Uint8Array)) throw new Error(`Missing ${path}`)
+      if (this.bytes.has(path)) this.reads.push(path)
       return value.slice().buffer as ArrayBuffer
     },
     writeBinary: async (path: string, value: ArrayBuffer): Promise<void> => { this.data.set(path, new Uint8Array(value.slice(0))) },
@@ -51,7 +54,7 @@ class MemoryVault {
   delete(path: string): void { this.bytes.delete(path); this.files.delete(path) }
   getFiles(): TFile[] { return [...this.files.values()] }
   getAbstractFileByPath(path: string): TFile | null { return this.files.get(path) ?? null }
-  async readBinary(file: TFile): Promise<ArrayBuffer> { return this.bytes.get(file.path)!.slice().buffer as ArrayBuffer }
+  async readBinary(file: TFile): Promise<ArrayBuffer> { this.reads.push(file.path); return this.bytes.get(file.path)!.slice().buffer as ArrayBuffer }
   async modifyBinary(file: TFile, value: ArrayBuffer): Promise<void> { this.set(file.path, new Uint8Array(value)) }
   async createBinary(path: string, value: ArrayBuffer): Promise<TFile> { this.set(path, new Uint8Array(value)); return this.files.get(path)! }
   async createFolder(): Promise<void> {}
@@ -98,7 +101,7 @@ export class Device {
     this.plugin = {
       settings: {
         syncEnabled: true, syncOnLocalChange: true, storageProvider: this.options.github ? "github" : "s3", s3Bucket: "vault", s3Prefix: "repo", s3Endpoint: this.server.endpoint, s3AccessKeyId: "test", s3SecretAccessKey: "test",
-        githubOwner: "o", githubRepo: "r", githubBranch: "main", githubToken: "test", encryptionMode: this.options.encryptionMode ?? "encrypted", encryptionPassphrase: passphrase, newVaultKdfIterations: 600_000,
+        githubOwner: "o", githubRepo: "r", githubBranch: "main", githubToken: "test", encryptionMode: this.options.encryptionMode ?? "encrypted", encryptionPassphrase: passphrase, s3EncryptionPassphrase: passphrase, newVaultKdfIterations: 600_000,
         ignorePathRegex: "", syncObsidianConfig: false, syncBookmarks: false, syncPlugins: false, conflictPolicy: this.options.conflictPolicy ?? "copy",
         abortChangePercent: 0, vault: this.name, consoleLoggingEnabled: false,
       },
@@ -108,6 +111,13 @@ export class Device {
       addIgnoredFile: (path: string) => { ignored.add(path) }, removeIgnoredFile: (path: string) => { ignored.delete(path) }, enableWatch() {}, disableWatch() {},
     }
     this.runtime = new V4PluginRuntime(this.plugin as never)
+  }
+
+  /** What saving other storage settings does: a new client and new settings in the running plugin. */
+  use(client: object, settings: Record<string, unknown>): void {
+    this.plugin.settings = { ...this.plugin.settings, ...settings }
+    this.plugin.githubClient = client
+    this.runtime.credentialsChanged()
   }
 
   get error(): string { return this.runtime.progressSnapshot.errorMessage ?? "" }

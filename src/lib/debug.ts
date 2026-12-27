@@ -3,6 +3,7 @@ const SENSITIVE_DEBUG_KEYS = new Set([
   "encryptionpassphrase",
   "s3secretaccesskey",
   "s3accesskeyid",
+  "s3encryptionpassphrase",
   "authorization",
   "proxyauthorization",
   "token",
@@ -19,10 +20,10 @@ export type SyncConsoleLogLevel = "debug" | "info" | "warn";
 
 export function redactConfiguredSecrets(
   text: string,
-  settings: { githubToken?: string; encryptionPassphrase?: string; s3SecretAccessKey?: string },
+  settings: { githubToken?: string; encryptionPassphrase?: string; s3SecretAccessKey?: string; s3EncryptionPassphrase?: string },
 ): string {
   let safe = text;
-  const secrets = [...new Set([settings.githubToken, settings.encryptionPassphrase, settings.s3SecretAccessKey])]
+  const secrets = [...new Set([settings.githubToken, settings.encryptionPassphrase, settings.s3SecretAccessKey, settings.s3EncryptionPassphrase])]
     .filter((value): value is string => typeof value === "string" && value.length > 0)
     .sort((left, right) => right.length - left.length);
   for (const secret of secrets) safe = safe.replaceAll(secret, "***HIDDEN***");
@@ -54,7 +55,7 @@ function sanitizeConsoleValue(
   key = "",
   seen: WeakSet<object> = new WeakSet<object>(),
   depth = 0,
-  settings: { githubToken?: string; encryptionPassphrase?: string; s3SecretAccessKey?: string } = {},
+  settings: { githubToken?: string; encryptionPassphrase?: string; s3SecretAccessKey?: string; s3EncryptionPassphrase?: string } = {},
 ): unknown {
   if (isSensitiveDebugKey(key) && value !== undefined && value !== null) return "***HIDDEN***";
   if (depth > 8) return "[Truncated]";
@@ -98,7 +99,7 @@ function sanitizeConsoleValue(
 }
 
 export function syncConsoleLog(
-  settings: { consoleLoggingEnabled?: boolean; githubToken?: string; encryptionPassphrase?: string; s3SecretAccessKey?: string } | undefined,
+  settings: { consoleLoggingEnabled?: boolean; githubToken?: string; encryptionPassphrase?: string; s3SecretAccessKey?: string; s3EncryptionPassphrase?: string } | undefined,
   level: SyncConsoleLogLevel,
   message: string,
   details?: Record<string, unknown>,

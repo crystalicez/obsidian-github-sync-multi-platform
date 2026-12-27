@@ -69,7 +69,8 @@ export interface V4PlatformIo {
   appendStage(path: string, bytes: Uint8Array): Promise<void>
   removeStage(path: string): Promise<void>
   freeBytes(path: string): Promise<number | undefined>
-  commitStage(stagePath: string, targetPath: string, options: V4StageCommitOptions): Promise<void>
+  /** Returns the time of the replaced file, read before its final content was verified. */
+  commitStage(stagePath: string, targetPath: string, options: V4StageCommitOptions): Promise<{ mtime: number }>
   rollbackStage(stagePath: string, targetPath: string, options: V4StageCommitOptions): Promise<void>
   finalizeStage(stagePath: string, targetPath: string, options: V4StageCommitOptions): Promise<void>
 }
@@ -492,6 +493,8 @@ export function createV4PlatformIo(options: V4PlatformIoOptions): V4PlatformIo {
         if (hash.digestHex() !== commitOptions.expectedStageSha256) throw new Error(`V4 committed target hash mismatch: ${targetPath}`)
         // Retain the original until the caller saves a durable WAL receipt.
         // finalizeStage re-verifies it and cleans it only after that receipt.
+        // Taken before the hash: a later edit has another time and is noticed by the next scan.
+        return { mtime: Math.round(after.mtimeMs) }
       } catch (error) {
         if (stageMoved) {
           // A caller/user may have changed the newly moved target while the

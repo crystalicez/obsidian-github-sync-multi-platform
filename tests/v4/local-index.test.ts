@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createEmptyV4LocalIndex, loadV4LocalIndex, saveV4LocalIndex } from "../../src/lib/v4/local-index";
+import { createEmptyV4LocalIndex, loadV4LocalIndex, saveV4LocalIndex, v4LocalIndexShardStates } from "../../src/lib/v4/local-index";
 
 function addShard(index: ReturnType<typeof createEmptyV4LocalIndex>, bucket: string, version: string) {
   const pathId = `${bucket}${"0".repeat(62)}`;
@@ -322,4 +322,40 @@ test("D5 local shard with unchanged remote hash label but corrupted record conte
   const loaded = await loadV4LocalIndex(adapter, "idx");
   assert.equal(loaded.remoteCommitSha, undefined, "tampered local cache must force a remote reload");
   assert.deepEqual(loaded.shards, {});
+});
+
+test("local file times are kept, written when only they change, and ignored when damaged", async () => {
+  const stored = new Map<string, string>();
+  const writes: string[] = [];
+  const adapter = {
+    read: async (path: string) => stored.get(path)!,
+    write: async (path: string, value: string) => { writes.push(path); stored.set(path, value); },
+    exists: async (path: string) => stored.has(path),
+    mkdir: async () => {},
+  };
+  const index = createEmptyV4LocalIndex({ repoId: "owner/repo#main", deviceId: "device-a", mode: "encrypted" });
+  index.remoteCommitSha = "commit";
+  addShard(index, "ab", "v1");
+  addShard(index, "cd", "v1");
+  await saveV4LocalIndex(adapter, "root", index);
+  const digest = (JSON.parse(stored.get("root/shards/ab.json")!) as { contentDigest: string }).contentDigest;
+
+  const before = v4LocalIndexShardStates(index);
+  const pathId = Object.keys(index.shards["ab"]!.records)[0]!;
+  index.shards["ab"]!.localStats = { [pathId]: [1234, "0123456789abcdef"] };
+  writes.length = 0;
+  await saveV4LocalIndex(adapter, "root", index, before);
+  assert.deepEqual(writes, ["root/shards/ab.json", "root/index.json"]);
+  const loaded = await loadV4LocalIndex(adapter, "root");
+  assert.deepEqual(loaded.shards["ab"]!.localStats, { [pathId]: [1234, "0123456789abcdef"] });
+  // Earlier versions check this digest and would otherwise discard the whole index.
+  assert.equal(loaded.shards["ab"]!.contentDigest, digest);
+
+  const shard = JSON.parse(stored.get("root/shards/ab.json")!) as Record<string, unknown>;
+  for (const localStats of [{ [pathId]: ["1234", "0123456789abcdef"] }, { [pathId]: [1234, "short"] }, { [pathId]: 1 }, [], "x"]) {
+    stored.set("root/shards/ab.json", JSON.stringify({ ...shard, localStats }));
+    const repaired = await loadV4LocalIndex(adapter, "root");
+    assert.equal(repaired.remoteCommitSha, "commit");
+    assert.equal(repaired.shards["ab"]!.localStats, undefined);
+  }
 });

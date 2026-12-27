@@ -273,6 +273,7 @@ export async function decodeV4RemoteHead(
     || !Number.isSafeInteger(head.epoch) || head.epoch! < 0
     || !Number.isSafeInteger(head.generation) || head.generation! < 0 || head.generation! >= Number.MAX_SAFE_INTEGER
     || typeof head.journalId !== "string"
+    || (head.journalPages !== undefined && (!Number.isSafeInteger(head.journalPages) || head.journalPages < 1))
     || typeof head.updatedAt !== "number" || !Number.isFinite(head.updatedAt)
     || typeof head.deviceId !== "string"
     || !head.shardHashes || typeof head.shardHashes !== "object" || Array.isArray(head.shardHashes)

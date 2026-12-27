@@ -135,7 +135,11 @@ class MemoryGitHub {
   async createGitTree(entries: GitHubCreateTreeEntry[], baseTree?: string) {
     this.lastEntries = entries;
     const tree = new Map(baseTree ? this.trees.get(baseTree) : undefined);
-    for (const entry of entries) entry.sha === null ? tree.delete(entry.path) : tree.set(entry.path, new Uint8Array(this.blobs.get(entry.sha)!));
+    for (const entry of entries) {
+      // Like GitHub, which answers 422.
+      if (entry.sha === null && !tree.has(entry.path)) throw new Error(`Cannot delete a missing path: ${entry.path}`);
+      entry.sha === null ? tree.delete(entry.path) : tree.set(entry.path, new Uint8Array(this.blobs.get(entry.sha)!));
+    }
     const sha = `tree-${this.trees.size + 1}`; this.trees.set(sha, tree); return sha;
   }
   async createGitCommit(message: string, tree: string, parents: string[]) { const sha = `commit-${this.commits.size + 1}`; this.commits.set(sha, { treeSha: tree, parents, message }); this.commitMessages.push(message); return sha; }

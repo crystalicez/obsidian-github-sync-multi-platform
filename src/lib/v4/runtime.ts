@@ -4,7 +4,7 @@ import { GitHubClient } from "../github-api"
 import type { V4RemoteClient } from "./remote-client"
 import { fromBase64Url, randomBytes, sha256Hex, toBase64Url, utf8ToBytes } from "../bytes"
 import { redactConfiguredSecrets, syncConsoleLog } from "../debug"
-import { hasGitHubSyncConfig } from "../sync-policy"
+import { hasGitHubSyncConfig, withActiveEncryption } from "../sync-policy"
 import { readVaultFileBytes, writeVaultFileBytes, trashVaultFileIfExists } from "../vault"
 import { deriveV4BootstrapRecoveryKey, deriveV4Keyring, type V4Keyring } from "./crypto"
 import { assertV4Pbkdf2Iterations, V4_DEFAULT_PBKDF2_ITERATIONS, V4_MIN_NEW_PBKDF2_ITERATIONS } from "./kdf-policy"
@@ -14,6 +14,7 @@ import {
   saveV4LocalIndex,
   type V4LocalIndex,
   type V4LocalIndexAdapter,
+  v4LocalIndexShardStates,
 } from "./local-index"
 import { decodeV4RemoteConfig, decodeV4RemoteHead } from "./remote-index"
 import { assertV4GitBlobIdentity } from "./git-blob-identity"
@@ -358,6 +359,8 @@ export class V4PluginRuntime {
     if (this.disposed) return
     this.credentialGeneration++
     this.keyringCache.invalidate()
+    // Another storage may be in use now, which has not seen the edits made meanwhile.
+    this.fullScanNeeded = true
   }
 
   /**
@@ -2494,7 +2497,7 @@ export class V4PluginRuntime {
   private async remoteOrNewConfig(github = this.plugin.githubClient, settings: FastSync["settings"] = this.plugin.settings, repoId = this.repoId(settings)): Promise<V4RuntimeConfigSelection> {
     const loaded = await this.loadConfiguredRemoteConfig(github, repoId)
     if (loaded) return { config: loaded.config, source: "observed-remote" }
-    const mode = settings.encryptionMode
+    const mode = withActiveEncryption(settings).encryptionMode
     const config = selectV4RuntimeConfig(null, mode, repoId)
     // The derived passphrase is a random 256-bit key, so stretching it again would only cost time.
     if (github?.v4Passphrase && config.kdfParams) config.kdfParams = { ...config.kdfParams, iterations: 1 }
@@ -2502,12 +2505,30 @@ export class V4PluginRuntime {
   }
 
   private async loadIndex(config: V4RemoteConfig, deviceId = this.plugin.settings.vault, root = V4_INDEX_ROOT): Promise<V4LocalIndex> {
-    const loaded = await loadV4LocalIndex(this.adapter, root)
-    const pathLayout = config.pathLayout ?? expectedV4PathLayout(config.mode)
-    if (loaded.repoId === config.repoId && loaded.deviceId === deviceId
-      && loaded.mode === config.mode && loaded.pathLayout === pathLayout) return loaded
+    const loaded = this.matchingIndex(await loadV4LocalIndex(this.adapter, root), config, deviceId)
+    if (loaded) return loaded
     if (root !== V4_INDEX_ROOT) throw new V4ReencryptionSyncFencedError()
     return this.emptyIndex(config, deviceId)
+  }
+
+  /**
+   * The index of one storage is set aside while another is in use. Without it, returning to a storage
+   * would bring deleted notes back and turn edits into conflicts. `stored` is where it was kept.
+   */
+  private async openIndex(config: V4RemoteConfig, deviceId: string, root: string): Promise<{ index: V4LocalIndex; stored?: string }> {
+    if (root !== V4_INDEX_ROOT) return { index: await this.loadIndex(config, deviceId, root) }
+    const current = await loadV4LocalIndex(this.adapter, root)
+    if (current.repoId === config.repoId) return { index: this.matchingIndex(current, config, deviceId) ?? this.emptyIndex(config, deviceId) }
+    const storedRoot = async (repoId: string): Promise<string> => `${V4_INDEX_ROOT}-other/${(await sha256Hex(utf8ToBytes(repoId))).slice(0, 32)}`
+    if (current.repoId) await saveV4LocalIndex(this.adapter, await storedRoot(current.repoId), current)
+    const stored = await storedRoot(config.repoId)
+    const index = this.matchingIndex(await loadV4LocalIndex(this.adapter, stored), config, deviceId)
+    return index ? { index, stored } : { index: this.emptyIndex(config, deviceId) }
+  }
+
+  private matchingIndex(index: V4LocalIndex, config: V4RemoteConfig, deviceId: string): V4LocalIndex | undefined {
+    return index.repoId === config.repoId && index.deviceId === deviceId && index.mode === config.mode
+      && index.pathLayout === (config.pathLayout ?? expectedV4PathLayout(config.mode)) ? index : undefined
   }
 
   private emptyIndex(config: V4RemoteConfig, deviceId: string): V4LocalIndex {
@@ -2516,8 +2537,8 @@ export class V4PluginRuntime {
     })
   }
 
-  private async saveIndex(index: V4LocalIndex, previousShardHashes: Record<string, string> = {}, root = V4_INDEX_ROOT): Promise<void> {
-    await saveV4LocalIndex(this.adapter, root, index, previousShardHashes)
+  private async saveIndex(index: V4LocalIndex, previousShardStates: Record<string, string> = {}, root = V4_INDEX_ROOT): Promise<void> {
+    await saveV4LocalIndex(this.adapter, root, index, previousShardStates)
   }
 
   /** A persisted route is never a bare path override. Pin the live owner
@@ -2777,13 +2798,14 @@ export class V4PluginRuntime {
         this.assertNoOpenEditorMutation(path)
         this.plugin.addIgnoredFile(path)
         try {
-          await this.platformIo.commitStage(this.stagingStore.pathFor(stage.stageId), path, {
+          const committed = await this.platformIo.commitStage(this.stagingStore.pathFor(stage.stageId), path, {
             expectedTarget: precondition,
             expectedStageSize: stage.size,
             expectedStageSha256: stage.hash,
             assertNoOpenEditor: () => this.assertNoOpenEditorMutation(path),
           })
           this.recentlyStagedPaths.add(path)
+          return committed
         } finally {
           this.plugin.removeIgnoredFile(path)
         }
@@ -2809,7 +2831,7 @@ export class V4PluginRuntime {
     // A Settings save may replace the GitHub client while the run is suspended.
     // Pin repository/client/encryption identity across retries and WAL recovery.
     // Attempt-scoped conflict and ignore policies are captured separately below.
-    const settings = { ...this.plugin.settings }
+    const settings = withActiveEncryption(this.plugin.settings)
     const github = this.plugin.githubClient
     const repoId = this.repoId(settings)
     const runCredentialGeneration = this.credentialGeneration
@@ -2910,12 +2932,13 @@ export class V4PluginRuntime {
           if (indexRoot !== V4_INDEX_ROOT && configSelection.source !== "observed-remote") throw new V4ReencryptionSyncFencedError()
           if (request.trigger === "startup") this.plugin.enableWatch()
           this.reencryptionSyncFenced = false
-          let index = await this.loadIndex(config, settings.vault, indexRoot)
+          const opened = await this.openIndex(config, settings.vault, indexRoot)
+          let { index } = opened
           // Without this, a recreated or replaced storage repository would look like mass deletion.
           if (index.remoteCommitSha && github.ownsCommit && !await github.ownsCommit(index.remoteCommitSha)) {
             index = this.emptyIndex(config, settings.vault)
           }
-          const previousShardHashes = { ...index.shardHashes }
+          const previousShardStates = opened.stored && opened.index === index ? {} : v4LocalIndexShardStates(index)
           const recoveryNamespace = (await sha256Hex(utf8ToBytes(config.repoId))).slice(0, 32)
           const recoveryRoot = `${V4_RECOVERY_ROOT}/${recoveryNamespace}`
           let recoveryPayloadKey: Uint8Array | undefined
@@ -3023,7 +3046,9 @@ export class V4PluginRuntime {
           })
           this.progressStore.update({ phase: "saving-index", currentPath: undefined, currentDirection: undefined })
           if (await this.resolveInstalledSyncIndexRoot(routeInput) !== indexRoot) throw new V4ReencryptionSyncFencedError()
-          await this.saveIndex(index, previousShardHashes, indexRoot)
+          await this.saveIndex(index, previousShardStates, indexRoot)
+          // It would only get older from here, and an old base must not decide a later sync.
+          if (opened.stored) await this.adapter.write(`${opened.stored}/index.json`, "{}")
           const recoveredRunId = !result.recoveryRunId
             && reconciledRecovery
             && reconciledRecovery.header.phase !== "index-committed"
@@ -3058,7 +3083,7 @@ export class V4PluginRuntime {
           if (result.changedFiles === 0 && request.trigger === "manual" && !initializedEmptyBranch) {
             new Notice("GitHub Sync: No changes")
           }
-          this.fullScanNeeded = false
+          if (this.credentialGeneration === runCredentialGeneration) this.fullScanNeeded = false
           this.progressStore.finish(result.changedFiles === 0 && !initializedEmptyBranch ? "no-change" : "success", { lastSyncTime: Date.now() })
           syncConsoleLog(settings, "info", "V4 sync completed", {
             operation: request.operation,

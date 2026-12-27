@@ -77,8 +77,12 @@ export interface PluginSettings {
   s3AccessKeyId: string
   s3SecretAccessKey: string
   s3SecretAccessKeySecretId: string
+  s3EncryptionPassphrase: string
+  /** Absent until settings are saved by a version that has it. */
+  s3EncryptionPassphraseSecretId?: string
   /** Older versions may be removed by a storage cleanup, which the user starts. */
   s3HistoryDays: number
+  /** Mode and passphrase of the GitHub repository; see `withActiveEncryption`. */
   encryptionMode: "plaintext" | "encrypted"
   encryptionPassphrase: string
   encryptionPassphraseSecretId: string
@@ -124,6 +128,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   s3AccessKeyId: "",
   s3SecretAccessKey: "",
   s3SecretAccessKeySecretId: "",
+  s3EncryptionPassphrase: "",
   s3HistoryDays: 30,
   encryptionMode: "plaintext",
   encryptionPassphrase: "",
@@ -172,7 +177,7 @@ export class SettingTab extends PluginSettingTab {
     this.connectionCheckBusy = true
     this.storageCheckResult = "Checking storage…"
     this.display()
-    const result = draft.encryptionPassphrase ? await checkObjectStorage(draft) : "Enter an encryption passphrase before testing."
+    const result = draft.s3EncryptionPassphrase ? await checkObjectStorage(draft) : "Enter an encryption passphrase before testing."
     if (generation !== this.connectionCheckGeneration || !this.tempSettings) return
     this.connectionCheckBusy = false
     this.storageCheckResult = JSON.stringify(this.tempSettings) === snapshot ? result : "Settings changed during the check. Test again."
@@ -197,11 +202,11 @@ export class SettingTab extends PluginSettingTab {
     field("Region", "Keep auto unless your provider requires a specific region.", "s3Region", "auto")
     new Setting(set)
       .setName("Encryption passphrase")
-      .setDesc("Object storage is always encrypted. Use the same passphrase on every device. Without it the data cannot be recovered.")
+      .setDesc("Object storage is always encrypted and has its own passphrase. Use the same one on every device. Without it the data cannot be recovered.")
       .addText(text => {
         text.inputEl.type = "password"
-        text.setValue(this.tempSettings!.encryptionPassphrase).onChange(value => {
-          this.tempSettings!.encryptionPassphrase = value
+        text.setValue(this.tempSettings!.s3EncryptionPassphrase).onChange(value => {
+          this.tempSettings!.s3EncryptionPassphrase = value
           this.updateDirtyState()
         })
       })
@@ -701,8 +706,6 @@ export class SettingTab extends PluginSettingTab {
         .setValue(this.tempSettings!.storageProvider)
         .onChange(value => {
           this.tempSettings!.storageProvider = value === "s3" ? "s3" : "github"
-          if (value === "s3") this.tempSettings!.encryptionMode = "encrypted"
-          else this.tempSettings!.encryptionMode = this.plugin.settings.storageProvider === "s3" ? "encrypted" : this.plugin.settings.encryptionMode
           this.display()
         }))
     if (objectStorage) this.displayObjectStorageSettings(set)

@@ -41,6 +41,8 @@ export interface V4PublicationBase {
   ref: GitHubGitRef | null;
   previousHeadSha?: string | undefined;
   baseTreeSha?: string | undefined;
+  /** Message of the base commit. */
+  message?: string | undefined;
 }
 
 export interface V4UploadedTreeFiles {
@@ -136,8 +138,8 @@ export async function resolveV4PublicationBase(
       });
     }
   }
-  const baseTreeSha = ref ? (await github.getGitCommit(ref.sha)).treeSha : undefined;
-  return { ref, previousHeadSha: ref?.sha, baseTreeSha };
+  const commit = ref ? await github.getGitCommit(ref.sha) : undefined;
+  return { ref, previousHeadSha: ref?.sha, baseTreeSha: commit?.treeSha, message: commit?.message };
 }
 
 export async function uploadV4TreeFiles(

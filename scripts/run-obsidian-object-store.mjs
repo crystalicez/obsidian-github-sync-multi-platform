@@ -126,6 +126,15 @@ async function screenshotSettings(file) {
   await writeFile(file, Buffer.from((await answer).result.data, "base64"))
   view.close()
 }
+const countReads = () => inApp(async plugin => {
+  const io = plugin.v4Runtime.platformIo
+  window.syncReads = []
+  for (const name of ["readWhole", "openBoundedSource"]) {
+    const original = io[name]
+    io[name] = (path, ...rest) => { window.syncReads.push(path); return original.call(io, path, ...rest) }
+  }
+})
+const filesRead = () => inApp(async () => window.syncReads)
 const save = () => inApp(async (plugin, page) => {
   // Every sync is started and timed below; an automatic one would get in the way.
   Object.assign(plugin.settingTab.tempSettings, { syncOnStartup: false, syncOnLocalChange: false, scheduledSyncEnabled: false })
@@ -194,6 +203,10 @@ try {
   assert.match(await configure(server), /opens the existing/u)
   await save()
   timing.secondDeviceMs = await sync()
+  await countReads()
+  timing.receiverNoopMs = await sync()
+  // Received files have other times than the synced records; they must not be read again for that.
+  assert.deepEqual(await filesRead(), [])
   assert.deepEqual(await contents(b.vault), await contents(a.vault))
   await writeFile(path.join(b.vault, "Bulk", "Note 0.md"), "edited on b")
   await unlink(path.join(b.vault, "Bulk", "Note 1.md"))

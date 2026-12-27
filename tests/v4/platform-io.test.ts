@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -122,11 +122,12 @@ test("desktop stage commit swaps through backup and verifies the final target", 
   await writeFile(stagePath, new Uint8Array([9, 8, 7, 6]));
   await writeFile(targetPath, new Uint8Array([1, 2, 3]));
   const io = createV4PlatformIo({ platform: "desktop", resolveDesktopPath: value => value });
-  await io.commitStage(stagePath, targetPath, {
+  const committed = await io.commitStage(stagePath, targetPath, {
     expectedTarget: { exists: true, size: 3 },
     expectedStageSize: 4,
     expectedStageSha256: "63d987d1c6d69751c17297f410f5b3547a65d096a8993b35bcb4f9cad054f176",
   });
   assert.deepEqual(new Uint8Array(await readFile(targetPath)), new Uint8Array([9, 8, 7, 6]));
+  assert.equal(committed.mtime, Math.round((await stat(targetPath)).mtimeMs), "the next scan compares this with the vault's own time");
   await assert.rejects(readFile(stagePath));
 });

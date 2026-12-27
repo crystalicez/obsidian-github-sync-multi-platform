@@ -14,7 +14,7 @@ import { withServer } from "./runtime-device"
 const SECRET = "storage-secret-that-must-stay-private"
 const settingsFor = (endpoint = "https://project.storage.supabase.co/storage/v1/s3"): PluginSettings => ({
   ...DEFAULT_SETTINGS, storageProvider: "s3", s3Endpoint: endpoint, s3Bucket: "vault", s3AccessKeyId: "key-id", s3SecretAccessKey: SECRET,
-  encryptionMode: "encrypted", encryptionPassphrase: "correct horse", vault: "device-a", newVaultKdfIterations: 600_000,
+  s3EncryptionPassphrase: "correct horse", vault: "device-a", newVaultKdfIterations: 600_000,
 })
 
 /** Obsidian's requestUrl, answered by the simulated S3 server. */
@@ -82,11 +82,11 @@ test("incomplete or unsafe object storage settings cannot sync", () => {
     [{ s3Prefix: "../other" }, "storage endpoint, bucket and folder"],
     [{ s3AccessKeyId: " " }, "access key ID"],
     [{ s3SecretAccessKey: "" }, "secret access key"],
-    [{ encryptionPassphrase: "" }, "encryption passphrase"],
-    [{ encryptionMode: "plaintext" }, "encryption passphrase"],
+    [{ s3EncryptionPassphrase: "" }, "encryption passphrase"],
   ] as Array<[Partial<PluginSettings>, string]>) assert.deepEqual(missingGitHubSyncConfigFields({ ...settingsFor(), ...change }), [field])
   assert.doesNotThrow(() => assertPluginSettingsSavable(settingsFor()))
-  assert.throws(() => assertPluginSettingsSavable({ ...settingsFor(), encryptionMode: "plaintext" }), /requires encryption/u)
+  // The mode of a GitHub repository, which object storage does not use.
+  assert.deepEqual(missingGitHubSyncConfigFields({ ...settingsFor(), encryptionMode: "encrypted" }), [])
   assert.throws(() => assertPluginSettingsSavable({ ...settingsFor(), s3Endpoint: "nonsense" }), /endpoint/u)
   assert.throws(() => assertPluginSettingsSavable({ ...settingsFor(), storageProvider: "ftp" as never }), /storageProvider/u)
 })
@@ -109,7 +109,7 @@ test("the storage check explains each failure without exposing credentials", () 
   assert.equal(server.objects.size, 0)
   await createObjectStoreRemote(settings, { concurrency: 3, kdfIterations: 600_000 }).v4Passphrase()
   assert.match(await checkObjectStorage(settings), /opens the existing/u)
-  assert.match(await checkObjectStorage({ ...settings, encryptionPassphrase: "wrong" }), /passphrase is incorrect/u)
+  assert.match(await checkObjectStorage({ ...settings, s3EncryptionPassphrase: "wrong" }), /passphrase is incorrect/u)
   server.options.ignoreWriteConditions = true
   assert.match(await checkObjectStorage(settings), /Storage check failed/u)
   for (const [status, code, expected] of [[403, "SignatureDoesNotMatch", /secret access key/u], [403, "AccessDenied", /denied access/u], [404, "NoSuchBucket", /Bucket not found/u]] as const) {
@@ -187,4 +187,44 @@ test("debug logging hides the storage credentials", () => {
   } finally { console.info = original }
   assert.equal(lines.length, 1)
   assert.doesNotMatch(lines[0]!, new RegExp(SECRET, "u"))
+})
+
+test("GitHub and object storage keep separate passphrases, and switching changes neither", async () => {
+  const { plugin, secrets, disk } = pluginWith()
+  await plugin.loadSettings()
+  const save = async (change: Partial<PluginSettings>): Promise<void> => {
+    await plugin.saveSettings({ ...plugin.settings, ...change })
+    await plugin.loadSettings()
+  }
+  await save({ githubOwner: "o", githubRepo: "r", githubToken: "token", encryptionMode: "plaintext", encryptionPassphrase: "for github" })
+  const { vault: _vault, encryptionPassphrase: _none, encryptionMode: _mode, ...storage } = settingsFor()
+  await save({ ...storage, githubOwner: "o", githubRepo: "r", githubToken: "token", githubTokenSecretId: plugin.settings.githubTokenSecretId, encryptionPassphraseSecretId: plugin.settings.encryptionPassphraseSecretId })
+  assert.equal(hasGitHubSyncConfig(plugin.settings), true)
+  await save({ s3EncryptionPassphrase: "another" })
+  await save({ storageProvider: "github" })
+  assert.deepEqual([plugin.settings.encryptionMode, plugin.settings.encryptionPassphrase, plugin.settings.s3EncryptionPassphrase], ["plaintext", "for github", "another"])
+  assert.deepEqual([...secrets.values()].filter(Boolean).sort(), ["another", "for github", SECRET, "token"].sort())
+  assert.doesNotMatch(JSON.stringify(disk.value), /for github|another/u)
+})
+
+test("the passphrase of the first object storage preview is carried over and kept for GitHub", async () => {
+  const { s3EncryptionPassphrase: _new, githubToken: _token, encryptionPassphrase: _old, s3SecretAccessKey: _key, ...older } = settingsFor()
+  const { plugin, secrets, disk } = pluginWith({ settings: { ...older, encryptionMode: "encrypted", githubTokenSecretId: "t", encryptionPassphraseSecretId: "p", s3SecretAccessKeySecretId: "s" } })
+  secrets.set("p", "preview passphrase").set("s", SECRET)
+  for (const persisted of [false, true]) {
+    await plugin.loadSettings()
+    assert.equal(plugin.settings.s3EncryptionPassphrase, "preview passphrase")
+    assert.equal(hasGitHubSyncConfig(plugin.settings), true)
+    // Startup can store settings that were only loaded.
+    if (!persisted) await plugin.persistData()
+  }
+  await plugin.saveSettings({ ...plugin.settings, s3HistoryDays: 7 })
+  await plugin.loadSettings()
+  assert.deepEqual([plugin.settings.s3EncryptionPassphrase, plugin.settings.encryptionPassphrase], ["preview passphrase", "preview passphrase"])
+  assert.notEqual(plugin.settings.s3EncryptionPassphraseSecretId, "p")
+  // Clearing it later must not bring the GitHub one back.
+  await plugin.saveSettings({ ...plugin.settings, s3EncryptionPassphrase: "" })
+  await plugin.loadSettings()
+  assert.deepEqual([plugin.settings.s3EncryptionPassphrase, secrets.get("p")], ["", "preview passphrase"])
+  assert.doesNotMatch(JSON.stringify(disk.value), /preview passphrase/u)
 })

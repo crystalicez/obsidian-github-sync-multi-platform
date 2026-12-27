@@ -5,6 +5,7 @@ import { deriveV4Keyring } from "../../src/lib/v4/crypto";
 import { V4StorageCodec } from "../../src/lib/v4/storage-codec";
 import { V4_LARGE_FILE_THRESHOLD_BYTES } from "../../src/lib/v4/large-files";
 import { sha256Hex } from "../../src/lib/bytes";
+import { createV4WholeBufferContentSource } from "../../src/lib/v4/content-source";
 
 const bytes = (value: string) => new TextEncoder().encode(value);
 
@@ -254,4 +255,29 @@ test("v4 streamed sink size mismatch identifies the remote object without requir
     () => codec.readToSink({ record, reader: async () => new Uint8Array([1, 2]), sink }),
     /V4 content size mismatch: \.obsidian-github-sync-v4\/objects\/opaque\.bin/u,
   );
+});
+
+test("a pack is decrypted once for all its files, and again after a failure or for another pack", async () => {
+  const keys = await deriveV4Keyring({ passphrase: "pack", repoId: "o/r#main", salt: bytes("salt"), iterations: 10 });
+  let decryptions = 0;
+  const codec = new V4StorageCodec({ mode: "encrypted", pathLayout: "opaque-stable-v1", keyring: keys, onDecryptionMeasured: () => { decryptions++; } });
+  const pack = async (name: string) => codec.preparePackFromSources(`pack-${name}`, await Promise.all(Array.from({ length: 40 }, async (_, i) => ({
+    logicalPath: `${name}/${i}.md`, fileId: `file-${name}-${i}`, version: "v1", mtime: 1,
+    source: createV4WholeBufferContentSource(bytes(`${name} ${i}`)), expectedHash: await sha256Hex(bytes(`${name} ${i}`)),
+  }))));
+  const [first, second] = [await pack("a"), await pack("b")];
+  const readAll = async (prepared: typeof first, name: string): Promise<void> => {
+    const payload = prepared.file.bytes;
+    for (const [i, record] of prepared.records.entries()) assert.deepEqual(await codec.read(record, async () => payload), bytes(`${name} ${i}`));
+  };
+  await readAll(first, "a");
+  assert.equal(decryptions, 1);
+  await readAll(second, "b");
+  assert.equal(decryptions, 2);
+  const damaged = first.file.bytes.slice();
+  damaged[damaged.length - 1]! ^= 1;
+  await assert.rejects(codec.read(first.records[0]!, async () => damaged));
+  await assert.rejects(codec.read(first.records[0]!, async () => damaged));
+  assert.equal(decryptions, 4, "a failure is not remembered");
+  await readAll(first, "a");
 });

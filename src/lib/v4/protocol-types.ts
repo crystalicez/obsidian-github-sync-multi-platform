@@ -32,6 +32,8 @@ export interface V4RemoteHead {
   epoch: number;
   generation: number;
   journalId: string;
+  /** Set when the tree of this commit holds only this commit's history journal, in this many pages. */
+  journalPages?: number;
   shardHashes: Record<string, string>;
   updatedAt: number;
   deviceId: string;

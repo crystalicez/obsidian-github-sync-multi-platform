@@ -19,12 +19,20 @@ export interface V4IndexFileRecord {
   deleted?: boolean;
 }
 
+/** Modification time of a file on this device and the start of the content hash that was verified with it. */
+export type V4LocalFileStat = [mtime: number, sha256Prefix: string];
+
 export interface V4LocalIndexShard {
   bucket: string;
   hash: string;
   /** SHA-256 over the serialized local records; not part of the remote protocol. */
   contentDigest?: string;
   records: Record<string, V4IndexFileRecord>;
+  /**
+   * By path ID, for files whose time differs from the synced record, such as every received file. Lets a
+   * scan skip reading them. Never leaves this device; without it files are only hashed once more.
+   */
+  localStats?: Record<string, V4LocalFileStat>;
 }
 
 export interface V4LocalIndex {
@@ -117,6 +125,11 @@ function isRecordMap(value: unknown, bucket: string): value is Record<string, V4
   return true;
 }
 
+function isLocalStats(value: unknown): value is Record<string, V4LocalFileStat> {
+  return !!value && typeof value === "object" && !Array.isArray(value) && Object.values(value).every(stat =>
+    Array.isArray(stat) && stat.length === 2 && Number.isFinite(stat[0]) && /^[0-9a-f]{16}$/u.test(String(stat[1])));
+}
+
 function isShardConsistent(shard: unknown, bucket: string, expectedHash: string): shard is V4LocalIndexShard {
   if (!shard || typeof shard !== "object" || Array.isArray(shard)) return false;
   const candidate = shard as Partial<V4LocalIndexShard>;
@@ -179,14 +192,24 @@ async function saveV4LocalIndexHeader(adapter: V4LocalIndexAdapter, root: string
   await adapter.write(join(root, "index.json"), serialized);
 }
 
+function shardState(index: V4LocalIndex, bucket: string): string {
+  const stats = index.shards[bucket]?.localStats;
+  return `${index.shardHashes[bucket]}${stats ? JSON.stringify(stats) : ""}`;
+}
+
+/** What `saveV4LocalIndex` compares to write only shards that changed since this moment. */
+export function v4LocalIndexShardStates(index: V4LocalIndex): Record<string, string> {
+  return Object.fromEntries(Object.keys(index.shards).map(bucket => [bucket, shardState(index, bucket)]));
+}
+
 export async function saveV4LocalIndex(
   adapter: V4LocalIndexAdapter,
   root: string,
   index: V4LocalIndex,
-  previousShardHashes: Record<string, string> = {},
+  previousShardStates: Record<string, string> = {},
 ): Promise<void> {
   for (const bucket of Object.keys(index.shards)) {
-    if (previousShardHashes[bucket] !== index.shardHashes[bucket]) await saveV4LocalIndexShard(adapter, root, index, bucket);
+    if (previousShardStates[bucket] !== shardState(index, bucket)) await saveV4LocalIndexShard(adapter, root, index, bucket);
   }
   await saveV4LocalIndexHeader(adapter, root, index);
 }
@@ -229,6 +252,7 @@ export async function loadV4LocalIndex(adapter: V4LocalIndexAdapter, root: strin
     if (expectedHash === undefined || !isShardConsistent(loaded, bucket, expectedHash)) return invalidV4LocalIndex();
     if (!/^[0-9a-f]{64}$/u.test(loaded.contentDigest ?? "")) return invalidV4LocalIndex();
     if (loaded.contentDigest !== await localShardContentDigest(bucket, loaded.records)) return invalidV4LocalIndex();
+    if (loaded.localStats !== undefined && !isLocalStats(loaded.localStats)) delete loaded.localStats;
     index.shards[bucket] = loaded;
   }
   return isV4LocalIndexCacheComplete(index) ? index : invalidV4LocalIndex();

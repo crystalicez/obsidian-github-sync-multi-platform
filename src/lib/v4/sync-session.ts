@@ -17,7 +17,7 @@ import {
 } from "./git-tree-writer"
 import { reconcileV4CandidatePublication } from "./publish-reconciler"
 import { buildV4JournalPages, type V4JournalChange } from "./history-journal"
-import { isV4LocalIndexCacheComplete, type V4IndexFileRecord, type V4LocalIndex } from "./local-index"
+import { isV4LocalIndexCacheComplete, type V4IndexFileRecord, type V4LocalFileStat, type V4LocalIndex } from "./local-index"
 import { assertV4LocalTargetPrecondition, createV4LocalIo, V4LocalTargetChangedError, type V4LocalIo, type V4LocalTargetPrecondition, type V4SessionVault } from "./local-io"
 import { trashV4LocalUserFile } from "./local-delete-policy"
 import { bucketForV4PathId, normalizeV4VaultPath } from "./paths"
@@ -337,8 +337,12 @@ function sameV4StoredContent(previous: V4IndexFileRecord | undefined, current: V
     && JSON.stringify(previous.partPaths ?? []) === JSON.stringify(current.partPaths ?? [])
 }
 
+const JOURNAL_ROOT = `${V4_ROOT}/journals/`
+/** Keeps the request that removes a long backlog small; the rest follows with later commits. */
+const MAX_JOURNAL_REMOVALS = 2_000
+
 function journalPath(journalId: string, page: number, encrypted: boolean): string {
-  return `${V4_ROOT}/journals/${journalId}/${String(page).padStart(6, "0")}.${encrypted ? "enc" : "json"}`
+  return `${JOURNAL_ROOT}${journalId}/${String(page).padStart(6, "0")}.${encrypted ? "enc" : "json"}`
 }
 
 function causalIdentityState(records: V4IndexFileRecord[], changes: V4QueuedChange[]): {
@@ -406,6 +410,8 @@ export class V4SyncSession {
   private readonly localIo: V4LocalIo
   private readonly resources: V4ResourceController
   private readonly localReadCache: V4ByteCache
+  /** By path; see `loadLocalStats`. */
+  private readonly localStats = new Map<string, V4LocalFileStat>()
   private readonly packObjectReadsInFlight = new Map<string, Promise<Uint8Array>>()
   private readonly ephemeralStages = new Map<string, Uint8Array>()
   private ephemeralStageSequence = 0
@@ -444,6 +450,7 @@ export class V4SyncSession {
   }): Promise<V4SessionSyncResult> {
     throwIfV4Aborted(this.input.signal)
     this.localReadCache.clear()
+    this.loadLocalStats()
     const ownedStages: V4StageRef[] = []
     let preserveStagesForRecovery = false
     try {
@@ -478,6 +485,7 @@ export class V4SyncSession {
     }
     const metadataRemoteRecords = (remote?.records ?? []).map(record => ({ ...record, partPaths: record.partPaths ? [...record.partPaths] : undefined }))
     let externalReconciled = false
+    let verifiedTipTree: GitHubTree | undefined
     const authenticatedHistory = !!this.input.github.verifyAuthenticatedAdvance
     if (remote && authenticatedHistory && options.operation === "normal" && remote.commitSha !== baseCommitSha) {
       await this.input.github.verifyAuthenticatedAdvance!(baseCommitSha, remote.commitSha)
@@ -534,6 +542,7 @@ export class V4SyncSession {
         if (!this.input.github.getTreeAt) throw new Error("V4 Git tree verification requires recursive tree support.")
         tipTree = await this.input.github.getTreeAt(tip.treeSha, true)
         assertV4CompleteRecursiveGitTree(tipTree, tip.treeSha, "V4 tip")
+        verifiedTipTree = tipTree
         const blobPaths = new Set(tipTree.tree.filter(node => node.type === "blob").map(node => node.path))
         const indexedPaths = new Set(remote.records.filter(record => !record.deleted).map(record => record.path))
         const hasUnindexedPath = [...blobPaths].some(path => path !== V4_CONFIG_PATH
@@ -1005,7 +1014,8 @@ export class V4SyncSession {
           io: this.localIo,
           onApplying: mutation => this.report({ phase: "applying", currentPath: mutation.path, currentDirection: mutation.id.startsWith("pull:") ? "pull" : "push" }),
           signal: this.input.signal,
-          onApplied: mutation => {
+          onApplied: (mutation, committed) => {
+            this.rememberCommitted(mutation, committed)
             if (!recoveryPlan!.pullCompletionIds.has(mutation.id)) return
             pullCompleted++
             this.report({ currentPath: mutation.path, currentDirection: "pull", pull: directional(pullCompleted, pullTotal) })
@@ -1318,8 +1328,11 @@ export class V4SyncSession {
       updatedAt: this.now(),
       deviceId: this.input.index.deviceId,
     }
-    files.push(...await buildV4RemoteMetadata({ config: this.input.config, head, records: finalRecords, ...(this.input.keyring === undefined ? {} : { keyring: this.input.keyring }), buckets: changedBuckets }))
     const pages = buildV4JournalPages(journalId, journalChanges)
+    const oldJournals = await this.supersededJournalPages(remote, publicationBase.message, externalReconciled ? verifiedTipTree : undefined)
+    for (const path of oldJournals.paths) deletions.add(path)
+    if (oldJournals.complete) head.journalPages = pages.length
+    files.push(...await buildV4RemoteMetadata({ config: this.input.config, head, records: finalRecords, ...(this.input.keyring === undefined ? {} : { keyring: this.input.keyring }), buckets: changedBuckets }))
     for (const page of pages) {
       const raw = utf8ToBytes(JSON.stringify(page))
       files.push({
@@ -1340,7 +1353,7 @@ export class V4SyncSession {
       ])
       for (const node of tree.tree) {
         const internal = node.path.startsWith(`${V4_ROOT}/`)
-        if (node.type !== "blob" || (!internal && !includePath(node.path)) || written.has(node.path) || node.path.startsWith(`${V4_ROOT}/journals/`)) continue
+        if (node.type !== "blob" || (!internal && !includePath(node.path)) || written.has(node.path) || node.path.startsWith(JOURNAL_ROOT)) continue
         deletions.add(node.path)
       }
     }
@@ -1430,7 +1443,8 @@ export class V4SyncSession {
           io: this.localIo,
           onApplying: mutation => this.report({ phase: "applying", currentPath: mutation.path, currentDirection: mutation.id.startsWith("pull:") ? "pull" : "push" }),
           signal: this.input.signal,
-          onApplied: mutation => {
+          onApplied: (mutation, committed) => {
+            this.rememberCommitted(mutation, committed)
             if (!recoveryPlan!.pullCompletionIds.has(mutation.id)) return
             pullCompleted++
             this.report({ currentPath: mutation.path, currentDirection: "pull", pull: directional(pullCompleted, pullTotal) })
@@ -1470,6 +1484,45 @@ export class V4SyncSession {
       if (!preserveStagesForRecovery) await this.cleanupStages(ownedStages)
       this.localReadCache.clear()
     }
+  }
+
+  /**
+   * History reads each journal at the commit that added it, so a new commit does not have to carry the
+   * older ones along. Otherwise the file tree grows with every sync until GitHub no longer returns it.
+   * Only paths that are known to exist are named: GitHub rejects a commit that deletes a missing file.
+   */
+  private async supersededJournalPages(remote: V4RemoteState | null, commitMessage: string | undefined, changedTree?: GitHubTree): Promise<{ paths: string[]; complete: boolean }> {
+    if (!remote) return { paths: [], complete: false }
+    let { head } = remote
+    if (!head.journalId) {
+      // The state came from the local index, which does not keep this.
+      const file = await this.input.github.getFileBytes(V4_HEAD_PATH, remote.commitSha)
+      if (!file) return { paths: [], complete: false }
+      head = await decodeV4RemoteHead(file.bytes, remote.config, this.input.keyring)
+    }
+    // A commit made outside the plugin keeps the head but may have removed journals.
+    if (head.journalPages !== undefined && !changedTree && commitMessage === `obsidian-sync-v4:${head.journalId}`) {
+      const encrypted = remote.config.mode === "encrypted"
+      return { paths: Array.from({ length: head.journalPages }, (_, page) => journalPath(head.journalId, page, encrypted)), complete: true }
+    }
+    // Written by an older version: find what has piled up.
+    const removable = (paths: string[], all: boolean) => ({ paths: paths.slice(0, MAX_JOURNAL_REMOVALS), complete: all && paths.length <= MAX_JOURNAL_REMOVALS })
+    const journalsIn = (tree: GitHubTree): string[] => tree.tree.filter(node => node.type === "blob" && node.path.startsWith(JOURNAL_ROOT)).map(node => node.path)
+    if (changedTree) return removable(journalsIn(changedTree), true)
+    if (!this.input.github.getTreeAt) return { paths: [], complete: false }
+    let sha = (await this.input.github.getGitCommit(remote.commitSha)).treeSha
+    for (const name of [V4_ROOT, "journals"]) {
+      const level = await this.input.github.getTreeAt(sha, false)
+      const { tree } = level
+      // Object storage has no folders and lists everything at once.
+      const listed = journalsIn(level)
+      if (listed.length > 0) return removable(listed, true)
+      const folder = tree.find(node => node.type === "tree" && node.path === name)
+      if (!folder?.sha) return { paths: [], complete: false }
+      sha = folder.sha
+    }
+    const listing = await this.input.github.getTreeAt(sha, true)
+    return removable(listing.tree.filter(node => node.type === "blob").map(node => `${JOURNAL_ROOT}${node.path}`), listing.truncated === false)
   }
 
   private async reconcileExternalCommit(remote: V4RemoteState, treeSha: string, verifiedTree?: GitHubTree): Promise<void> {
@@ -1555,7 +1608,7 @@ export class V4SyncSession {
         const stat = await this.localIo.stat(change.path)
         if (!stat) { byPath.delete(change.path); continue }
         this.report({ phase: "hashing", currentPath: change.path, currentDirection: undefined })
-        const hash = await this.hashLocal(change.path, stat.size, stat.mtime)
+        const hash = await this.hashAndRemember(change.path, stat.size, stat.mtime)
         byPath.set(change.path, {
           path: change.path,
           fileId: previous?.fileId ?? await this.newFileId(change.path),
@@ -1570,7 +1623,7 @@ export class V4SyncSession {
         const stat = await this.localIo.stat(path)
         if (!stat) continue
         this.report({ phase: "hashing", currentPath: path, currentDirection: undefined })
-        const hash = await this.hashLocal(path, stat.size, stat.mtime)
+        const hash = await this.hashAndRemember(path, stat.size, stat.mtime)
         byPath.set(path, {
           path,
           fileId,
@@ -1626,7 +1679,11 @@ export class V4SyncSession {
       this.report({ phase: "scanning-local", currentPath: file.path, currentDirection: undefined })
       const identity = identityByPath.get(file.path)
       const existing = identity ?? undefined
-      const unchangedStat = !this.input.forceFullLocalHash && existing && existing.size === file.size && existing.mtime === file.mtime
+      const verified = existing && this.verifiedStat(existing)
+      const unchangedStat = !this.input.forceFullLocalHash && existing && existing.size === file.size
+        && (existing.mtime === file.mtime || verified?.[0] === file.mtime)
+      // A renamed file keeps what is known about its content.
+      if (unchangedStat && verified) this.localStats.set(file.path, verified)
       if (!unchangedStat) this.report({ phase: "hashing", currentPath: file.path, currentDirection: undefined })
       const fileId = identity === null
         ? await this.newFileId(file.path)
@@ -1634,7 +1691,7 @@ export class V4SyncSession {
       return {
         path: file.path,
         fileId,
-        hash: unchangedStat ? existing.plaintextSha256 : await this.hashLocal(file.path, file.size, file.mtime),
+        hash: unchangedStat ? existing.plaintextSha256 : await this.hashAndRemember(file.path, file.size, file.mtime),
         size: file.size,
         mtime: file.mtime,
       }
@@ -2146,6 +2203,35 @@ export class V4SyncSession {
     }
   }
 
+  /**
+   * The synced record holds the time of the device that uploaded the file. Received files have another
+   * time here, so the time belonging to verified content is remembered separately, bound to its hash.
+   */
+  private loadLocalStats(): void {
+    this.localStats.clear()
+    for (const shard of Object.values(this.input.index.shards)) {
+      for (const [pathId, stat] of Object.entries(shard.localStats ?? {})) {
+        const record = shard.records[pathId]
+        if (record) this.localStats.set(record.path, stat)
+      }
+    }
+  }
+
+  private verifiedStat(record: V4IndexFileRecord): V4LocalFileStat | undefined {
+    const stat = this.localStats.get(record.path)
+    return stat && stat[1] === record.plaintextSha256.slice(0, 16) ? stat : undefined
+  }
+
+  private rememberCommitted(mutation: V4RecoveryPayload["mutations"][number], committed: { mtime: number } | void): void {
+    if (mutation.kind === "stage-write" && committed) this.localStats.set(mutation.path, [committed.mtime, mutation.stage.hash.slice(0, 16)])
+  }
+
+  private async hashAndRemember(path: string, size: number, mtime: number): Promise<string> {
+    const hash = await this.hashLocal(path, size, mtime)
+    this.localStats.set(path, [mtime, hash.slice(0, 16)])
+    return hash
+  }
+
   private async hashLocal(path: string, expectedBytes: number, expectedMtime: number): Promise<string> {
     this.assertSyncFileSize("upload", path, expectedBytes)
     const handle: Extract<V4ContentHandle, { kind: "vault" }> = {
@@ -2287,6 +2373,8 @@ export class V4SyncSession {
       const bucket = bucketForV4PathId(record.pathId)
       const shard = this.input.index.shards[bucket] ?? { bucket, hash: head.shardHashes[bucket] ?? "", records: {} }
       shard.records[record.pathId] = { ...record, dirty: false }
+      const stat = this.input.activeDestinationOnly ? undefined : this.verifiedStat(record)
+      if (stat && stat[0] !== record.mtime) (shard.localStats ??= {})[record.pathId] = stat
       this.input.index.shards[bucket] = shard
     }
     this.input.index.remoteCommitSha = commitSha

@@ -59,6 +59,8 @@ function assertUniqueV4PackFileIds(ids: readonly string[]): void {
 }
 
 export class V4StorageCodec {
+  private lastPack: { payload: Uint8Array; packId: string; entries: Promise<Record<string, string> | undefined> } | undefined
+
   constructor(private readonly options: {
     mode: V4StorageMode
     pathLayout: V4PathLayout
@@ -532,15 +534,26 @@ export class V4StorageCodec {
     return { plaintextSha256, size: total }
   }
 
+  /** One pack holds hundreds of files that are read one after another, so the last one stays decoded. */
+  private packEntries(packId: string, payload: Uint8Array): Promise<Record<string, string> | undefined> {
+    if (this.lastPack?.payload === payload && this.lastPack.packId === packId) return this.lastPack.entries
+    const entries = this.decrypt(() => decryptV4Payload(this.options.keyring!.contentKey, payload, { kind: "pack", aad: packId })).then(archive => {
+      const parsed = JSON.parse(bytesToUtf8(archive)) as { version?: number; entries?: Record<string, string> }
+      return parsed.version === 1 ? parsed.entries : undefined
+    })
+    const pack = { payload, packId, entries }
+    this.lastPack = pack
+    entries.catch(() => { if (this.lastPack === pack) this.lastPack = undefined })
+    return entries
+  }
+
   async read(record: V4FileRecord, reader: V4RemoteBytesReader, signal: AbortSignal | undefined = this.options.signal): Promise<Uint8Array> {
     throwIfV4Aborted(signal)
     if (record.storage === "pack") {
       if (this.options.mode !== "encrypted" || !record.packId) throw new Error("Invalid V4 pack record.")
       const payload = await reader(record.remotePath)
       throwIfV4Aborted(signal)
-      const archive = await this.decrypt(() => decryptV4Payload(this.options.keyring!.contentKey, payload, { kind: "pack", aad: record.packId! }))
-      const parsed = JSON.parse(bytesToUtf8(archive)) as { version?: number; entries?: Record<string, string> }
-      const encoded = parsed.version === 1 ? parsed.entries?.[record.fileId] : undefined
+      const encoded = (await this.packEntries(record.packId, payload))?.[record.fileId]
       // An empty file is stored as an empty string.
       if (typeof encoded !== "string") throw new Error(`V4 pack entry is missing: ${record.fileId}`)
       const plaintext = fromBase64(encoded)

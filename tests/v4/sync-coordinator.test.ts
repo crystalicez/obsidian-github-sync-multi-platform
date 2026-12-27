@@ -954,3 +954,45 @@ test("v4 coordinator aborts the active execution on dispose and starts no follow
   assert.equal((await coordinator.run({ operation: "normal", trigger: "manual" })).status, "skipped")
   assert.equal(executions, 1)
 })
+
+test("the pending count matches the coalesced queue and stays cheap for long queues", async () => {
+  const queue = (seed: number, length: number, kinds: number): V4QueuedChange[] => {
+    let state = seed;
+    const next = (limit: number): number => { state = (state * 48271) % 2147483647; return state % limit; };
+    const path = (): string => `${next(3)}/${next(9)}.md`;
+    return Array.from({ length }, (_, mtime): V4QueuedChange => {
+      const kind = next(kinds);
+      if (kind < 3) return { type: "modify", path: path(), mtime };
+      if (kind < 5) return { type: "delete", path: path(), mtime };
+      if (kind === 5) return { type: "rename", oldPath: path(), path: path(), mtime };
+      if (kind === 6) return { type: "folderRename", oldPath: `${next(3)}`, path: `${next(3)}`, mtime };
+      if (kind === 7) return { type: "folderDelete", path: `${next(3)}`, mtime };
+      return { type: "rescan", mtime };
+    });
+  };
+  const fresh = () => new V4SyncCoordinator({ schedule: () => 1, cancel: () => {}, execute: async () => ({ changedFiles: 0 }) });
+  for (let seed = 1; seed <= 60; seed++) {
+    const coordinator = fresh();
+    const changes = queue(seed, 60, seed % 2 ? 5 : 9);
+    for (const [i, change] of changes.entries()) {
+      coordinator.enqueue(change);
+      assert.equal(coordinator.pendingCount, coalesceV4Changes(changes.slice(0, i + 1)).length, `seed ${seed}, change ${i}`);
+    }
+    await coordinator.run({ operation: "normal", trigger: "manual" });
+    assert.equal(coordinator.pendingCount, 0);
+    coordinator.dispose();
+  }
+
+  const started = performance.now();
+  for (const renames of [false, true]) {
+    const coordinator = fresh();
+    for (let i = 0; i < 8_000; i++) {
+      coordinator.enqueue(renames ? { type: "rename", oldPath: `a/${i}.md`, path: `b/${i}.md`, mtime: i } : { type: "modify", path: `a/${i}.md`, mtime: i });
+      const count = coordinator.pendingCount;
+      assert.ok(count <= i + 1 && count >= (i + 1) * 0.95 - 1, `${count} of ${i + 1}`);
+    }
+    coordinator.dispose();
+  }
+  // Recounting everything on each event takes minutes here.
+  assert.ok(performance.now() - started < 5_000);
+});

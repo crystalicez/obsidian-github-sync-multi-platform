@@ -13,7 +13,7 @@ export interface ObjectStoreSettings {
   s3Prefix: string
   s3AccessKeyId: string
   s3SecretAccessKey: string
-  encryptionPassphrase: string
+  s3EncryptionPassphrase: string
 }
 
 /** Obsidian's request API has no CORS limits and works on mobile. */
@@ -44,7 +44,7 @@ function createStore(settings: ObjectStoreSettings, metrics: V4TransportMetrics)
 
 export function createObjectStoreRemote(settings: ObjectStoreSettings, options: { concurrency: number; kdfIterations: number }): ObjectStoreRemote {
   const metrics = new V4TransportMetrics()
-  return new ObjectStoreRemote(createStore(settings, metrics), { passphrase: settings.encryptionPassphrase, metrics, ...options })
+  return new ObjectStoreRemote(createStore(settings, metrics), { passphrase: settings.s3EncryptionPassphrase, metrics, ...options })
 }
 
 /** Writes and removes two small probe objects; never creates or changes a repository. */
@@ -52,7 +52,7 @@ export async function checkObjectStorage(settings: ObjectStoreSettings): Promise
   try {
     const store = createStore(settings, new V4TransportMetrics())
     // Reading first gives a clear answer for connection and permission problems.
-    const exists = await openRepositoryKeys(store, settings.encryptionPassphrase).then(() => true, (error: unknown) => {
+    const exists = await openRepositoryKeys(store, settings.s3EncryptionPassphrase).then(() => true, (error: unknown) => {
       if (error instanceof ObjectRepositoryMissingError) return false
       throw error
     })
