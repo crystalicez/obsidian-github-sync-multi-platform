@@ -180,7 +180,7 @@ try {
   const outfile = path.join(runRoot, "server.mjs")
   await build({ entryPoints: [path.join(root, provider ? "poc/r2-spike/signing-proxy.ts" : "tests/object-store/fake-s3.ts")], outfile, bundle: true, platform: "node", format: "esm" })
   const module = await import(pathToFileURL(outfile).href)
-  server = provider ? await module.startSigningProxy(module.targetFromEnv()) : await module.startFakeS3({ basePath: "/storage/v1/s3", now: () => Date.now() + serverAhead })
+  server = provider ? await module.startSigningProxy(module.targetFromEnv()) : await module.startFakeS3({ basePath: "/storage/v1/s3", credentials: { "test-id": secret }, now: () => Date.now() + serverAhead })
 
   const a = await device(runRoot, "a"), b = await device(runRoot, "b")
   await mkdir(path.join(a.vault, "Bulk"))

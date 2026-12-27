@@ -19,7 +19,7 @@ const settingsFor = (endpoint = "https://project.storage.supabase.co/storage/v1/
 
 /** Obsidian's requestUrl, answered by the simulated S3 server. */
 async function withRequestUrl(run: (server: FakeS3) => Promise<void>): Promise<void> {
-  const server = await startFakeS3()
+  const server = await startFakeS3({ credentials: { "key-id": SECRET } })
   setRequestUrlHandler(async options => {
     const { status, headers, body } = await fetchTransport(options as never)
     return { status, headers, arrayBuffer: body }

@@ -4,10 +4,14 @@ import { newestNumber, numberedKey } from "../../src/lib/object-store/numbered"
 import { assertAtomicCreate } from "../../src/lib/object-store/probe"
 import { S3ObjectStore, type HttpTransport } from "../../src/lib/object-store/s3-store"
 import { signS3Request } from "../../src/lib/object-store/sigv4"
-import { ObjectStoreHttpError, ObjectStoreOutcomeUnknownError } from "../../src/lib/object-store/types"
-import { fetchTransport, startFakeS3 } from "./fake-s3"
+import {
+  ObjectStoreClockError, ObjectStoreHttpError, ObjectStoreOutcomeUnknownError, ObjectStoreTimeoutError, ObjectStoreUnexpectedAnswerError,
+} from "../../src/lib/object-store/types"
+import { V4CancelledError } from "../../src/lib/v4/cancellation"
+import { fetchTransport, startFakeS3, type FakeS3Fault } from "./fake-s3"
 
 const credentials = { accessKeyId: "AKIAIOSFODNN7EXAMPLE", secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" }
+const accepted = { [credentials.accessKeyId]: credentials.secretAccessKey }
 const bytes = (value: string): Uint8Array => new TextEncoder().encode(value)
 
 function open(endpoint: string, transport: HttpTransport = fetchTransport, sleeps: number[] = []) {
@@ -32,7 +36,7 @@ test("SigV4 matches the AWS published S3 examples", async () => {
 
 for (const basePath of ["", "/storage/v1/s3"]) {
   test(`S3 store covers get, range, create, list and confined delete at "${basePath || "/"}"`, async () => {
-    const server = await startFakeS3({ pageSize: 2, basePath })
+    const server = await startFakeS3({ credentials: accepted, pageSize: 2, basePath })
     try {
       const store = open(server.endpoint)
       assert.deepEqual(await store.get("missing"), { status: "missing" })
@@ -55,9 +59,9 @@ for (const basePath of ["", "/storage/v1/s3"]) {
 }
 
 test("provider probe rejects services that ignore the condition or do not enforce it atomically", async () => {
-  const good = await startFakeS3()
-  const ignoring = await startFakeS3({ ignoreWriteConditions: true })
-  const racy = await startFakeS3({ racyWriteConditions: true, latencyMs: 50 })
+  const good = await startFakeS3({ credentials: accepted })
+  const ignoring = await startFakeS3({ credentials: accepted, ignoreWriteConditions: true })
+  const racy = await startFakeS3({ credentials: accepted, racyWriteConditions: true, latencyMs: 50 })
   try {
     await assertAtomicCreate(open(good.endpoint))
     await assert.rejects(assertAtomicCreate(open(ignoring.endpoint)), /overwrite was accepted/u)
@@ -67,7 +71,7 @@ test("provider probe rejects services that ignore the condition or do not enforc
 })
 
 test("numbered keys list newest first and reject foreign keys", async () => {
-  const server = await startFakeS3()
+  const server = await startFakeS3({ credentials: accepted })
   try {
     const store = open(server.endpoint)
     assert.equal(await newestNumber(store, "heads"), 0)
@@ -80,7 +84,7 @@ test("numbered keys list newest first and reject foreign keys", async () => {
 })
 
 test("idempotent requests retry; a create with a lost response does not", async () => {
-  const server = await startFakeS3()
+  const server = await startFakeS3({ credentials: accepted })
   try {
     let failures = 2
     const sleeps: number[] = []
@@ -103,7 +107,7 @@ test("idempotent requests retry; a create with a lost response does not", async 
 })
 
 test("a throttled create waits at least one second and then succeeds", async () => {
-  const server = await startFakeS3({ throttledWrites: 1 })
+  const server = await startFakeS3({ credentials: accepted, throttledWrites: 1 })
   try {
     const sleeps: number[] = []
     assert.equal(await open(server.endpoint, fetchTransport, sleeps).create("head", bytes("1")), "created")
@@ -123,4 +127,116 @@ test("errors never contain credentials or response text", async () => {
   })
   assert.throws(() => open("http://example.com"), /HTTPS/u)
   assert.throws(() => open("https://user:pass@example.com"), /credentials/u)
+})
+
+test("folders with spaces and other special characters work on a server that takes + literally", async () => {
+  const server = await startFakeS3({ credentials: accepted })
+  try {
+    for (const prefix of ["My Vault", "a+b (x)'!*~", "100%/é", "คลังโน้ต"]) {
+      const store = new S3ObjectStore({ endpoint: server.endpoint, bucket: "vault", region: "auto", prefix, credentials }, fetchTransport)
+      assert.equal(await store.create("heads/1", bytes("x")), "created")
+      assert.deepEqual((await store.list("heads/")).map(entry => entry.key), ["heads/1"])
+      assert.equal((await store.get("heads/1")).status, "found")
+      assert.ok(server.objects.has(`${prefix}/heads/1`))
+    }
+    const wrong = new S3ObjectStore({ endpoint: server.endpoint, bucket: "vault", region: "auto", prefix: "x", credentials: { ...credentials, secretAccessKey: "wrong" } }, fetchTransport)
+    await assert.rejects(wrong.list(""), /SignatureDoesNotMatch/u)
+  } finally { await server.close() }
+})
+
+test("a web page or a missing bucket is never taken for empty storage", async () => {
+  const server = await startFakeS3({ credentials: accepted })
+  try {
+    const store = open(server.endpoint)
+    server.options.fault = () => "webpage"
+    for (const run of [() => store.list(""), () => store.get("a"), () => store.put("a", bytes("1")), () => store.delete("a")]) {
+      await assert.rejects(run(), ObjectStoreUnexpectedAnswerError)
+    }
+    // The page may have replaced the answer of a server that did execute the request.
+    await assert.rejects(store.create("a", bytes("1")), ObjectStoreOutcomeUnknownError)
+    server.options.fault = () => "no-bucket"
+    await assert.rejects(store.get("a"), /bucket does not exist/u)
+    await assert.rejects(store.list(""), /bucket does not exist/u)
+  } finally { await server.close() }
+  const plain = open("http://127.0.0.1:1", async () => ({ status: 200, headers: {}, body: bytes("ok").slice().buffer as ArrayBuffer }))
+  await assert.rejects(plain.list(""), ObjectStoreUnexpectedAnswerError)
+})
+
+test("a create that meets a conflict or a server error has an unknown outcome; a refusal does not", async () => {
+  const server = await startFakeS3({ credentials: accepted })
+  try {
+    const store = open(server.endpoint)
+    for (const fault of ["conflict", "error", "unavailable"] as FakeS3Fault[]) {
+      server.options.fault = () => fault
+      await assert.rejects(store.create("a", bytes("1")), ObjectStoreOutcomeUnknownError, fault)
+    }
+    server.options.fault = () => "full"
+    await assert.rejects(store.create("a", bytes("1")), /Storage is full/u)
+    let left = 2
+    server.options.fault = () => left-- > 0 ? "unavailable" : undefined
+    await store.put("a", bytes("1"))
+    assert.ok([...server.objects.keys()].some(key => key.endsWith("/a")))
+  } finally { await server.close() }
+})
+
+test("a wrong device clock is named instead of the access key", async () => {
+  const DAY = 24 * 60 * 60 * 1000
+  const server = await startFakeS3({ credentials: accepted, checkClock: true })
+  try {
+    const at = (now: () => number, transport: HttpTransport = fetchTransport) =>
+      new S3ObjectStore({ endpoint: server.endpoint, bucket: "vault", region: "auto", prefix: "p", credentials }, transport, { now })
+    await assert.rejects(at(() => Date.now() + DAY).list(""), ObjectStoreClockError)
+    const refuse = (code: string): HttpTransport => async () => ({
+      status: 403, headers: { Date: new Date().toUTCString() }, body: bytes(`<Error><Code>${code}</Code></Error>`).slice().buffer as ArrayBuffer,
+    })
+    // Some services only answer that access is denied.
+    await assert.rejects(at(() => Date.now() - DAY, refuse("AccessDenied")).list(""), ObjectStoreClockError)
+    await assert.rejects(at(() => Date.now(), refuse("AccessDenied")).list(""), ObjectStoreHttpError)
+    await assert.rejects(at(() => Date.now() - DAY, refuse("InvalidAccessKeyId")).list(""), ObjectStoreHttpError)
+  } finally { await server.close() }
+})
+
+/** A store whose clock-independent time limit is short enough for a test. */
+const impatient = (transport: HttpTransport, timeoutMs = 60) => new S3ObjectStore(
+  { endpoint: "http://127.0.0.1:1", bucket: "vault", region: "auto", prefix: "p", credentials }, transport, { timeoutMs, sleep: async () => undefined })
+const never: HttpTransport = () => new Promise(() => undefined)
+
+test("a request that is never answered ends with an error; a create then has an unknown outcome", async () => {
+  let calls = 0
+  const store = impatient(request => { calls++; return never(request) })
+  await assert.rejects(store.get("a", { maxBytes: 1 }), ObjectStoreTimeoutError)
+  assert.equal(calls, 2) // Tried once more, on a new connection.
+  await assert.rejects(store.create("a", bytes("1")), ObjectStoreOutcomeUnknownError)
+  assert.equal(calls, 3)
+  let first = true
+  const recovering = impatient(async request => {
+    if (first) { first = false; return never(request) }
+    return { status: 200, headers: {}, body: bytes("ok").slice().buffer as ArrayBuffer }
+  })
+  assert.equal((await recovering.get("a", { maxBytes: 1 })).status, "found")
+})
+
+test("a large transfer over a slow connection is not cut off", async () => {
+  const slow: HttpTransport = async ({ method }) => {
+    await new Promise(resolve => setTimeout(resolve, 400))
+    return { status: 200, headers: {}, body: method === "PUT" ? new ArrayBuffer(0) : new ArrayBuffer(8_192) }
+  }
+  // 400 ms is far beyond the limit for small requests; 8 KiB may take 2 seconds more.
+  const store = impatient(slow)
+  await store.put("a", new Uint8Array(8_192))
+  assert.equal(await store.create("b", new Uint8Array(8_192)), "created")
+  assert.equal((await store.get("a", { maxBytes: 8_192 })).status, "found")
+  await assert.rejects(store.put("a", new Uint8Array(1)), ObjectStoreTimeoutError)
+})
+
+test("an abort ends the wait for an answer and for the next attempt", async () => {
+  for (const [transport, sleep] of [[never, async () => undefined], [async () => { throw new Error("network") }, () => new Promise<void>(() => undefined)]] as const) {
+    const store = new S3ObjectStore({ endpoint: "http://127.0.0.1:1", bucket: "vault", region: "auto", prefix: "p", credentials }, transport, { sleep })
+    const controller = new AbortController()
+    store.setAbortSignal(controller.signal)
+    const waiting = store.get("a")
+    setTimeout(() => controller.abort(), 20)
+    await assert.rejects(waiting, V4CancelledError)
+    await assert.rejects(store.get("a"), V4CancelledError)
+  }
 })
