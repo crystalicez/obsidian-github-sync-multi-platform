@@ -112,6 +112,8 @@ export interface V4SyncSessionInput {
   askConflict?: (input: { path: string; localMtime: number; remoteMtime: number }) => Promise<V4ConflictResolution>
   includePath?: (path: string) => boolean
   onProgress?: (patch: V4SyncProgressPatch) => void
+  /** Files that a Force Push cannot store: their stored content is lost and this device does not have them. */
+  onFilesLeftOut?: (paths: string[]) => void
   onDecryptionMeasured?: (milliseconds: number) => void
   onEncryptionMeasured?: (milliseconds: number) => void
   onHashingMeasured?: (milliseconds: number) => void
@@ -487,9 +489,10 @@ export class V4SyncSession {
     }
     const metadataRemoteRecords = (remote?.records ?? []).map(record => ({ ...record, partPaths: record.partPaths ? [...record.partPaths] : undefined }))
     // Files with lost content count as absent, so that Force Push uploads or drops them.
-    if (remote && options.operation === "forcePush" && this.input.github.isContentLost) {
-      remote.records = remote.records.filter(record => !recordPaths(record).some(path => this.input.github.isContentLost!(path)))
-    }
+    const isLost = (record: V4IndexFileRecord): boolean => options.operation === "forcePush"
+      && recordPaths(record).some(path => this.input.github.isContentLost?.(path))
+    const lostRecords = (remote?.records ?? []).filter(isLost)
+    if (remote && lostRecords.length > 0) remote.records = remote.records.filter(record => !isLost(record))
     let externalReconciled = false
     let verifiedTipTree: GitHubTree | undefined
     const authenticatedHistory = !!this.input.github.verifyAuthenticatedAdvance
@@ -756,6 +759,8 @@ export class V4SyncSession {
       syntheticConflictCopyIds.add(copy.fileId)
     }
     const localById = new Map(localFiles.map(file => [file.fileId, file]))
+    const localPaths = new Set(localFiles.map(file => file.path))
+    this.input.onFilesLeftOut?.(lostRecords.filter(record => !record.deleted && !localById.has(record.fileId) && !localPaths.has(record.path)).map(record => record.path))
     const baseRecords = !hasKnownBase && options.operation === "normal" && causalState
       ? identityBaseRecords.filter(record => !causalState.survivingCausallyRenamedFileIds.has(record.fileId)
         || localById.get(record.fileId)?.hash === record.plaintextSha256)

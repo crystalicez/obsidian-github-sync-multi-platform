@@ -328,7 +328,7 @@ test("the sync runtime streams a large edit, asks few questions and hides repack
     }
     assert.equal((await cost(a)).requests, 1)
     a.write("n0.md", "edited")
-    assert.equal((await cost(a)).requests, 4)
+    assert.equal((await cost(a)).requests, 5) // Looks once more right before publishing.
     assert.equal((await cost(b)).requests, 4)
     const edited = join(noise(50, 22), large, noise(50, 23))
     a.vault.set("book.pdf", edited)

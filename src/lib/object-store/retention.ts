@@ -91,6 +91,8 @@ export async function planCleanup(store: ObjectStore, repository: SnapshotReposi
     if (!(error instanceof SnapshotDamagedError)) throw error
     throw new Error(`Part of the kept history is missing or damaged, so it is unclear what can be removed. If other devices cannot sync, use Force Push first. Cleanup works again once that part is older than ${policy.historyDays} days.`)
   })
+  const stored = new Set(objects.map(object => object.key))
+  repository.noteMissing([...live.current.keys()].filter(id => !stored.has(`${OBJECT_FOLDER}/${id}`)))
   const candidates: Array<{ id: string; size: number; dead: number; current: number }> = []
   const plan: CleanupPlan = {
     newestGeneration: newest.generation, oldestRetainedGeneration: oldest,

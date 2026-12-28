@@ -41,7 +41,7 @@ export class ObjectRepositoryMissingError extends Error {
 
 export class NewerStorageFormatError extends Error {
   constructor() {
-    super("This storage was written by a newer version of the plugin. Update the plugin on this device, then sync again.")
+    super("This storage needs a newer version of the plugin. Update the plugin on this device, then sync again.")
     this.name = "NewerStorageFormatError"
   }
 }
@@ -52,8 +52,8 @@ function decodeConfig(bytes: Uint8Array): RepositoryConfig {
   try {
     value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as Partial<RepositoryConfig> | null
   } catch { throw new Error("Invalid object repository config.") }
-  if (typeof value?.version === "number" && value.version > CONFIG_VERSION) throw new NewerStorageFormatError()
-  if (value?.version !== 1 && value?.version !== CONFIG_VERSION) throw new Error("Unsupported object repository config.")
+  if (!value || typeof value.version !== "number") throw new Error("Invalid object repository config.")
+  if (value.version !== 1 && value.version !== CONFIG_VERSION) throw new NewerStorageFormatError()
   if (value.version === 1 ? value.foreignHeads !== undefined : !(Number.isSafeInteger(value.foreignHeads) && value.foreignHeads! >= 0)) {
     throw new Error("Invalid object repository config.")
   }

@@ -4,6 +4,13 @@ import type { V4HistoryGithub } from "./history-service"
 import type { V4SessionGithub } from "./sync-session"
 import type { V4TransportMetricsSnapshot } from "./transport-metrics"
 
+export interface V4StorageDamage {
+  /** Paths as in storage. */
+  damagedFiles: string[]
+  /** The file list or other data that every device needs cannot be read. */
+  metadataDamaged: boolean
+}
+
 /**
  * What the runtime needs from a remote. GitHubClient satisfies it as is; object storage implements
  * the same commit, tree and ref contract so planning, conflicts and recovery stay in one place.
@@ -22,4 +29,12 @@ export interface V4RemoteClient extends V4SessionGithub, V4HistoryGithub {
   ownsCommit?(sha: string): Promise<boolean>
   /** Checks what is stored before a Force Push builds on it; afterwards `isContentLost` can answer. */
   prepareForcePush?(): Promise<void>
+  /** That check could not read the file list, so storage is described anew. */
+  readonly isRebuilding?: boolean
+  /** Whether enough is uploaded that it should be published before more follows. */
+  readonly publishDue?: boolean
+  /** Stored files that some device could not read. Costs no request. */
+  knownDamage?(): V4StorageDamage
+  /** Downloads and checks everything that is stored. */
+  verifyAll?(options: { signal?: AbortSignal; onProgress?: (checkedBytes: number, totalBytes: number) => void }): Promise<V4StorageDamage & { files: number }>
 }

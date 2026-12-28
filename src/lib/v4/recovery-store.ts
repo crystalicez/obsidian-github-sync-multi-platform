@@ -257,7 +257,10 @@ export function createV4RecoveryStore(options: {
   }
 }
 
-/** Ends a run whose storage, and with it the key of its receipt, is gone. Only valid while no local file was changed. */
+/**
+ * Ends a run whose storage, and with it the key of its receipt, is gone. Nothing says any more which files the
+ * run had already changed, so originals must be restored and the sync base discarded before.
+ */
 export async function endUndecryptableV4Recovery(adapter: V4LocalIndexAdapter, root: string, header: V4RecoveryHeader): Promise<void> {
   const { integrity: _integrity, payloadCiphertext: _payload, ...kept } = header
   const ended = { ...kept, phase: "index-committed" as const, generation: header.generation + 1 }

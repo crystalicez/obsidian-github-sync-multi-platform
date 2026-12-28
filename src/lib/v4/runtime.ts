@@ -26,6 +26,8 @@ import { expectedV4PathLayout, V4_FORMAT_VERSION, V4_CONFIG_PATH, V4_HEAD_PATH, 
 import { V4HistoryNotInitializedError, V4HistoryService } from "./history-service"
 import type { V4SessionVault } from "./local-io"
 import { createV4ContentSource, createV4WholeBufferContentSource, DEFAULT_V4_WHOLE_BUFFER_CEILING_BYTES, type V4ContentSource } from "./content-source"
+import { describeV4KeptOriginals, restoreV4Originals, type V4KeptOriginals, type V4OriginalsAdapter } from "./replaced-storage"
+import { describeDamage, describeForcePush, describeVerification, namesOfStoredFiles } from "./storage-report"
 import { createV4PlatformIo, V4ManualRecoveryRequiredError, type V4BinaryAdapterLike, type V4PlatformIo } from "./platform-io"
 import { isV4UncVaultPath, V4_NETWORK_VAULT_WARNING } from "./network-storage"
 import { createV4DesktopInitiatorLocalReader } from "./reencryption-desktop-initiator-reader"
@@ -256,12 +258,15 @@ export class V4PluginRuntime {
   private readonly desktopVaultRoot: string | undefined
   private networkStorageNoticeShown = false
   private readonly stagingStore: V4StagingStore
+  private readonly stageRoot: string
   private readonly recentlyStagedPaths = new Set<string>()
   /**
    * Queued events do not cover edits made while Obsidian was closed or files that an unfinished run
    * already wrote, so everything is compared until a run in this session has completed.
    */
   private fullScanNeeded = true
+  /** The damage in storage that the user was last told about. */
+  private reportedDamage: string | undefined
   private readonly keyringCache = new V4KeyringCache()
   private credentialGeneration = 0
   private debounceRunActive = false
@@ -280,7 +285,8 @@ export class V4PluginRuntime {
     this.platformIo = executionIo.io
     this.desktopVaultRoot = executionIo.desktopRootPath
     this.uncVault = isV4UncVaultPath(executionIo.desktopRootPath)
-    this.stagingStore = createRuntimeStagingStore(this.platformIo, executionIo.stageRoot)
+    this.stageRoot = executionIo.stageRoot
+    this.stagingStore = createRuntimeStagingStore(this.platformIo, this.stageRoot)
     this.coordinator = new V4SyncCoordinator({
       execute: (request, changes, signal) => this.execute(request, changes, signal),
       notice: message => new Notice(message),
@@ -2941,7 +2947,6 @@ export class V4PluginRuntime {
           if (index.remoteCommitSha && github.ownsCommit && !await github.ownsCommit(index.remoteCommitSha)) {
             index = this.emptyIndex(config, settings.vault)
           }
-          const previousShardStates = opened.stored && opened.index === index ? {} : v4LocalIndexShardStates(index)
           const recoveryNamespace = (await sha256Hex(utf8ToBytes(config.repoId))).slice(0, 32)
           const recoveryRoot = `${V4_RECOVERY_ROOT}/${recoveryNamespace}`
           let recoveryPayloadKey: Uint8Array | undefined
@@ -2959,11 +2964,16 @@ export class V4PluginRuntime {
           let pendingRecovery
           try {
             pendingRecovery = await recoveryStore.load().catch(async (error: unknown) => {
-              // The storage of the interrupted run was emptied or replaced. It had not changed any local file yet.
+              // The receipt names a commit, so it is certain when its storage was emptied, replaced or described anew.
               const header = error instanceof V4RecoveryRequiredError ? error.undecryptable : undefined
-              if (!header?.candidateCommitSha || !["publish-intent", "remote-verified"].includes(header.phase)
-                || !github.ownsCommit || await github.ownsCommit(header.candidateCommitSha)) throw error
+              const commit = header?.candidateCommitSha ?? header?.verifiedRemoteHead ?? header?.expectedRemoteHead
+              if (!header || !commit || !github.ownsCommit || await github.ownsCommit(commit)) throw error
+              const kept = await this.restoreOriginals(opened.index)
+              // Without a base, no half-applied change is taken for one that the user made.
+              index = this.emptyIndex(config, settings.vault)
+              await saveV4LocalIndex(this.adapter, indexRoot, index)
               await endUndecryptableV4Recovery(this.adapter, recoveryRoot, header)
+              new Notice(`Sync: ${describeV4KeptOriginals(kept, this.stageRoot)}`, 0)
               return recoveryStore.load()
             })
           } catch (error) {
@@ -2987,6 +2997,7 @@ export class V4PluginRuntime {
               throw error
             }
           }
+          const previousShardStates = opened.stored && opened.index === index ? {} : v4LocalIndexShardStates(index)
           let reconciledRecovery = pendingRecovery
           if (pendingRecovery && pendingRecovery.header.phase !== "index-committed") {
             const recoveryHead = indexRoot !== V4_INDEX_ROOT
@@ -3017,7 +3028,9 @@ export class V4PluginRuntime {
           const sessionGithub = configSelection.source === "speculative-empty"
             ? guardV4SpeculativeConfigGithub(github, config.repoId)
             : github
+          let leftOut: string[] = []
           const result = await new V4SyncSession({
+            onFilesLeftOut: paths => { leftOut = paths },
             github: sessionGithub,
             vault: this.sessionVault(includePath),
             index,
@@ -3094,6 +3107,7 @@ export class V4PluginRuntime {
             new Notice("GitHub Sync: No changes")
           }
           if (this.credentialGeneration === runCredentialGeneration) this.fullScanNeeded = false
+          this.reportStorage(github, index, request.operation, leftOut)
           this.progressStore.finish(result.changedFiles === 0 && !initializedEmptyBranch ? "no-change" : "success", { lastSyncTime: Date.now() })
           syncConsoleLog(settings, "info", "V4 sync completed", {
             operation: request.operation,
@@ -3191,6 +3205,39 @@ export class V4PluginRuntime {
         if (this.coordinator.pendingCount > 0 && this.progressStore.snapshot.lifecycle !== "failed") this.beginWaitingRun()
       }
     }
+  }
+
+  /** On mobile files are written in place, so there are no originals to restore. */
+  private async restoreOriginals(index: V4LocalIndex): Promise<V4KeptOriginals> {
+    if (!this.platformIo.capabilities.recoveryStagedCommit) return { restored: [], copies: [], hasStages: false }
+    const kept = await restoreV4Originals({
+      adapter: this.plugin.app.vault.adapter as V4OriginalsAdapter, io: this.platformIo, stageRoot: this.stageRoot, index,
+    })
+    // Obsidian may not list them yet.
+    for (const path of [...kept.restored, ...kept.copies]) this.recentlyStagedPaths.add(path)
+    return kept
+  }
+
+  private reportStorage(github: V4RemoteClient, index: V4LocalIndex, operation: V4SyncRequest["operation"], leftOut: readonly string[]): void {
+    if (operation === "forcePush" && github.prepareForcePush) new Notice(`Sync: ${describeForcePush(leftOut, github.isRebuilding === true)}`, 15_000)
+    const known = github.knownDamage?.()
+    const damage = known && (known.metadataDamaged || known.damagedFiles.length > 0) ? known.damagedFiles : undefined
+    const key = damage?.join()
+    if (damage && key !== this.reportedDamage) new Notice(`Sync: ${describeDamage(namesOfStoredFiles(index, damage))}`, 0)
+    this.reportedDamage = key
+  }
+
+  /**
+   * Downloads and checks everything in object storage, for the user to start. Damage is remembered in storage, so
+   * that the next Force Push on any device replaces it. Throws V4CancelledError after an abort.
+   */
+  async checkStorage(options: { signal?: AbortSignal; onProgress?: (checkedBytes: number, totalBytes: number) => void } = {}): Promise<{ ok: boolean; message: string }> {
+    this.assertNotDisposed()
+    const github = this.plugin.githubClient
+    if (!github?.verifyAll) throw new Error("This check is available only for object storage.")
+    const { files, damagedFiles, metadataDamaged } = await github.verifyAll(options)
+    const damaged = namesOfStoredFiles(await loadV4LocalIndex(this.adapter, V4_INDEX_ROOT), damagedFiles)
+    return { ok: damagedFiles.length === 0 && !metadataDamaged, message: describeVerification(files, damaged, metadataDamaged) }
   }
 
   private askUserToReviewPublishedMerge(error: V4PublishedLocalApplyError, safeMessage: string): void {

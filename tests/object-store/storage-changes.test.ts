@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { readFile } from "node:fs/promises"
 import path from "node:path"
+import { Notice } from "obsidian"
+import { V4CancelledError } from "../../src/lib/v4/cancellation"
 import { decryptV4Payload } from "../../src/lib/v4/crypto"
 import { openRepositoryKeys } from "../../src/lib/object-store/envelope"
 import { ObjectStoreRemote } from "../../src/lib/object-store/object-store-remote"
@@ -187,6 +189,19 @@ test("a lost key file is replaced; other devices then combine instead of deletin
   }, () => time)
 })
 
+/** Like closing Obsidian while the second received file is written. */
+function interruptAfterOneFile(device: Device): void {
+  const create = device.vault.createBinary.bind(device.vault)
+  let files = 0
+  device.vault.createBinary = async (path, value) => {
+    if (++files === 2) {
+      device.vault.createBinary = create
+      throw new Error("closed")
+    }
+    return create(path, value)
+  }
+}
+
 type Damage = "deleted" | "truncated" | "overwritten"
 const DAMAGE: Record<Damage, (bytes: Buffer) => Buffer | undefined> = {
   deleted: () => undefined,
@@ -222,6 +237,8 @@ for (const kind of ["deleted", "truncated", "overwritten"] as const) {
       const item = index % 2 ? device(`copy ${index}`) : a
       if (index % 2) for (const [path, bytes] of a.vault.bytes) item.vault.set(path, bytes)
       else if (index % 4) item.restart()
+      // Altered content shows only when it is read; the device that notices tells the others through storage.
+      if (kind === "overwritten") await device(`witness ${index}`).sync()
       const status = await item.sync("forcePush")
       assert.equal(status, "completed", `${key}: ${item.error}`)
       const reader = device(`reader ${index}`)
@@ -262,7 +279,9 @@ test("force push sends only what is really lost", () => withServer(async (server
     await run()
     return a.connection.metrics.bytesSent - before
   }
+  const received = a.connection.metrics.bytesReceived
   assert.ok(await sentBy(() => a.mustSync("forcePush")) < 100_000)
+  assert.ok(a.connection.metrics.bytesReceived - received < 100_000) // 12 MiB are stored.
   const largest = [...server.objects].sort((x, y) => y[1].bytes.length - x[1].bytes.length)[0]!
   server.objects.delete(largest[0])
   const sent = await sentBy(() => a.mustSync("forcePush"))
@@ -303,6 +322,184 @@ test("normal sync says that storage is damaged and changes nothing", () => withS
   assert.match(b.error, /missing or damaged.*Files on this device are safe.*Force Push/u)
   assert.deepEqual(b.text, { "b.md": "b" })
 }))
+
+test("the full check finds altered content, names the files, and the next force push repairs it", () => withServer(async (server, device) => {
+  const a = device("a")
+  a.write("note.md", "n")
+  await a.mustSync()
+  const before = new Set(server.objects.keys())
+  a.vault.set("film.bin", noise(10 * MIB, 41))
+  a.runtime.enqueueModify("film.bin", a.vault.mtime)
+  await a.mustSync()
+  const progress: number[][] = []
+  assert.deepEqual(await a.runtime.checkStorage({ onProgress: (done, total) => { progress.push([done, total]) } }),
+    { ok: true, message: "All stored content was read and is intact: 2 files." })
+  assert.ok(progress.length > 1 && progress.every(([done, total], index) => done! <= total! && done! > (progress[index - 1]?.[0] ?? 0)))
+  assert.equal(progress.at(-1)![0], progress.at(-1)![1])
+
+  const packs = [...server.objects].filter(([key]) => !before.has(key)).sort((x, y) => y[1].bytes.length - x[1].bytes.length)
+  damage(server, packs[0]![0], "overwritten")
+  Notice.messages.length = 0
+  await a.mustSync("forcePush")
+  assert.match(Notice.messages.join("\n"), /checked for missing and shortened data\. Only the full storage check also finds altered data/u)
+
+  const controller = new AbortController()
+  await assert.rejects(a.runtime.checkStorage({ signal: controller.signal, onProgress: () => controller.abort() }), V4CancelledError)
+  const found = await a.runtime.checkStorage()
+  assert.equal(found.ok, false)
+  assert.match(found.message, /1 file \(film\.bin\).*Use Force Push/u)
+  a.restart() // Only storage remembers it now.
+  await a.mustSync("forcePush")
+  assert.equal((await a.runtime.checkStorage()).ok, true)
+  assert.deepEqual(keysIn(server, "reports"), [])
+  const b = device("b")
+  await b.mustSync()
+  assert.ok(Buffer.from(a.vault.bytes.get("film.bin")!).equals(b.vault.bytes.get("film.bin")!))
+}))
+
+test("known damage is told once, and force push names the files that it has to leave out", () => withServer(async (server, device) => {
+  const a = device("a")
+  const b = device("b")
+  a.write("note.md", "n")
+  await a.mustSync()
+  await b.mustSync()
+  for (let index = 0; index < 5; index++) {
+    b.vault.set(`film ${index}.bin`, noise(100_000, 50 + index))
+    b.runtime.enqueueModify(`film ${index}.bin`, b.vault.mtime)
+  }
+  const before = new Set(server.objects.keys())
+  await b.mustSync()
+  const pack = [...server.objects].filter(([key]) => !before.has(key)).sort((x, y) => y[1].bytes.length - x[1].bytes.length)[0]![0]
+  // The files come first; the file list after them stays intact.
+  const stored = server.objects.get(pack)!
+  server.objects.set(pack, { ...stored, bytes: Buffer.concat([noise(500_000, 60), stored.bytes.subarray(500_000)]) })
+  assert.equal(await device("c").sync(), "failed")
+
+  const damageNotices = (): string[] => Notice.messages.filter(message => message.includes("missing or damaged, so new devices"))
+  Notice.messages.length = 0
+  b.restart()
+  for (const value of ["n3", "n4"]) {
+    b.write("note.md", value)
+    await b.mustSync()
+  }
+  assert.equal(damageNotices().length, 1)
+  assert.match(damageNotices()[0]!, /up to 5 files \(film 0\.bin, film 1\.bin, film 2\.bin and 2 more\)/u)
+
+  await a.mustSync("forcePush")
+  assert.match(Notice.messages.join("\n"), /5 files left out.*: film 0\.bin, film 1\.bin, film 2\.bin and 2 more\./u)
+  await b.mustSync()
+  const d = device("d")
+  await d.mustSync()
+  assert.deepEqual([...d.vault.bytes.keys()].filter(name => name.startsWith("film")).sort(), [0, 1, 2, 3, 4].map(index => `film ${index}.bin`))
+  assert.deepEqual(d.vault.bytes, b.vault.bytes);
+}))
+
+for (const event of ["emptied", "recreated by another device"] as const) for (const pushes of [false, true]) for (const operation of ["manualSync", "forcePush", "forcePull"] as const) {
+  test(`${operation} works after ${pushes ? "sending and " : ""}receiving was interrupted and storage was ${event}`, () => withServer(async (server, device) => {
+    const a = device("a")
+    const b = device("b")
+    a.write("own.md", "a")
+    await a.mustSync()
+    await b.mustSync()
+    b.write("own.md", "a, changed by b")
+    for (let index = 0; index < 3; index++) b.write(`n${index}.md`, `b${index}`)
+    await b.mustSync()
+    if (pushes) a.write("mine.md", "m")
+    interruptAfterOneFile(a)
+    assert.equal(await a.sync(), "failed")
+    a.restart()
+    const ours = { ...a.text }
+    server.objects.clear()
+    if (event !== "emptied") {
+      b.write("b2.md", "x")
+      await b.mustSync()
+    }
+    // There is nothing to pull from empty storage, but this must not block anything either.
+    const status = await a.sync(operation)
+    if (operation === "forcePull" && event === "emptied") assert.match(a.error, /Force Push is required/u)
+    else assert.equal(status, "completed", a.error)
+    if (operation !== "forcePull") for (const value of Object.values(ours)) assert.ok(Object.values(a.text).includes(value), `${value} in ${JSON.stringify(a.text)}`)
+    for (const item of [a, b, a, device("c")]) await item.mustSync()
+    assert.deepEqual(b.text, a.text)
+  }))
+}
+
+test("force push works when the metadata was lost after an interrupted sync", () => withServer(async (server, device) => {
+  const a = device("a")
+  const b = device("b")
+  a.write("own.md", "a")
+  await a.mustSync()
+  await b.mustSync()
+  for (let index = 0; index < 3; index++) b.write(`n${index}.md`, `b${index}`)
+  await b.mustSync()
+  interruptAfterOneFile(a)
+  assert.equal(await a.sync(), "failed")
+  a.restart()
+  for (const key of keysIn(server, "objects")) server.objects.delete(key)
+  Notice.messages.length = 0
+  await a.mustSync("forcePush")
+  assert.match(Notice.messages.join("\n"), /storage now holds exactly the files of this device/u)
+  await b.mustSync()
+  await a.mustSync()
+  assert.deepEqual(a.text, { "own.md": "a", "n0.md": "b0", "n1.md": "b1", "n2.md": "b2" })
+  assert.deepEqual(b.text, a.text)
+}))
+
+test("a wrong passphrase or an unreachable server never ends an unfinished sync", () => withServer(async (server, device) => {
+  const a = device("a")
+  const b = device("b")
+  a.write("own.md", "a")
+  await a.mustSync()
+  await b.mustSync()
+  for (let index = 0; index < 3; index++) b.write(`n${index}.md`, `b${index}`)
+  await b.mustSync()
+  interruptAfterOneFile(a)
+  assert.equal(await a.sync(), "failed")
+  const receipts = JSON.stringify([...a.vault.data].filter(([path]) => path.includes("recovery")))
+  a.restart("wrong")
+  assert.equal(await a.sync(), "failed")
+  a.restart()
+  for (const fault of ["webpage", "no-bucket", "full", "error"] as const) {
+    server.options.fault = () => fault
+    assert.equal(await a.sync(), "failed")
+  }
+  delete server.options.fault
+  assert.equal(JSON.stringify([...a.vault.data].filter(([path]) => path.includes("recovery"))), receipts)
+  await a.mustSync()
+  assert.deepEqual(a.text, b.text)
+}))
+
+test("storage replaced at any moment of the upload is noticed before publishing", async () => {
+  for (const event of ["emptied", "recreated"] as const) for (let at = 1, reached = true; reached; at++) await withServer(async (server, device) => {
+    let writes = -1
+    const b = device("b")
+    const a = device("a", {
+      transport: async request => {
+        if (writes >= 0 && request.method === "PUT" && request.url.includes("/objects/") && ++writes === at) {
+          writes = -1
+          server.objects.clear()
+          if (event === "recreated") await b.mustSync()
+        }
+        return fetchTransport(request)
+      },
+    })
+    a.write("1.md", "1")
+    await a.mustSync()
+    await b.mustSync()
+    a.write("1.md", "1a")
+    a.write("2.md", "2")
+    writes = 0
+    const status = await a.sync()
+    reached = writes < 0
+    writes = -1
+    if (status !== "completed") await a.mustSync()
+    for (const item of [b, a, b]) await item.mustSync()
+    const c = device("c")
+    await c.mustSync()
+    assert.deepEqual([b.text, c.text], [a.text, a.text])
+    assert.ok(Object.values(a.text).includes("1a") && Object.values(a.text).includes("2"))
+  })
+})
 
 test("a cleanup preview is not applied to storage that was replaced meanwhile", async () => {
   let time = Date.UTC(2026, 0, 1)

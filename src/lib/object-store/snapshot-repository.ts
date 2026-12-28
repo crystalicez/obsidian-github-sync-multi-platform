@@ -1,6 +1,7 @@
 import { randomBytes, sha256Hex, toHex, utf8ToBytes } from "../bytes"
 import { boundedMap } from "../v4/bounded-map"
 import { createV4WholeBufferContentSource, type V4ContentSource } from "../v4/content-source"
+import { v4CancellationError } from "../v4/cancellation"
 import { decryptV4Payload, encryptV4Payload, V4_ENCRYPTED_PAYLOAD_OVERHEAD_BYTES, type V4PayloadContext } from "../v4/crypto"
 import { normalizeV4VaultPath } from "../v4/paths"
 import { createV4IncrementalSha256 } from "../v4/incremental-hash"
@@ -38,8 +39,6 @@ export const CLEANUP_GRACE_MS = 24 * HOUR
 const MAX_PREPARED_AGE_MS = 6 * HOUR
 /** After this long the next generation may have been published and cleaned up, so the heads must be listed. */
 const MAX_UNCONFIRMED_MS = 6 * HOUR
-/** A longer upload checks before publishing that storage still holds the same repository. */
-const MAX_UNCHECKED_PUBLISH_MS = 30_000
 const MAX_HEAD_BYTES = 64 * 1024
 /** Stands for commits whose ID was lost with their head. */
 const UNKNOWN_COMMIT = "0".repeat(32)
@@ -180,6 +179,11 @@ export class SnapshotDamagedError extends Error {
 
 const newId = (): string => toHex(randomBytes(16))
 export const OBJECT_FOLDER = "objects"
+/**
+ * An empty entry here names an object that some device could not read. Only reading reveals content that was
+ * altered but kept its size, and the device that notices is often not the one that can replace it.
+ */
+const REPORT_FOLDER = "reports"
 const objectKey = (id: string): string => `${OBJECT_FOLDER}/${id}`
 
 function isNonNegativeInteger(value: unknown): value is number {
@@ -196,6 +200,9 @@ function assertRecord(record: SnapshotRecord): void {
     && record.chunks.reduce((sum, chunk) => sum + chunk.length - V4_ENCRYPTED_PAYLOAD_OVERHEAD_BYTES, 0) === record.size
   if (!valid) throw new SnapshotDamagedError()
 }
+
+const needing = (files: ReadonlyMap<string, SnapshotRecord>, locations: ReadonlySet<string>): SnapshotRecord[] =>
+  [...files.values()].filter(record => record.chunks.some(chunk => locations.has(locationOf(chunk))))
 
 /**
  * Snapshot store in which no object is ever overwritten.
@@ -222,9 +229,10 @@ export class SnapshotRepository {
   private skippedCommits: readonly string[] = []
   /** Stored files that may be used again although no snapshot is loaded. */
   private reusable: ReadonlyMap<string, SnapshotRecord> | undefined
-  /** Locations found to be lost, and found to be good, by `inspect`. */
+  /** Locations that `inspect` found to be lost. */
   private lost: ReadonlySet<string> = new Set()
-  private readonly sound = new Set<string>()
+  /** Objects that are missing, or that this or another device could not read. New content never refers to them. */
+  private readonly suspects = new Set<string>()
   private readonly concurrency: number
   private readonly now: () => number
 
@@ -274,7 +282,11 @@ export class SnapshotRepository {
     // Build aside so a failed read never leaves a half-applied snapshot.
     const files = incremental ? new Map(this.files) : new Map<string, SnapshotRecord>()
     for (const segment of segments) applySegment(files, segment)
-    if (known && next.repaired !== known.repaired) this.uploaded.clear()
+    if (!known) await this.loadReports()
+    else if (next.repaired !== known.repaired) {
+      this.uploaded.clear()
+      this.suspects.clear()
+    }
     this.files = files
     this.head = next
     this.headTag = entryTag(newest.head!)
@@ -283,11 +295,12 @@ export class SnapshotRepository {
   }
 
   /**
-   * For Force Push: reads the newest snapshot again and checks everything it needs, so that content that is
-   * missing or damaged is uploaded again instead of being referred to. Reads every pack once. When the
-   * index itself cannot be read, the repository then looks empty and the next commit does not build on it.
+   * For Force Push: reads the newest snapshot again and looks for content that is missing, so that it is uploaded
+   * again instead of being referred to. The sizes of all objects show what was removed or shortened. Read are
+   * only the files that `mustRead` names and what could not be read before. When the index itself cannot be
+   * read, the repository then looks empty and the next commit does not build on it.
    */
-  async inspect(): Promise<void> {
+  async inspect(mustRead: (path: string) => boolean): Promise<void> {
     this.reset()
     const { config, head } = await newestEntries(this.store)
     await this.assertSameRepository(config)
@@ -297,31 +310,84 @@ export class SnapshotRepository {
       if (!(error instanceof SnapshotDamagedError)) throw error
       const generation = parseNumberedKey(HEAD_FOLDER, head!.key)
       this.startOver(generation, (await this.loadHead(generation).catch(() => null))?.recent ?? [])
+      await this.loadReports()
     }
-    const sizes = new Map((await this.store.list(`${OBJECT_FOLDER}/`)).map(entry => [entry.key.slice(OBJECT_FOLDER.length + 1), entry.size]))
-    const stored = (chunk: ChunkRef): boolean => (sizes.get(chunk.object) ?? 0) >= chunk.offset + chunk.length
-    const wanted = new Map<string, ChunkRef>()
     // Also what an interrupted run uploaded, because the next commit may refer to it.
-    for (const { ref, at } of this.uploaded.values()) if (this.within(at, MAX_PREPARED_AGE_MS)) wanted.set(locationOf(ref), ref)
-    for (const record of this.files.values()) for (const chunk of record.chunks) wanted.set(locationOf(chunk), chunk)
-    const lost = new Set([...wanted].filter(([, chunk]) => !stored(chunk)).map(([location]) => location))
-    const unchecked = [...wanted].filter(([location]) => !lost.has(location) && !this.sound.has(location)).map(([, chunk]) => chunk)
+    const uploaded = [...this.uploaded.values()].filter(({ at }) => this.within(at, MAX_PREPARED_AGE_MS)).map(({ ref }) => ref)
+    const read = new Set([...this.files.values()].filter(record => mustRead(record.path)).flatMap(record => record.chunks.map(locationOf)))
+    this.lost = await this.findLost(uploaded, chunk => read.has(locationOf(chunk)) || this.suspects.has(chunk.object))
+    for (const [hash, { ref }] of this.uploaded) if (this.lost.has(locationOf(ref))) this.uploaded.delete(hash)
+  }
+
+  /** Reads everything that the current snapshot needs. Returns the files that are missing or damaged. */
+  async verifyAll(onProgress?: (checkedBytes: number, totalBytes: number) => void, signal?: AbortSignal): Promise<SnapshotRecord[]> {
+    const { files } = this // A sync may continue with a newer snapshot meanwhile.
+    return needing(files, await this.findLost([], () => true, onProgress, signal))
+  }
+
+  private async findLost(
+    extra: readonly ChunkRef[], mustRead: (chunk: ChunkRef) => boolean, onProgress?: (checkedBytes: number, totalBytes: number) => void, signal?: AbortSignal,
+  ): Promise<ReadonlySet<string>> {
+    const wanted = new Map<string, ChunkRef>()
+    for (const chunk of [...extra, ...[...this.files.values()].flatMap(record => record.chunks)]) wanted.set(locationOf(chunk), chunk)
+    const sizes = new Map((await this.store.list(`${OBJECT_FOLDER}/`)).map(entry => [entry.key.slice(OBJECT_FOLDER.length + 1), entry.size]))
+    const lost = new Set<string>()
+    const unread: ChunkRef[] = []
+    for (const [location, chunk] of wanted) {
+      if ((sizes.get(chunk.object) ?? 0) < chunk.offset + chunk.length) {
+        lost.add(location)
+        this.suspects.add(chunk.object)
+      } else if (mustRead(chunk)) unread.push(chunk)
+    }
+    const totalBytes = unread.reduce((sum, chunk) => sum + chunk.length, 0)
+    let checkedBytes = 0
     const unlessDamaged = (chunks: readonly ChunkRef[]) => (error: unknown): undefined => {
       if (!(error instanceof SnapshotDamagedError)) throw error
       for (const chunk of chunks) lost.add(locationOf(chunk))
     }
-    await boundedMap(groupRanges(unchecked), this.concurrency, async group => {
+    await boundedMap(groupRanges(unread), this.concurrency, async group => {
+      if (signal?.aborted) throw v4CancellationError(signal)
       const sealed = await this.readGroup(group).catch(unlessDamaged(group.chunks))
-      if (sealed) await boundedMap(group.chunks, CRYPTO_CONCURRENCY, async (chunk, index) => {
-        if (await this.openChunk(chunk, sealed[index]!).catch(unlessDamaged([chunk]))) this.sound.add(locationOf(chunk))
-      })
+      if (sealed) await boundedMap(group.chunks, CRYPTO_CONCURRENCY, (chunk, index) => this.openChunk(chunk, sealed[index]!).catch(unlessDamaged([chunk])))
+      onProgress?.(checkedBytes += group.chunks.reduce((sum, chunk) => sum + chunk.length, 0), totalBytes)
     })
-    this.lost = lost
-    for (const [hash, { ref }] of this.uploaded) if (lost.has(locationOf(ref))) this.uploaded.delete(hash)
+    if (signal?.aborted) throw v4CancellationError(signal)
+    return lost
   }
 
   /** Files of the newest snapshot that `inspect` found missing or damaged. */
-  get lostFiles(): SnapshotRecord[] { return [...this.files.values()].filter(record => record.chunks.some(chunk => this.lost.has(locationOf(chunk)))) }
+  get lostFiles(): SnapshotRecord[] { return needing(this.files, this.lost) }
+
+  /** Files of the newest snapshot that need an object which some device could not read. */
+  get suspectFiles(): SnapshotRecord[] { return [...this.files.values()].filter(record => record.chunks.some(chunk => this.suspects.has(chunk.object))) }
+
+  get hasSuspects(): boolean { return this.suspects.size > 0 }
+
+  /** For what a listing made for another purpose shows. */
+  noteMissing(objects: readonly string[]): void { for (const id of objects) this.suspects.add(id) }
+
+  private async loadReports(): Promise<void> {
+    for (const { key } of await this.store.list(`${REPORT_FOLDER}/`)) {
+      const id = key.slice(REPORT_FOLDER.length + 1)
+      if (ID.test(id)) this.suspects.add(id)
+    }
+  }
+
+  /** The current read fails in any case, so failing to report changes nothing. */
+  private async damagedIn(object: string): Promise<SnapshotDamagedError> {
+    if (!this.suspects.has(object)) {
+      this.suspects.add(object)
+      await this.store.put(`${REPORT_FOLDER}/${object}`, new Uint8Array([1])).catch(() => undefined)
+    }
+    return new SnapshotDamagedError()
+  }
+
+  /** After a repair was published. A report that remains only causes another look. */
+  async clearReports(): Promise<void> {
+    const ids = [...this.suspects]
+    this.suspects.clear()
+    await boundedMap(ids, this.concurrency, id => this.store.delete(`${REPORT_FOLDER}/${id}`).catch(() => undefined))
+  }
 
   /** Makes the repository look empty, as after an unreadable index. Content that is still good is not uploaded again. */
   startOver(generation = this.generation, commits: readonly string[] = this.head?.recent ?? []): void {
@@ -335,7 +401,6 @@ export class SnapshotRepository {
   /** Ends what `inspect` began. Unless a commit followed, the next refresh reads the snapshot as it is. */
   endRepair(): void {
     if (!this.head) this.reset()
-    this.sound.clear()
   }
 
   private reset(): void {
@@ -410,10 +475,10 @@ export class SnapshotRepository {
       table: () => this.chunkTable(),
       find: hash => {
         const recent = this.uploaded.get(hash)
-        if (recent && this.within(recent.at, MAX_PREPARED_AGE_MS)) return recent.ref
+        if (recent && !this.suspects.has(recent.ref.object) && this.within(recent.at, MAX_PREPARED_AGE_MS)) return recent.ref
         this.uploaded.delete(hash)
         const ref = known?.get(hash)
-        return ref && !this.lost.has(locationOf(ref)) ? ref : undefined
+        return ref && !this.suspects.has(ref.object) ? ref : undefined
       },
       seal: (bytes, hash) => encryptV4Payload(this.keys.contentKey, bytes, this.chunkContext(hash)),
       now: this.now,
@@ -474,7 +539,7 @@ export class SnapshotRepository {
     const paths = [...puts.map(put => put.path), ...deletes]
     if (new Set(paths).size !== paths.length) throw new Error("A path may appear only once in a commit.")
     if (!COMMIT_ID.test(commit.commitId) || commit.message.length > MAX_MESSAGE_CHARS) throw new Error("Invalid snapshot commit.")
-    if (puts.some(put => put.chunks.some(chunk => this.lost.has(locationOf(chunk))))) throw new SnapshotDamagedError()
+    if (commit.repaired && puts.some(put => put.chunks.some(chunk => this.lost.has(locationOf(chunk))))) throw new SnapshotDamagedError()
     return {
       commitId: commit.commitId, segment: { version: FORMAT_VERSION, puts, deletes }, baseVersions: new Map(),
       uploads: started(writer.finish()), startedAt: Math.min(startedAt, writer.startedAt), parent: commit.parent, message: commit.message,
@@ -514,7 +579,8 @@ export class SnapshotRepository {
         const [id] = await Promise.all([delta ?? this.writeSegment(commit.segment), commit.uploads])
         segment = delta = id
       }
-      if (!this.within(this.confirmedAt, MAX_UNCHECKED_PUBLISH_MS) && await this.refresh()) continue
+      // Storage can have been emptied, replaced or repaired during the upload. This leaves no more than the time of one request.
+      if (await this.refreshToPublish(startsOver)) continue
       const generation = this.generation + 1
       const recent = [commit.commitId, ...(this.head?.recent ?? this.skippedCommits)]
       while (recent.length < generation && recent.length < MAX_RECENT_COMMITS) recent.push(UNKNOWN_COMMIT)
@@ -548,10 +614,17 @@ export class SnapshotRepository {
       }
       // Lost the race, or the response was lost. The authenticated head tells which. Repeating is safe:
       // a delayed first write and the retry target the same absent key, so only one can apply.
-      await this.refresh()
+      await this.refreshToPublish(startsOver)
       if (this.head?.recent.includes(commit.commitId)) return
     }
     throw new Error("Remote snapshot is changing too quickly; try again later.")
+  }
+
+  /** Another device may have published on top of the unreadable index that this commit replaces. */
+  private refreshToPublish(startsOver: boolean): Promise<boolean> {
+    return this.refresh().catch((error: unknown) => {
+      throw startsOver && error instanceof SnapshotDamagedError ? new SnapshotHeadChangedError() : error
+    })
   }
 
   /** Reads verified contents. Neighbouring chunks arrive in one request. */
@@ -659,13 +732,13 @@ export class SnapshotRepository {
   /** The still encrypted chunks of one range. */
   private async readGroup(group: RangeGroup): Promise<Uint8Array[]> {
     const result = await this.store.get(objectKey(group.object), { range: { offset: group.start, length: group.end - group.start } })
-    if (result.status !== "found") throw new SnapshotDamagedError()
+    if (result.status !== "found") throw await this.damagedIn(group.object)
     return group.chunks.map(chunk => result.bytes.subarray(chunk.offset - group.start, chunk.offset - group.start + chunk.length))
   }
 
   private async openChunk(chunk: ChunkRef, sealed: Uint8Array): Promise<Uint8Array> {
     const bytes = await decryptV4Payload(this.keys.contentKey, sealed, this.chunkContext(chunk.hash)).catch(() => undefined)
-    if (!bytes || await sha256Hex(bytes) !== chunk.hash) throw new SnapshotDamagedError()
+    if (!bytes || await sha256Hex(bytes) !== chunk.hash) throw await this.damagedIn(chunk.object)
     return bytes
   }
 

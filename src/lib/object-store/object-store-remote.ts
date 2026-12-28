@@ -5,7 +5,7 @@ import { boundedMap } from "../v4/bounded-map"
 import { throwIfV4Aborted } from "../v4/cancellation"
 import type { V4ContentSource } from "../v4/content-source"
 import { V4_ROOT } from "../v4/protocol-types"
-import type { V4RemoteClient } from "../v4/remote-client"
+import type { V4RemoteClient, V4StorageDamage } from "../v4/remote-client"
 import type { V4TransportMetrics, V4TransportMetricsSnapshot } from "../v4/transport-metrics"
 import { applyCleanup, planCleanup, type CleanupPlan } from "./retention"
 import { createRepositoryKeys, ObjectRepositoryMissingError, openRepositoryKeys, type RepositoryKeys } from "./envelope"
@@ -29,6 +29,7 @@ const FRESH_MS = 30_000
 const REPACK_MESSAGE = "obsidian-sync-storage:repack"
 /** One entry per file of the vault; everything else is metadata. */
 const DATA_FOLDER = `${V4_ROOT}/data/`
+const isMetadata = (path: string): boolean => !path.startsWith(DATA_FOLDER)
 /** Publishing after this much keeps each step far below the 6 hours that uploads stay usable, also on slow connections. */
 const PUBLISH_BYTES = 1024 ** 3
 const PUBLISH_AGE_MS = 60 * 60 * 1000
@@ -58,6 +59,11 @@ export interface StoredVault {
   lastSyncAt?: number
 }
 
+const damageOf = (records: readonly SnapshotRecord[]): V4StorageDamage => {
+  const paths = records.map(record => record.path)
+  return { damagedFiles: paths.filter(path => !isMetadata(path)), metadataDamaged: paths.some(isMetadata) }
+}
+
 export interface ObjectStoreRemoteOptions {
   passphrase: string
   metrics: V4TransportMetrics
@@ -79,6 +85,7 @@ const blobShaOf = (content: SnapshotContent): string => content.sha256.slice(0, 
 export class ObjectStoreRemote implements V4RemoteClient {
   readonly branchName = ""
   private connection: Promise<Connection | null> | undefined
+  private connectedRepository: SnapshotRepository | undefined
   private signal: AbortSignal | undefined
   private queue: Promise<unknown> = Promise.resolve()
   private writer: SnapshotWriter | undefined
@@ -92,6 +99,8 @@ export class ObjectStoreRemote implements V4RemoteClient {
   private checkedAt: number | undefined
   /** A Force Push is running and `prepareForcePush` has checked storage. */
   private repairing = false
+  /** That check could not read the file list or the metadata. */
+  private rebuilding = false
   /** What that check found missing or damaged, by path. */
   private lost: ReadonlyMap<string, SnapshotRecord> = new Map()
   private readonly planned = new WeakMap<CleanupPlan, Connection>()
@@ -108,6 +117,7 @@ export class ObjectStoreRemote implements V4RemoteClient {
     this.dropUploads()
     if (this.repairing) void this.exclusive(async () => (await this.connection)?.repository.endRepair()).catch(() => undefined)
     this.repairing = false
+    this.rebuilding = false
     this.lost = new Map()
   }
 
@@ -126,20 +136,21 @@ export class ObjectStoreRemote implements V4RemoteClient {
   }
 
   /**
-   * Force Push must also work when storage lost data that this device still has. Nothing known from earlier is
-   * taken for granted: content that is gone is uploaded again, and storage whose index or metadata cannot
-   * be read is presented as empty, so that everything is described again. Good content is not sent twice.
+   * Force Push must also work when storage lost data that this device still has. Content that is gone is
+   * uploaded again, and storage whose index or metadata cannot be read is presented as empty, so that everything
+   * is described again. Good content is not sent twice. Altered content is known only once something read it.
    */
   async prepareForcePush(): Promise<void> {
     this.repairing = true
     const startedAt = this.now()
     await this.followingStorage(async ({ repository }) => {
-      await repository.inspect()
+      await repository.inspect(isMetadata)
       this.lost = new Map(repository.lostFiles.map(record => [record.path, record]))
-      if ([...this.lost.keys()].some(path => !path.startsWith(DATA_FOLDER))) {
+      if ([...this.lost.keys()].some(isMetadata)) {
         repository.startOver()
         this.lost = new Map()
       }
+      this.rebuilding = !repository.commitId && repository.generation > 0
       this.checkedAt = startedAt
     })
   }
@@ -147,13 +158,31 @@ export class ObjectStoreRemote implements V4RemoteClient {
   /** During a Force Push: the stored content of this file is missing or damaged and must be uploaded again. */
   isContentLost(path: string): boolean { return this.lost.has(path) }
 
+  /** During a Force Push: storage is described anew, because its file list could not be read. */
+  get isRebuilding(): boolean { return this.rebuilding }
+
+  /** What needs an object that this or another device could not read. Costs no request. */
+  knownDamage(): V4StorageDamage { return damageOf(this.connectedRepository?.suspectFiles ?? []) }
+
+  /**
+   * Downloads and checks all stored content, which finds data that was altered as well. The next Force Push on
+   * any device replaces what this reports. Syncing may go on meanwhile.
+   */
+  async verifyAll(options: { signal?: AbortSignal; onProgress?: (checkedBytes: number, totalBytes: number) => void } = {}): Promise<V4StorageDamage & { files: number }> {
+    const connection = await this.current()
+    if (!connection?.repository.commitId) throw new Error("There is nothing in this storage yet.")
+    const { repository } = connection
+    const files = [...repository.records.keys()].filter(path => !isMetadata(path)).length
+    return { files, ...damageOf(await repository.verifyAll(options.onProgress, options.signal)) }
+  }
+
   /** What the storage folder holds, before this device joins it. Null when it holds no vault. */
   async describeVault(): Promise<StoredVault | null> {
     const connection = await this.current()
     if (!connection) return null
     const { records, newestHead } = connection.repository
     return {
-      files: [...records.keys()].filter(path => path.startsWith(DATA_FOLDER)).length,
+      files: [...records.keys()].filter(path => !isMetadata(path)).length,
       ...(newestHead?.createdAt === undefined ? {} : { lastSyncAt: newestHead.createdAt }),
     }
   }
@@ -192,6 +221,7 @@ export class ObjectStoreRemote implements V4RemoteClient {
       } catch (error) {
         if (!(error instanceof SnapshotStorageChangedError) || attempt === 2) throw error
         this.connection = undefined
+        this.connectedRepository = undefined
         this.checkedAt = undefined
         this.dropUploads()
         this.heads.clear()
@@ -231,7 +261,10 @@ export class ObjectStoreRemote implements V4RemoteClient {
       budget -= record.size
       return true
     })
-    await connection.repository.readFiles(wanted, (record, bytes) => this.cacheBytes(record.sha256, bytes), files)
+    await connection.repository.readFiles(wanted, (record, bytes) => this.cacheBytes(record.sha256, bytes), files).catch(error => {
+      // Whoever needs a damaged file reads it again and fails then.
+      if (!(error instanceof SnapshotDamagedError)) throw error
+    })
   }
 
   /** Stores one file, sending only the parts that storage does not have yet. */
@@ -419,15 +452,16 @@ export class ObjectStoreRemote implements V4RemoteClient {
     const written = new Set([...pending.deletes, ...pending.puts.map(put => put.path)])
     const contents = new Set(pending.puts.map(put => put.content.sha256))
     const deletes = [...pending.deletes, ...[...this.lost.keys()].filter(path => !written.has(path) && repository.records.has(path))]
-    const incomplete = [...this.lost].some(([path, record]) => path.startsWith(DATA_FOLDER) && repository.records.has(path) && !contents.has(record.sha256))
+    const incomplete = [...this.lost].some(([path, record]) => !isMetadata(path) && repository.records.has(path) && !contents.has(record.sha256))
     await this.exclusive(async () => {
       const previous = repository.commitId
       const files = repository.records
       const startedAt = this.now()
       this.checkedAt = undefined
-      await repository.publish(repository.prepareStored({ commitId: sha, ...pending, deletes, repaired: this.lost.size > 0, incomplete }, pending.writer, pending.startedAt))
+      await repository.publish(repository.prepareStored({ commitId: sha, ...pending, deletes, repaired: this.repairing && repository.hasSuspects, incomplete }, pending.writer, pending.startedAt))
       this.checkedAt = startedAt
       if (previous) this.remember(this.snapshots, previous, files, MAX_SNAPSHOTS)
+      if (this.repairing) await repository.clearReports()
     })
   }
 
@@ -469,6 +503,7 @@ export class ObjectStoreRemote implements V4RemoteClient {
   private connected(keys: RepositoryKeys): Connection {
     const { concurrency, now } = this.options
     const repository = new SnapshotRepository(this.store, keys, { ...(concurrency === undefined ? {} : { concurrency }), ...(now === undefined ? {} : { now }) })
+    this.connectedRepository = repository
     return { repository, keys, tag: keys.repoId.slice(0, 12) }
   }
 
@@ -524,10 +559,16 @@ export class ObjectStoreRemote implements V4RemoteClient {
       return cached
     }
     let result: Uint8Array | undefined
-    await connection.repository.readFiles(this.withNeighbors(files, record), (found, bytes) => {
+    const load = (paths: string[]): Promise<void> => connection.repository.readFiles(paths, (found, bytes) => {
       if (found.path === record.path) result = bytes
       if (found.size <= SMALL_BYTES) this.cacheBytes(found.sha256, bytes)
     }, files)
+    const paths = this.withNeighbors(files, record)
+    // A damaged neighbor says nothing about the wanted file.
+    await load(paths).catch(error => {
+      if (!(error instanceof SnapshotDamagedError) || paths.length === 1) throw error
+      return result ? undefined : load([record.path])
+    })
     if (!result) throw new Error("Object store content is not available.")
     return result
   }
