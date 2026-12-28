@@ -11,7 +11,7 @@ import { applyCleanup, planCleanup } from "../../src/lib/object-store/retention"
 import { SnapshotRepository } from "../../src/lib/object-store/snapshot-repository"
 import { V4TransportMetrics } from "../../src/lib/v4/transport-metrics"
 import { fetchTransport, type FakeS3 } from "./fake-s3"
-import { enc, withServer, type Device } from "./runtime-device"
+import { enc, onPublish, withServer, type Device } from "./runtime-device"
 
 const HOUR = 60 * 60 * 1000
 const DAY = 24 * HOUR
@@ -364,6 +364,62 @@ test("the full check finds altered content, names the files, and the next force 
   const b = device("b")
   await b.mustSync()
   assert.ok(Buffer.from(a.vault.bytes.get("film.bin")!).equals(b.vault.bytes.get("film.bin")!))
+}))
+
+test("content that arrived in a failed or stopped sync is not sent again", () => withServer(async (server, device) => {
+  for (const event of ["answers are lost", "one upload fails while others run"] as const) {
+    let packs = 0
+    let isFailing = true
+    const a = device(event, {
+      transport: async request => {
+        if (!isFailing || request.method !== "PUT" || !request.url.includes("/objects/") || (request.body?.byteLength ?? 0) < MIB) return fetchTransport(request)
+        if (event === "answers are lost") {
+          await fetchTransport(request)
+          throw new Error("network")
+        }
+        if (++packs === 1 || request.url === failing) {
+          failing = request.url
+          throw new Error("network")
+        }
+        await new Promise(resolve => setTimeout(resolve, 500))
+        return fetchTransport(request)
+      },
+    })
+    let failing = ""
+    a.write("note.md", event)
+    await a.mustSync()
+    a.vault.set("film.bin", noise(20 * MIB, event.length))
+    a.runtime.enqueueModify("film.bin", a.vault.mtime)
+    assert.equal(await a.sync(), "failed")
+    isFailing = false
+    const before = a.connection.metrics.bytesSent
+    await a.mustSync()
+    const sent = a.connection.metrics.bytesSent - before
+    assert.ok(sent < 14 * MIB, `${event}: ${sent}`) // One full pack arrived. The rest is 12 to 13 MiB.
+    server.objects.clear()
+  }
+}))
+
+test("an interrupted force push leaves a report about missing content", () => withServer(async (server, device) => {
+  let isOffline = false
+  const a = device("a", { transport: onPublish(send => isOffline ? Promise.reject(new Error("network")) : send()) })
+  a.write("note.md", "n")
+  await a.mustSync()
+  const before = new Set(server.objects.keys())
+  a.vault.set("film.bin", noise(9 * MIB, 71))
+  a.runtime.enqueueModify("film.bin", a.vault.mtime)
+  await a.mustSync()
+  server.objects.delete([...server.objects].filter(([key]) => !before.has(key)).sort((x, y) => y[1].bytes.length - x[1].bytes.length)[0]![0])
+  isOffline = true
+  assert.equal(await a.sync("forcePush"), "failed")
+  isOffline = false
+  assert.equal(keysIn(server, "reports").length, 1)
+  a.restart()
+  Notice.messages.length = 0
+  await a.mustSync()
+  assert.match(Notice.messages.join("\n"), /missing or damaged, so new devices.*film\.bin/u)
+  await a.mustSync("forcePush")
+  assert.deepEqual(keysIn(server, "reports"), [])
 }))
 
 test("known damage is told once, and force push names the files that it has to leave out", () => withServer(async (server, device) => {

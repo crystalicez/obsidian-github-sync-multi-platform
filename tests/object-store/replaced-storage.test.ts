@@ -114,3 +114,30 @@ for (const [steps, operation, expected, said] of [
     assert.ok(Object.values(other.text).includes("first"))
   })))
 }
+
+test("a copy that was cut off by a power failure is made again", () => withDisk(disk => withServer(async (server, device) => {
+  const a = device("a")
+  const b = device("b")
+  const vault = disk(a)
+  a.write("note.md", "first")
+  await a.mustSync()
+  await b.mustSync()
+  b.write("note.md", "second, by b")
+  await b.mustSync()
+  assert.equal(await losingPowerAfter(2, () => a.sync()), "failed")
+  a.restart()
+  server.objects.clear()
+  const { copy } = vault.adapter
+  vault.adapter["copy"] = async (_from: string, to: string) => {
+    fs.writeFileSync(vault.at(to), "fi")
+    throw new Error("power lost")
+  }
+  assert.equal(await a.sync(), "failed")
+  Object.assign(vault.adapter, { copy })
+  a.restart()
+  Notice.messages.length = 0
+  await a.mustSync()
+  assert.deepEqual(Object.values(vault.text).sort(), ["fi", "first", "second, by b"])
+  const complete = Object.entries(vault.text).find(([, text]) => text === "first")![0]
+  assert.ok(Notice.messages.some(message => message.includes(complete)))
+})))

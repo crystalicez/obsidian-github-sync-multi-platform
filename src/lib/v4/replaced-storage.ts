@@ -59,8 +59,17 @@ export async function restoreV4Originals(input: {
     let target: string | undefined
     for (const name of names) if (!await io.statFile(name)) { target = name; break }
     const restored = target !== undefined
-    target ??= names[0]?.replace(/(\.[^./]*)?$/u, `.conflict-local-${id}$1`) ?? `Recovered file ${id}.${original.isText ? "md" : "bin"}`
-    if (!restored && await io.statFile(target)) continue // From an earlier attempt.
+    if (target === undefined) {
+      const name = names[0]?.replace(/(\.[^./]*)?$/u, `.conflict-local-${id}$1`) ?? `Recovered file ${id}.${original.isText ? "md" : "bin"}`
+      // An earlier attempt may have made the copy. If it is cut off, or was edited since, another one is made.
+      target = name
+      let existing = await read(target)
+      for (let number = 2; existing && existing.hash !== original.hash; number++) {
+        target = name.replace(/(\.[^./]*)$/u, `-${number}$1`)
+        existing = await read(target)
+      }
+      if (existing) continue
+    }
     const folder = target.split("/").slice(0, -1).join("/")
     if (folder && !await adapter.exists(folder)) await adapter.mkdir(folder)
     await adapter.copy(backup, target)

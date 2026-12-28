@@ -65,10 +65,9 @@ const TIMEOUT_MS = 60_000
  * is 200 kbit/s for everything that is transferred at once, which even a weak mobile connection reaches.
  */
 const MIN_BYTES_PER_SECOND = 24 * 1024
-/** A first attempt may be this many times slower than the last transfer. The second one gets the full time. */
-const MAX_SLOWDOWN = 8
-/** Smaller transfers mostly measure the delay and not the speed. */
-const MIN_MEASURED_BYTES = 256 * 1024
+/** Desktops open at most 6 connections to a server. One stays free for small requests, however slow the others are. */
+const MAX_LARGE_TRANSFERS = 5
+const SMALL_BYTES = 64 * 1024
 /** For answers of unknown size: an index of about 100,000 files. */
 const UNKNOWN_BYTES = 16 * 1024 * 1024
 const LIST_ENTRY_BYTES = 1024
@@ -118,6 +117,13 @@ function isWebPage(response: HttpResponse): boolean {
     || /^\s*<(?:!doctype html|html)\b/iu.test(new TextDecoder().decode(response.body.slice(0, 256))))
 }
 
+interface Transfer {
+  bytes: number
+  /** Without an answer until then the connection is taken for dead. */
+  endsAt: number
+  settled: Promise<void>
+}
+
 export class S3ObjectStore implements ObjectStore {
   readonly metrics: S3StoreMetrics = { requests: 0, writes: 0, retries: 0, bytesSent: 0, bytesReceived: 0 }
   private readonly endpoint: URL
@@ -127,9 +133,8 @@ export class S3ObjectStore implements ObjectStore {
   private readonly now: () => number
   private readonly timeoutMs: number
   private signal: AbortSignal | undefined
-  private bytesInFlight = 0
-  /** Of the last larger transfer, together with what was transferred at the same time. */
-  private bytesPerSecond = 0
+  /** Also those that nobody waits for any more: Obsidian cannot stop a request, so it still uses a connection. */
+  private readonly running = new Set<Transfer>()
   private answeredAt = 0
   private reachable: Promise<boolean> | undefined
 
@@ -171,7 +176,7 @@ export class S3ObjectStore implements ObjectStore {
     for (let attempt = 1; ; attempt++) {
       let response: HttpResponse
       try {
-        response = await this.send("PUT", this.objectUrl(key), { "if-none-match": "*" }, bytes, 0, true)
+        response = await this.send("PUT", this.objectUrl(key), { "if-none-match": "*" }, bytes)
       } catch {
         throw new ObjectStoreOutcomeUnknownError("create")
       }
@@ -244,7 +249,7 @@ export class S3ObjectStore implements ObjectStore {
     for (let attempt = 1; ; attempt++) {
       let response: HttpResponse | undefined
       try {
-        response = await this.send(method, url, headers, body, expectedBytes, timedOut)
+        response = await this.send(method, url, headers, body, expectedBytes)
       } catch (error) {
         if (attempt >= this.maxAttempts || error instanceof V4CancelledError || error instanceof ObjectStoreUnexpectedAnswerError) throw error
         // One more try uses a new connection, for example after the computer slept. More would only wait longer.
@@ -289,49 +294,56 @@ export class S3ObjectStore implements ObjectStore {
   }
 
   /** Waits as long as a slow connection may need, but only while storage can be reached at all. */
-  private async transfer(request: HttpRequest, bytes: number, patient: boolean): Promise<HttpResponse> {
-    this.bytesInFlight += bytes
+  private async transfer(request: HttpRequest, bytes: number): Promise<HttpResponse> {
+    if (bytes > SMALL_BYTES) for (let large = this.largeTransfers(); large.length >= MAX_LARGE_TRANSFERS; large = this.largeTransfers()) {
+      const limit = Math.min(this.timeoutMs, ...large.map(({ endsAt }) => endsAt - performance.now()))
+      const isFree = await this.until(Promise.race(large.map(({ settled }) => settled.then(() => true))), limit)
+      if (!isFree) await this.assertReachable()
+    }
     const startedAt = performance.now()
-    const elapsed = (): number => performance.now() - startedAt
     const task = this.transport(request)
-    task.catch(() => undefined) // It may still fail after nobody waits for it any more.
-    try {
-      for (let shared = 0; ;) {
-        shared = Math.max(shared, this.bytesInFlight)
-        const speed = Math.max(MIN_BYTES_PER_SECOND, patient ? 0 : this.bytesPerSecond / MAX_SLOWDOWN)
-        const left = this.timeoutMs + shared / speed * 1_000 - elapsed()
-        if (left <= 0) {
-          this.bytesPerSecond = 0
-          throw new ObjectStoreTimeoutError()
-        }
-        const response = await this.until(task, Math.min(left, this.timeoutMs))
-        if (response) {
-          this.answeredAt = performance.now()
-          if (bytes >= MIN_MEASURED_BYTES) this.bytesPerSecond = shared / Math.max(1, elapsed()) * 1_000
-          return response
-        }
-        if (left > 2 * this.timeoutMs && performance.now() - this.answeredAt >= this.timeoutMs
-          && !await this.until(Promise.race([task.then(() => true), this.isReachable()]))) throw new ObjectStoreTimeoutError(true)
+    const transfer: Transfer = { bytes, endsAt: 0, settled: task.then(() => undefined, () => undefined).finally(() => { this.running.delete(transfer) }) }
+    this.running.add(transfer)
+    for (;;) {
+      const shared = [...this.running].reduce((sum, item) => sum + item.bytes, 0)
+      transfer.endsAt = Math.max(transfer.endsAt, startedAt + this.timeoutMs + shared / MIN_BYTES_PER_SECOND * 1_000)
+      const left = transfer.endsAt - performance.now()
+      if (left <= 0) {
+        this.running.delete(transfer)
+        throw new ObjectStoreTimeoutError()
       }
-    } finally {
-      this.bytesInFlight -= bytes
+      const response = await this.until(task, Math.min(left, this.timeoutMs))
+      if (response) {
+        this.answeredAt = performance.now()
+        return response
+      }
+      if (left > 2 * this.timeoutMs) await this.assertReachable(transfer.settled)
     }
   }
 
-  /** Asks twice, because a small request also has to wait while a slow connection is busy. */
+  private largeTransfers(): Transfer[] {
+    for (const transfer of this.running) if (transfer.endsAt <= performance.now()) this.running.delete(transfer)
+    return [...this.running].filter(({ bytes }) => bytes > SMALL_BYTES)
+  }
+
+  private async assertReachable(unless?: Promise<void>): Promise<void> {
+    if (performance.now() - this.answeredAt < this.timeoutMs) return
+    const isReachable = await this.until(Promise.race([this.isReachable(), ...(unless ? [unless.then(() => true)] : [])]))
+    if (!isReachable) throw new ObjectStoreTimeoutError(true)
+  }
+
+  /** Asks twice, because a small request can take long while a slow connection is busy. */
   private isReachable(): Promise<boolean> {
     return this.reachable ??= (async () => {
+      const startedAt = performance.now()
       const url = this.bucketUrl("")
       url.search = `list-type=2&prefix=${encodeS3Component(this.root)}&max-keys=1`
-      for (let attempt = 1; attempt <= 2; attempt++) {
+      for (let attempt = 1; attempt <= 2 && this.answeredAt < startedAt; attempt++) {
         const headers = await this.sign("GET", url, {}, new Uint8Array())
         this.metrics.requests++
-        if (await this.until(this.transport({ url: url.toString(), method: "GET", headers }), this.timeoutMs).catch(() => undefined)) {
-          this.answeredAt = performance.now()
-          return true
-        }
+        if (await this.until(this.transport({ url: url.toString(), method: "GET", headers }), this.timeoutMs).catch(() => undefined)) this.answeredAt = performance.now()
       }
-      return false
+      return this.answeredAt >= startedAt
     })().finally(() => { this.reachable = undefined })
   }
 
@@ -339,7 +351,7 @@ export class S3ObjectStore implements ObjectStore {
     return signS3Request({ method, url, body, headers, region: this.config.region, credentials: this.config.credentials, now: new Date(this.now()) })
   }
 
-  private async send(method: string, url: URL, headers: Record<string, string>, body: Uint8Array = new Uint8Array(), expectedBytes = 0, patient = false): Promise<HttpResponse> {
+  private async send(method: string, url: URL, headers: Record<string, string>, body: Uint8Array = new Uint8Array(), expectedBytes = 0): Promise<HttpResponse> {
     const signed = await this.sign(method, url, method === "PUT" ? { ...headers, "content-type": "application/octet-stream" } : headers, body)
     if (this.signal?.aborted) throw v4CancellationError(this.signal)
     this.metrics.requests++
@@ -350,7 +362,7 @@ export class S3ObjectStore implements ObjectStore {
       // Avoid copying a whole pack when the view already owns its buffer.
       request.body = (body.byteLength === body.buffer.byteLength ? body.buffer : body.slice().buffer) as ArrayBuffer
     }
-    const answer = await this.transfer(request, body.byteLength + expectedBytes, patient)
+    const answer = await this.transfer(request, body.byteLength + expectedBytes)
     this.metrics.bytesReceived += answer.body.byteLength
     const response = { ...answer, headers: Object.fromEntries(Object.entries(answer.headers).map(([name, value]) => [name.toLowerCase(), value])) }
     // Overloaded services also send error pages; those are worth another attempt.

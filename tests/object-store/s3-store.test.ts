@@ -247,6 +247,11 @@ test("a transfer that stopped ends soon when storage cannot be reached, and is r
   await assert.rejects(offline.put("a", new Uint8Array(8 * MIB)), ObjectStoreTimeoutError)
   assert.ok(performance.now() - startedAt < 3_000) // 8 MiB alone could take almost six minutes.
   assert.equal(calls, 3) // Two small requests asked whether it is worth waiting.
+  // Also what waits for its turn, and what comes while the stopped requests still use their connections.
+  startedAt = performance.now()
+  const results = await Promise.allSettled(Array.from({ length: 8 }, (_, index) => offline.put(`${index}`, new Uint8Array(8 * MIB))))
+  assert.ok(results.every(result => result.status === "rejected" && result.reason instanceof ObjectStoreTimeoutError))
+  assert.ok(performance.now() - startedAt < 5_000)
 
   let stopped = false
   let transfers = 0
@@ -254,12 +259,30 @@ test("a transfer that stopped ends soon when storage cannot be reached, and is r
     if (!isSmall(request)) transfers++
     return stopped && !isSmall(request) && transfers === 2 ? never(request) : answered(request.method)
   })
-  await online.put("a", new Uint8Array(MIB))
+  await online.put("a", new Uint8Array(24 * 1_024))
   stopped = true
   startedAt = performance.now()
-  await online.put("a", new Uint8Array(MIB))
+  await online.put("a", new Uint8Array(24 * 1_024))
   assert.equal(transfers, 3)
   assert.ok(performance.now() - startedAt < 10_000)
+})
+
+test("slow uploads that use every connection are not taken for dead", async () => {
+  const waiting: Array<() => void> = []
+  let active = 0
+  const sent: string[] = []
+  // Like Chromium: 6 connections to a server, and everything else waits.
+  const store = impatient(async request => {
+    if (active === 6) await new Promise<void>(resolve => waiting.push(resolve))
+    active++
+    if (!isSmall(request)) sent.push(request.url)
+    await new Promise(resolve => setTimeout(resolve, isSmall(request) ? 1 : 1_000))
+    active--
+    waiting.shift()?.()
+    return answered(request.method)
+  })
+  await Promise.all(Array.from({ length: 12 }, (_, index) => store.put(`${index}`, new Uint8Array(100 * 1_024))))
+  assert.equal(sent.length, 12)
 })
 
 test("an abort ends the wait for an answer and for the next attempt", async () => {

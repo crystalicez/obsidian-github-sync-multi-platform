@@ -219,6 +219,9 @@ export class SnapshotRepository {
   private readonly chunkIndexes = new WeakMap<ReadonlyMap<string, SnapshotRecord>, Map<string, ChunkRef>>()
   /** Chunks this device uploaded a short time ago, so an interrupted or repeated run continues where it was. */
   private readonly uploaded = new Map<string, { ref: ChunkRef; at: number }>()
+  /** Packs whose upload was not confirmed, by object. They may still have been stored. */
+  private readonly unconfirmed = new Map<string, { refs: readonly ChunkRef[]; at: number }>()
+  private lastWriter: SnapshotWriter | undefined
   /** When this device last knew its head to be the newest one. */
   private confirmedAt: number | undefined
   /** `entryTag` of the config and head objects that were last read or written. */
@@ -332,13 +335,18 @@ export class SnapshotRepository {
     for (const chunk of [...extra, ...[...this.files.values()].flatMap(record => record.chunks)]) wanted.set(locationOf(chunk), chunk)
     const sizes = new Map((await this.store.list(`${OBJECT_FOLDER}/`)).map(entry => [entry.key.slice(OBJECT_FOLDER.length + 1), entry.size]))
     const lost = new Set<string>()
+    const missing = new Set<string>()
     const unread: ChunkRef[] = []
     for (const [location, chunk] of wanted) {
       if ((sizes.get(chunk.object) ?? 0) < chunk.offset + chunk.length) {
         lost.add(location)
-        this.suspects.add(chunk.object)
+        missing.add(chunk.object)
       } else if (mustRead(chunk)) unread.push(chunk)
     }
+    // One report is enough to warn after a restart, because every Force Push lists the objects again.
+    const [first] = missing
+    if (first && ![...missing].some(id => this.suspects.has(id))) await this.report(first)
+    this.noteMissing(missing)
     const totalBytes = unread.reduce((sum, chunk) => sum + chunk.length, 0)
     let checkedBytes = 0
     const unlessDamaged = (chunks: readonly ChunkRef[]) => (error: unknown): undefined => {
@@ -367,7 +375,7 @@ export class SnapshotRepository {
   get hasSuspects(): boolean { return this.suspects.size > 0 }
 
   /** For what a listing made for another purpose shows. */
-  noteMissing(objects: readonly string[]): void { for (const id of objects) this.suspects.add(id) }
+  noteMissing(objects: Iterable<string>): void { for (const id of objects) this.suspects.add(id) }
 
   private async loadReports(): Promise<void> {
     for (const { key } of await this.store.list(`${REPORT_FOLDER}/`)) {
@@ -376,13 +384,15 @@ export class SnapshotRepository {
     }
   }
 
-  /** The current read fails in any case, so failing to report changes nothing. */
   private async damagedIn(object: string): Promise<SnapshotDamagedError> {
-    if (!this.suspects.has(object)) {
-      this.suspects.add(object)
-      await this.store.put(`${REPORT_FOLDER}/${object}`, new Uint8Array([1])).catch(() => undefined)
-    }
+    if (!this.suspects.has(object)) await this.report(object)
     return new SnapshotDamagedError()
+  }
+
+  /** Damage remains known to this device in any case, so failing to report it stops nothing. */
+  private async report(object: string): Promise<void> {
+    this.suspects.add(object)
+    await this.store.put(`${REPORT_FOLDER}/${object}`, new Uint8Array([1])).catch(() => undefined)
   }
 
   /** After a repair was published. A report that remains only causes another look. */
@@ -473,9 +483,11 @@ export class SnapshotRepository {
   openWriter(): SnapshotWriter {
     // A snapshot that was the newest one within the last hours cannot expire before this writer does.
     const known = this.within(this.confirmedAt, MAX_UNCONFIRMED_MS) ? this.chunkIndex(this.reusable ?? this.files) : undefined
-    return new SnapshotWriter(this.store, this.concurrency, this.now(), {
+    const confirmed = this.confirmUploads(this.lastWriter)
+    return this.lastWriter = new SnapshotWriter(this.store, this.concurrency, this.now(), {
       table: () => this.chunkTable(),
-      find: hash => {
+      find: async hash => {
+        await confirmed
         const recent = this.uploaded.get(hash)
         if (recent && !this.suspects.has(recent.ref.object) && this.within(recent.at, MAX_PREPARED_AGE_MS)) return recent.ref
         this.uploaded.delete(hash)
@@ -484,13 +496,31 @@ export class SnapshotRepository {
       },
       seal: (bytes, hash) => encryptV4Payload(this.keys.contentKey, bytes, this.chunkContext(hash)),
       now: this.now,
-      onUploaded: (refs, at) => {
-        for (const ref of refs) this.uploaded.set(ref.hash, { ref, at })
-        for (const oldest of this.uploaded.keys()) {
-          if (this.uploaded.size <= MAX_REMEMBERED_UPLOADS) break
-          this.uploaded.delete(oldest)
-        }
-      },
+      onUploading: (id, refs, at) => { this.unconfirmed.set(id, { refs, at }) },
+      onUploaded: id => this.remember(id),
+    })
+  }
+
+  private remember(id: string): void {
+    const upload = this.unconfirmed.get(id)
+    if (!upload) return
+    const { refs, at } = upload
+    this.unconfirmed.delete(id)
+    for (const ref of refs) this.uploaded.set(ref.hash, { ref, at })
+    for (const oldest of this.uploaded.keys()) {
+      if (this.uploaded.size <= MAX_REMEMBERED_UPLOADS) break
+      this.uploaded.delete(oldest)
+    }
+  }
+
+  /** Looks for packs that arrived although an earlier run failed or was stopped, so that they are not sent again. */
+  private async confirmUploads(previous: SnapshotWriter | undefined): Promise<void> {
+    await previous?.settled()
+    await boundedMap([...this.unconfirmed], this.concurrency, async ([id, { refs, at }]) => {
+      if (!this.within(at, MAX_PREPARED_AGE_MS)) return void this.unconfirmed.delete(id)
+      const last = refs.at(-1)!
+      const [entry] = await this.store.list(objectKey(id), 1).catch(() => [])
+      if (entry?.size === last.offset + last.length) this.remember(id)
     })
   }
 
@@ -921,10 +951,11 @@ class LocalChunks {
 interface ChunkStorage {
   table(): Promise<Uint32Array>
   /** A stored copy that a commit made by this writer may refer to. */
-  find(hash: string): ChunkRef | undefined
+  find(hash: string): Promise<ChunkRef | undefined>
   seal(bytes: Uint8Array, hash: string): Promise<Uint8Array>
   now(): number
-  onUploaded(refs: readonly ChunkRef[], startedAt: number): void
+  onUploading(object: string, refs: readonly ChunkRef[], startedAt: number): void
+  onUploaded(object: string): void
 }
 
 /** Packs encrypted chunks together so that many small files cost few requests. Stored chunks are not sent again. */
@@ -972,6 +1003,9 @@ export class SnapshotWriter {
     await this.uploads.done()
   }
 
+  /** Resolves once no upload is running, whether or not they succeeded. */
+  settled(): Promise<unknown> { return this.uploads.settled() }
+
   private async split(source: V4ContentSource, signal?: AbortSignal, onChunk?: (chunk: Uint8Array) => void): Promise<ChunkRef[]> {
     const refs: ChunkRef[] = []
     for await (const chunk of splitChunks(source, await this.storage.table(), signal)) {
@@ -982,7 +1016,7 @@ export class SnapshotWriter {
   }
 
   private async store(chunk: Uint8Array, hash: string): Promise<ChunkRef> {
-    return this.placed.get(hash) ?? this.storage.find(hash) ?? this.place(hash, await this.storage.seal(chunk, hash))
+    return this.placed.get(hash) ?? await this.storage.find(hash) ?? this.place(hash, await this.storage.seal(chunk, hash))
   }
 
   private async flush(): Promise<void> {
@@ -990,8 +1024,8 @@ export class SnapshotWriter {
     const full = this.pack
     this.pack = newPack()
     this.sentBytes += full.size
-    const startedAt = this.storage.now()
-    await this.uploads.add(objectKey(full.id), concat(full.parts, full.size), () => this.storage.onUploaded(full.refs, startedAt))
+    this.storage.onUploading(full.id, full.refs, this.storage.now())
+    await this.uploads.add(objectKey(full.id), concat(full.parts, full.size), () => this.storage.onUploaded(full.id))
   }
 }
 
@@ -1011,8 +1045,10 @@ class UploadPool {
     this.active.add(task)
   }
 
+  settled(): Promise<unknown> { return Promise.all(this.active) }
+
   async done(): Promise<void> {
-    await Promise.all(this.active)
+    await this.settled()
     if (this.failure) throw this.failure.error
   }
 }
