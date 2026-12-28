@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
 import test from "node:test"
 import { modalButtons, Notice, resetModalTestState, setRequestUrlHandler } from "obsidian"
-import { PluginHost, SettingsPage, speedUpTimers } from "../helpers/plugin-host"
+import { DATA_PATH, PluginHost, SettingsPage, speedUpTimers } from "../helpers/plugin-host"
 import { waitForCondition } from "../helpers/wait-for"
 import { type Device, onPublish, withServer } from "./runtime-device"
 
@@ -112,6 +112,34 @@ test("B1 sync resumes by itself after the connection was lost", async () => {
     await synced(host)
     await phone.mustSync()
     assert.equal(phone.text["offline.md"], "still offline")
+  })
+})
+
+test("sync resumes by itself after the clock was corrected", async () => {
+  await withHost({ syncOnStartup: true }, async (host, phone) => {
+    await synced(host)
+    host.refusal = { status: 403, body: "<Error><Code>RequestTimeTooSkewed</Code></Error>" }
+    host.vault.write("later.md", "later")
+    await waitForCondition(() => host.status === "failed", "the failure")
+    assert.match(host.error, /clock of this device is wrong/u)
+    assert.equal(host.plugin.v4Runtime.progressSnapshot.willRetry, true)
+    host.refusal = undefined
+    await synced(host)
+    await phone.mustSync()
+    assert.equal(phone.text["later.md"], "later")
+  })
+})
+
+test("a sync storage chosen on another device is not created by automatic sync here", async () => {
+  await withHost({ syncOnStartup: true, scheduledSyncEnabled: true, scheduledSyncIntervalSeconds: 30 }, async (host, phone, objects) => {
+    await synced(host)
+    host.vault.data.set(DATA_PATH, JSON.stringify({ settings: { ...host.data.settings, s3Prefix: "moved" } }))
+    await host.plugin.onExternalSettingsChange()
+    assert.equal((await sends(host, phone, () => host.vault.write("a.md", "a")))["a.md"], "a", "the storage in use still gets edits")
+    await host.restart()
+    await synced(host)
+    assert.equal((await sends(host, phone, () => host.vault.write("b.md", "b")))["b.md"], "b")
+    assert.deepEqual([...objects.keys()].filter(key => key.startsWith("moved")), [])
   })
 })
 

@@ -1,16 +1,20 @@
 import { Platform, type App, type DataAdapter, type Plugin } from "obsidian"
 import { sha256Hex, utf8ToBytes } from "./bytes"
+import { missingGitHubSyncConfigFields } from "./sync-policy"
 import { readDeviceValue, writeDeviceValue } from "./v4/device-storage"
 import { sanitizeV4SettingsForPersistence, V4_SECRET_ID_KEYS } from "./v4/secrets"
 
 const DEVICE_KEY = "github-sync-device"
 /** The access key ID is not secret, but it only works with the secret key of the same device. */
 const DEVICE_FIELDS = ["vault", "s3AccessKeyId", ...V4_SECRET_ID_KEYS] as const
-/** A mix of two connections could send notes to a place that nobody chose. */
-const CONNECTION_FIELDS: readonly string[] = [
+/** Notes go to another place, or are read with the wrong passphrase, unless the user changes these here. */
+export const CONNECTION_FIELDS: readonly string[] = [
   "storageProvider", "s3Endpoint", "s3Bucket", "s3Region", "s3Prefix", "githubOwner", "githubRepo", "githubBranch", "encryptionMode",
 ]
-type DeviceSettings = { vault: string } & Partial<Record<typeof DEVICE_FIELDS[number], string>>
+const SCOPE_SWITCHES: readonly string[] = ["syncEnabled", "syncObsidianConfig", "syncBookmarks", "syncPlugins"]
+/** Decide which files leave this device. */
+const SCOPE_FIELDS: readonly string[] = ["ignorePathRegex", ...SCOPE_SWITCHES]
+type DeviceSettings = Record<string, string | boolean> & { vault: string }
 type LocalStorageApp = Pick<App, "loadLocalStorage" | "saveLocalStorage">
 
 const READ_ATTEMPTS = 3
@@ -79,10 +83,11 @@ export async function keepUnreadableSettings(plugin: SettingsFilePlugin): Promis
 
 function deviceSettings(value: unknown): DeviceSettings | undefined {
   if (!isRecord(value) || typeof value["vault"] !== "string" || !value["vault"]) return undefined
-  return Object.fromEntries(DEVICE_FIELDS.flatMap(key => typeof value[key] === "string" ? [[key, value[key]]] : [])) as DeviceSettings
+  return Object.fromEntries([...DEVICE_FIELDS, ...CONNECTION_FIELDS, ...SCOPE_FIELDS].flatMap(key =>
+    typeof value[key] === (SCOPE_SWITCHES.includes(key) ? "boolean" : "string") ? [[key, value[key]]] : [])) as DeviceSettings
 }
 
-/** Remembers which device this is and where its credentials are, apart from the vault. */
+/** Remembers apart from the vault which device this is, its connection and credentials, and what it may send. */
 export function saveDeviceSettings(app: LocalStorageApp, settings: object): void {
   const value = deviceSettings(settings)
   if (!value || JSON.stringify(readDeviceValue(app, DEVICE_KEY)) === JSON.stringify(value)) return
@@ -92,36 +97,70 @@ export function saveDeviceSettings(app: LocalStorageApp, settings: object): void
 
 /**
  * A synced or copied vault folder also brings data.json to other computers. Whichever computer saved last,
- * each keeps its own device ID and credentials.
+ * each keeps its own device ID, credentials and connection, and sends no more files than before. `outside`
+ * holds what the file wants instead. `damaged` names the fields of `saved` that do not come from the file.
  */
-export function withDeviceSettings<T extends object>(app: LocalStorageApp, saved: T, getSecret: (id: string) => string | null, createDeviceId: () => string): { settings: T; record: object } {
+export function withDeviceSettings<T extends object>(app: LocalStorageApp, saved: T, damaged: readonly string[], getSecret: (id: string) => string | null, createDeviceId: () => string): { settings: T; record: object; outside: Partial<T> } {
   const file = saved as Record<string, unknown>
   const ids = V4_SECRET_ID_KEYS.flatMap(key => typeof file[key] === "string" && file[key] ? [[key, file[key]] as const] : [])
   const own = deviceSettings(readDeviceValue(app, DEVICE_KEY))
+  const undamaged = (value: object) => Object.fromEntries(Object.entries(value).filter(([key]) => key === "vault" || !damaged.includes(key)))
   if (!own) {
-    if (ids.some(([, id]) => getSecret(id) !== null)) return { settings: saved, record: saved }
+    if (ids.some(([, id]) => getSecret(id) !== null)) return { settings: saved, record: undamaged(saved), outside: {} }
     // Without credentials of its own, this is a new device, or one whose credentials are not stored yet.
     const vault = ids.length > 0 ? createDeviceId() : file["vault"]
-    return { settings: { ...saved, vault }, record: { vault } }
+    return { settings: { ...saved, vault }, record: { vault }, outside: {} }
   }
   // An older version of the plugin on this device may have saved newer credentials.
   const newer = file["vault"] === own.vault ? ids.filter(([, id]) => getSecret(id)) : []
   const record: Record<string, unknown> = { ...own, ...Object.fromEntries(newer) }
   const secretKeyId = record["s3SecretAccessKeySecretId"]
   // Records from before the access key ID belonged to them take the only one there is.
-  if (secretKeyId && (secretKeyId === file["s3SecretAccessKeySecretId"] || own.s3AccessKeyId === undefined)) record["s3AccessKeyId"] = file["s3AccessKeyId"]
-  return { settings: { ...saved, ...record }, record }
+  if (secretKeyId && (secretKeyId === file["s3SecretAccessKeySecretId"] || own["s3AccessKeyId"] === undefined)) record["s3AccessKeyId"] = file["s3AccessKeyId"]
+  const connected = V4_SECRET_ID_KEYS.some(key => record[key] && getSecret(record[key] as string))
+  // Newer credentials belong to the connection that was saved with them.
+  if (!connected || newer.some(([key, id]) => own[key] !== id)) {
+    for (const key of CONNECTION_FIELDS) delete record[key]
+  }
+  const here = { ...saved, ...record }
+  const { settings, outside } = withOutsideChanges(here, here, undamaged(saved), connected)
+  for (const key of [...CONNECTION_FIELDS, ...SCOPE_FIELDS]) {
+    if (key in record || !damaged.includes(key)) record[key] = (settings as Record<string, unknown>)[key]
+  }
+  return { settings, record, outside }
+}
+
+const ruleLines = (rules: string) => rules.split(/\r?\n/u).map(line => line.trim()).filter(line => line && !line.startsWith("#"))
+
+/** Both a file that is ignored here and one that is ignored there stay on this device. */
+function stricter(here: unknown, theirs: unknown): unknown {
+  if (typeof here !== "string" || typeof theirs !== "string") return here === undefined ? theirs : here && theirs
+  const own = ruleLines(here)
+  const others = ruleLines(theirs)
+  if (own.every(line => others.includes(line))) return theirs
+  return [here, ...others.filter(line => !own.includes(line))].join("\n")
 }
 
 /**
- * Adds what another device or window saved since `known`, the settings as this one last read or wrote
- * them. A field that was changed here keeps its value from `settings`.
+ * Adds what another device or window saved to `here`. A field that differs from `before` was changed by the
+ * user and stays. Nothing from outside changes a connection in use or lets more files leave this device:
+ * such values are returned as `outside`, for the user to decide.
  */
-export function withOtherChanges<T extends object>(settings: T, known: object, file: object): T {
-  const changedIn = (value: object, key: string) =>
-    JSON.stringify((value as Record<string, unknown>)[key]) !== JSON.stringify((known as Record<string, unknown>)[key])
-  const ownConnection = CONNECTION_FIELDS.some(key => changedIn(settings, key))
-  const others = Object.entries(sanitizeV4SettingsForPersistence(file)).filter(([key]) => changedIn(file, key) && !changedIn(settings, key)
-    && !(DEVICE_FIELDS as readonly string[]).includes(key) && !(ownConnection && CONNECTION_FIELDS.includes(key)))
-  return { ...settings, ...Object.fromEntries(others) }
+export function withOutsideChanges<T extends object>(here: T, before: object, file: object, connected: boolean): { settings: T; outside: Partial<T> } {
+  const own = here as Record<string, unknown>
+  const saved = before as Record<string, unknown>
+  const settings = { ...own }
+  const outside: Record<string, unknown> = {}
+  const usable = missingGitHubSyncConfigFields({
+    ...file, vault: "-", githubToken: "-", encryptionPassphrase: "-", s3AccessKeyId: "-", s3SecretAccessKey: "-", s3EncryptionPassphrase: "-",
+  }).length === 0
+  const keepConnection = !usable || CONNECTION_FIELDS.some(key => own[key] !== saved[key])
+  for (const [key, theirs] of Object.entries(sanitizeV4SettingsForPersistence(file))) {
+    if (own[key] !== saved[key] || own[key] === theirs || (DEVICE_FIELDS as readonly string[]).includes(key)) continue
+    const connection = CONNECTION_FIELDS.includes(key)
+    if (connection && keepConnection) continue
+    if (!connection || !connected) settings[key] = SCOPE_FIELDS.includes(key) ? stricter(own[key], theirs) : theirs
+    if (settings[key] !== theirs) outside[key] = theirs
+  }
+  return { settings: settings as T, outside: outside as Partial<T> }
 }

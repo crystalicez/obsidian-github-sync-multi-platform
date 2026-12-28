@@ -3,7 +3,7 @@ import { Plugin, setIcon, Modal, Notice, TFile, TFolder, Platform } from "obsidi
 import { SettingTab, PluginSettings, DEFAULT_SETTINGS } from "./setting";
 import { GitHubClient } from "./lib/github-api";
 import { assertPluginSettingsSavable, hasUnsafeGitHubRouting, repairPluginSettingsOnLoad } from "./lib/plugin-settings-validation";
-import { keepUnreadableSettings, readSavedSettings, saveDeviceSettings, SettingsFileError, withDeviceSettings, withOtherChanges } from "./lib/settings-storage";
+import { keepUnreadableSettings, readSavedSettings, saveDeviceSettings, SettingsFileError, withDeviceSettings, withOutsideChanges, CONNECTION_FIELDS } from "./lib/settings-storage";
 import { V4RateLimitCooldownStore } from "./lib/v4/rate-limit-cooldown";
 import { selectV4GitHubSchedulerSleep } from "./lib/v4/desktop-transport-timer";
 import { ObjectStoreRemote } from "./lib/object-store/object-store-remote";
@@ -47,11 +47,12 @@ function adoptStoragePassphrase(settings: PluginSettings): PluginSettings {
     ? { ...settings, s3EncryptionPassphrase: settings.encryptionPassphrase } : settings
 }
 
-/** Adds the fields that another device or window saved since `known`; damaged ones are left out. */
-function withSettingsFrom(file: Record<string, unknown>, settings: PluginSettings, known: PluginSettings): PluginSettings {
+/** `withOutsideChanges` for the content of data.json; damaged fields are left out. */
+function withSettingsFrom(file: Record<string, unknown>, settings: PluginSettings, before: PluginSettings): ReturnType<typeof withOutsideChanges<PluginSettings>> {
   const { settings: usable, repaired } = repairPluginSettingsOnLoad({ ...DEFAULT_SETTINGS, ...file }, DEFAULT_SETTINGS)
   const read = Object.entries(usable).filter(([key]) => key in file && !repaired.includes(key))
-  return withOtherChanges(settings, known, Object.fromEntries(read))
+  const connected = !!(settings.githubToken || settings.encryptionPassphrase || settings.s3SecretAccessKey || settings.s3EncryptionPassphrase)
+  return withOutsideChanges(settings, before, Object.fromEntries(read), connected)
 }
 
 export default class FastSync extends Plugin {
@@ -76,8 +77,8 @@ export default class FastSync extends Plugin {
   /** data.json exists but could not be read. It must not be replaced without a copy. */
   private savedSettingsUnreadable = false
   private repairedSettings: string[] = []
-  /** The settings as last read or written here, to tell later which side changed a field. */
-  private knownSettings: PluginSettings | undefined
+  /** What data.json wants from another device, but only the user may decide. */
+  private outsideSettings: Partial<PluginSettings> = {}
   private settingsSaveInProgress = false
   // Monotonic in-memory epoch: even a failed or no-op save can race
   // an in-flight migration preflight. Never reset it on completion.
@@ -172,6 +173,7 @@ export default class FastSync extends Plugin {
       }
     }
     if (this.savedSettingsUnreadable) new Notice(UNREADABLE_SETTINGS, 0)
+    if (this.outsideChange) this.showOutsideChange()
     if (this.repairedSettings.length > 0) {
       const names = [...new Set(this.repairedSettings.map(key => SETTING_NAMES[key] ?? key))]
       new Notice(`GitHub Sync: These saved settings are damaged: ${names.join(", ")}. Safe values are used for now, and all other settings are unchanged. Check them in Settings and save.${hasGitHubSyncConfig(this.settings) ? "" : " Sync is off until then."}`, 0)
@@ -699,8 +701,7 @@ export default class FastSync extends Plugin {
     // splitting an established device's local index and conflict history.
     if (!saved || repaired.includes("vault")) merged.vault = createDeviceId()
     // Preserve malformed legacy GitHub routing only for explicit user repair.
-    const unsafeLegacyRouting = hasUnsafeGitHubRouting(merged)
-    this.savedGitHubRoutingNeedsRepair = unsafeLegacyRouting
+    this.savedGitHubRoutingNeedsRepair = hasUnsafeGitHubRouting(merged)
     this.secretStorageReadUnavailable = false
     let storageUnavailable = false
     const storage = this.app.secretStorage
@@ -715,11 +716,15 @@ export default class FastSync extends Plugin {
       },
     }
     try {
-      const device = withDeviceSettings(this.app, merged, observedStorage.getSecret, createDeviceId)
+      const device = withDeviceSettings(this.app, merged, repaired, observedStorage.getSecret, createDeviceId)
       merged = device.settings
+      // Sync stays off without the file, because the other settings in it are unknown.
+      if (saved === undefined) for (const key of CONNECTION_FIELDS) Object.assign(merged, { [key]: DEFAULT_SETTINGS[key as keyof PluginSettings] })
       // While the file cannot be read, the real device ID is unknown and must not be replaced.
       if (saved !== undefined) saveDeviceSettings(this.app, device.record)
-      if (saved === undefined || unsafeLegacyRouting || repaired.length > 0 || !await this.canMigrateStartupSecrets()) {
+      this.outsideSettings = saved === undefined ? {} : device.outside
+      this.savedGitHubRoutingNeedsRepair = hasUnsafeGitHubRouting(merged)
+      if (saved === undefined || this.savedGitHubRoutingNeedsRepair || repaired.length > 0 || !await this.canMigrateStartupSecrets()) {
         // Fenced startup must not overwrite existing SecretStorage values.
         this.settings = adoptStoragePassphrase(hydrateV4SecretsReadOnly(merged, observedStorage) as PluginSettings)
         this.secretsMigrated = false
@@ -739,8 +744,6 @@ export default class FastSync extends Plugin {
         encryptionPassphraseSecretId: merged.encryptionPassphraseSecretId || "" } as PluginSettings
       this.secretsMigrated = false
       this.secretStorageReadUnavailable = true
-    } finally {
-      this.knownSettings = { ...this.settings }
     }
   }
 
@@ -796,33 +799,64 @@ export default class FastSync extends Plugin {
     if (busy()) return
     const file = await readSavedSettings(this)
     if (!file || busy()) return
-    const known = this.knownSettings ?? previous
-    const next = withSettingsFrom(file, previous, known)
-    if (JSON.stringify(next) === JSON.stringify(previous)) return
-    this.settingsSaveAttemptGeneration++
-    this.settingsSaveInProgress = true
-    try {
-      assertPluginSettingsSavable(next)
-      await runtime.assertReencryptionSettingsSaveAllowed(next)
-    } catch {
-      return
-    } finally {
-      this.settingsSaveInProgress = false
+    const { settings: next, outside } = withSettingsFrom(file, previous, previous)
+    if (JSON.stringify(next) !== JSON.stringify(previous)) {
+      this.settingsSaveInProgress = true
+      try { await runtime.assertReencryptionSettingsSaveAllowed(next) } catch { return } finally { this.settingsSaveInProgress = false }
+      if (busy()) return
+      this.settingsSaveAttemptGeneration++
+      runtime.settingsSaveStarted()
+      saveDeviceSettings(this.app, next)
+      FastSync.useSettings(this, next)
+      runtime.settingsSaveFinished(true)
+      this.updateStatusBar()
+      if (this.startupSyncTimeout !== null) this.registerStartupSync()
     }
-    if (busy()) return
-    runtime.settingsSaveStarted()
-    FastSync.useSettings(this, next)
-    runtime.settingsSaveFinished(true)
-    this.updateStatusBar()
-    if (this.startupSyncTimeout !== null) this.registerStartupSync()
+    FastSync.offerOutsideSettings(this, outside)
     const { tempSettings } = this.settingTab
     if (tempSettings) {
       // Fields that are being edited stay as they are, and so does the page, to not interrupt typing.
-      this.settingTab.tempSettings = withSettingsFrom(file, tempSettings, known)
+      this.settingTab.tempSettings = withSettingsFrom(file, tempSettings, previous).settings
       if (!this.settingTab.isDirty()) this.settingTab.display()
     }
-    // The other device may use a connection whose credentials were never entered here.
-    if (hasGitHubSyncConfig(previous)) this.requireConfiguredGitHubForUi()
+  }
+
+  private static offerOutsideSettings(plugin: FastSync, outside: Partial<PluginSettings>): void {
+    const shown = JSON.stringify(plugin.outsideSettings ?? {})
+    plugin.outsideSettings = outside
+    if (JSON.stringify(outside) !== shown && plugin.outsideChange) plugin.showOutsideChange()
+  }
+
+  private showOutsideChange(): void {
+    new Notice(`GitHub Sync: Another device changed ${this.outsideChange}. This device keeps its own settings. Open Settings to choose.`, 0)
+  }
+
+  /** What another device wants to change here, in words; empty when there is nothing to decide. */
+  get outsideChange(): string {
+    const keys = Object.keys(this.outsideSettings)
+    const { storageProvider, s3Prefix, s3Bucket, s3Endpoint, githubOwner, githubRepo, githubBranch, encryptionMode } = { ...this.settings, ...this.outsideSettings }
+    const target = storageProvider === "s3" ? `folder ${s3Prefix} in bucket ${s3Bucket} at ${s3Endpoint}`
+      : `${githubOwner}/${githubRepo}, branch ${githubBranch}, ${encryptionMode === "encrypted" ? "encrypted" : "not encrypted"}`
+    return [
+      ...keys.some(key => CONNECTION_FIELDS.includes(key)) ? [`the sync storage to ${target}`] : [],
+      ...keys.filter(key => !CONNECTION_FIELDS.includes(key)).map(key => `"${SETTING_NAMES[key] ?? key}"`),
+    ].join(" and ")
+  }
+
+  /** The draft with the values of the other device, for the user to complete and save. */
+  withOutsideSettings(draft: PluginSettings): PluginSettings {
+    const next = { ...draft, ...this.outsideSettings }
+    if (!Object.keys(this.outsideSettings).some(key => CONNECTION_FIELDS.includes(key))) return next
+    // The passphrase of the old storage would encrypt a new one, or fail to open an existing one.
+    if (next.storageProvider === "s3") next.s3EncryptionPassphrase = ""
+    else if (next.encryptionMode === "encrypted") next.encryptionPassphrase = ""
+    return next
+  }
+
+  /** Writes the settings of this device over those of the other one. */
+  async keepOwnSettings(): Promise<void> {
+    await this.saveSettings()
+    this.outsideSettings = {}
   }
 
   async saveSettings(nextSettings: PluginSettings = this.settings) {
@@ -842,7 +876,7 @@ export default class FastSync extends Plugin {
       // Pause old-target local debounces before the first awaited Settings write.
       settingsRuntime?.settingsSaveStarted?.()
       const file = this.savedSettingsUnreadable ? undefined : await readSavedSettings(this)
-      const prepared = file ? withSettingsFrom(file, draft, this.knownSettings ?? previous) : draft
+      const { settings: prepared, outside } = file ? withSettingsFrom(file, draft, previous) : { settings: draft, outside: {} }
       if (!prepared.githubTokenSecretId || prepared.githubToken !== previous.githubToken) {
         prepared.githubTokenSecretId = this.createSecretId("github-token")
       }
@@ -904,6 +938,9 @@ export default class FastSync extends Plugin {
       this.savedSettingsUnreadable = false
       if (damagedCopy) new Notice(`GitHub Sync: The settings file that could not be read was kept as ${damagedCopy}.`, 12000)
       FastSync.useSettings(this, prepared)
+      // The file now holds the values of this device, but the user may not have decided yet.
+      FastSync.offerOutsideSettings(this, Object.fromEntries(Object.entries({ ...this.outsideSettings, ...outside })
+        .filter(([key, value]) => prepared[key as keyof PluginSettings] !== value)))
       // Scrub old credentials only after the new record is durable.
       for (const [oldId, newId] of [
         [previous.githubTokenSecretId, newTokenId],
@@ -932,7 +969,6 @@ export default class FastSync extends Plugin {
 
   private static useSettings(plugin: FastSync, settings: PluginSettings): void {
     plugin.settings = settings
-    plugin.knownSettings = { ...settings }
     // In-progress sessions pin their original settings and GitHub client.
     // The next session must not reuse a derived key after credential changes.
     plugin.v4Runtime?.credentialsChanged()

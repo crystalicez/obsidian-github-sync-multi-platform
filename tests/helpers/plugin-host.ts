@@ -103,6 +103,8 @@ export class PluginHost {
   /** Obsidian only logs a failed read and returns nothing. */
   unreadable = false
   offline = false
+  /** The answer to every request while it is set. */
+  refusal: { status: number; body: string } | undefined
   requests = 0
   settingTab: unknown
   plugin!: FastSync & Record<string, any>
@@ -132,6 +134,7 @@ export class PluginHost {
     setRequestUrlHandler(async options => {
       this.requests++
       if (this.offline) throw new Error("net::ERR_INTERNET_DISCONNECTED")
+      if (this.refusal) return { status: this.refusal.status, headers: {}, arrayBuffer: new TextEncoder().encode(this.refusal.body).buffer }
       const { body, ...response } = await fetchTransport(options as never)
       return { ...response, arrayBuffer: body }
     })
@@ -234,6 +237,10 @@ export class SettingsPage {
   close(): void {
     this.tab.hide()
     Object.defineProperties(Setting.prototype, this.original)
+  }
+  reopen(): void {
+    this.tab.hide()
+    this.tab.display()
   }
   value(name: string): unknown { return this.fields.get(name)!.value }
   enter(name: string, value: unknown): void { this.fields.get(name)!.change(value as never) }

@@ -496,6 +496,27 @@ export class SettingTab extends PluginSettingTab {
     }
   }
 
+  private displayOutsideChange(set: HTMLElement): void {
+    const change = this.plugin.outsideChange
+    if (!change) return
+    new Setting(set)
+      .setName("Changed on another device")
+      .setDesc(`Another device changed ${change}. This device keeps its own settings until you decide. A new sync storage needs its passphrase before you save.`)
+      .addButton(button => button
+        .setButtonText("Use the other settings")
+        .onClick(() => {
+          this.tempSettings = this.plugin.withOutsideSettings(this.tempSettings!)
+          this.display()
+        }))
+      .addButton(button => button
+        .setButtonText("Keep this device's settings")
+        .onClick(() => this.runSavedSettingsManualAction(() => {
+          void this.plugin.keepOwnSettings().then(() => { if (this.tempSettings) this.display() }, () => {
+            new Notice("GitHub Sync: Settings not saved. Check free space and try again.")
+          })
+        })))
+  }
+
   private displayGitHubSettings(set: HTMLElement): void {
     new Setting(set)
       .setName("GitHub Connection Settings")
@@ -657,6 +678,7 @@ export class SettingTab extends PluginSettingTab {
 
     this.bannerEl = set.createDiv()
     this.updateDirtyState()
+    this.displayOutsideChange(set)
 
     // ==========================================
     // Section 1: General Settings
