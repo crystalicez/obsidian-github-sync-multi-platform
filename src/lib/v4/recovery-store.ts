@@ -444,7 +444,7 @@ export async function applyV4RecoveryLocalMutations(input: {
       const source = await input.io.staging.open(mutation.stage)
       const bytes = await collectV4ContentSource(source, DEFAULT_V4_WHOLE_BUFFER_CEILING_BYTES, input.signal)
       if (await sha256Hex(bytes) !== mutation.stage.hash) throw new V4RecoveryRequiredError(`V4 recovery stage hash mismatch: ${mutation.id}`)
-      await input.io.write(mutation.path, bytes, mutation.stage.mtime)
+      return input.io.write(mutation.path, bytes, mutation.stage.mtime)
   }
 
   /** The next mutations that can run together: new files on desktop that have nothing to do with each other. */

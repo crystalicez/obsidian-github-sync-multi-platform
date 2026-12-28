@@ -2909,7 +2909,7 @@ export class V4PluginRuntime {
       write: async (path: string, bytes: Uint8Array) => {
         this.assertNoOpenEditorMutation(path)
         this.plugin.addIgnoredFile(path)
-        try { await this.onOneFile(path, () => writeVaultFileBytes(this.plugin.app.vault, path, bytes)) }
+        try { return await this.onOneFile(path, () => writeVaultFileBytes(this.plugin.app.vault, path, bytes)) }
         finally { this.plugin.removeIgnoredFile(path) }
       },
       trash: async (path: string) => {

@@ -302,3 +302,29 @@ test("a vault that was synced with GitHub moves to object storage without losing
   await b.mustSync()
   assert.deepEqual(b.text, a.text)
 }))
+
+test("a phone knows the time of the files it received", () => withServer(async (_server, device) => {
+  const a = device("a")
+  const b = device("b")
+  // Otherwise the times of both devices could be equal by accident.
+  b.vault.mtime = 1_000
+  a.write("one.md", "1")
+  a.write("gone.md", "1")
+  await a.mustSync()
+  await b.mustSync()
+  b.vault.reads.length = 0
+  b.restart()
+  await b.mustSync()
+  assert.deepEqual(b.vault.reads, [])
+
+  // Before, the deletion met an unexpected time and the plan had to be made again.
+  a.remove("gone.md")
+  await a.mustSync()
+  b.write("one.md", "b")
+  let attempts = 0
+  const stop = b.runtime.subscribeProgress(({ attempt }) => { attempts = Math.max(attempts, attempt) })
+  await b.mustSync()
+  stop()
+  assert.equal(attempts, 1)
+  assert.deepEqual(b.text, { "one.md": "b" })
+}))

@@ -50,7 +50,8 @@ export interface V4SessionVault {
   listFiles(): Promise<V4SessionVaultFile[]>
   stat?(path: string): Promise<V4SessionVaultFile | null>
   read(path: string): Promise<Uint8Array>
-  write(path: string, bytes: Uint8Array, mtime?: number): Promise<void>
+  /** May return the modification time the file had when its content was verified. */
+  write(path: string, bytes: Uint8Array, mtime?: number): Promise<{ mtime: number } | void>
   trash(path: string): Promise<void>
   /** Moves an unchanged file to a free name, or changes only the case or Unicode form of its name. */
   rename?(from: string, to: string, precondition: V4LocalTargetPrecondition): Promise<void>

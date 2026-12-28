@@ -70,7 +70,8 @@ async function ensureVaultFolder(vault: Vault, folderPath: string): Promise<void
   }
 }
 
-export async function writeVaultFileBytes(vault: Vault, path: string, bytes: Uint8Array): Promise<void> {
+/** Returns the time of the written file, unless another program changed it at once. */
+export async function writeVaultFileBytes(vault: Vault, path: string, bytes: Uint8Array): Promise<{ mtime: number } | undefined> {
   await ensureVaultFolder(vault, path.split("/").slice(0, -1).join("/"));
   await removeEmptyVaultFolder(vault, path);
   const existing = vault.getAbstractFileByPath(path);
@@ -79,6 +80,12 @@ export async function writeVaultFileBytes(vault: Vault, path: string, bytes: Uin
     : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)) as ArrayBuffer;
   if (existing instanceof TFile) await vault.modifyBinary(existing, buffer);
   else await vault.createBinary(path, buffer);
+  const written = vault.getAbstractFileByPath(path);
+  if (!(written instanceof TFile) || !written.stat) return undefined;
+  // The time is taken before the content is read, so a later edit always has another one.
+  const { mtime } = written.stat;
+  const stored = await readVaultFileBytes(vault, written).catch(() => undefined);
+  return stored?.byteLength === bytes.byteLength && stored.every((byte, index) => byte === bytes[index]) ? { mtime } : undefined;
 }
 
 export async function trashVaultFileIfExists(vault: Vault, fileManager: FileManager, path: string): Promise<void> {
