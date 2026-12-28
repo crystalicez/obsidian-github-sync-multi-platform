@@ -1,7 +1,7 @@
 import type { V4SyncOperation } from "./planner";
 import type { V4SyncTrigger } from "./sync-coordinator";
 
-export type V4SyncLifecycle = "idle" | "waiting" | "active" | "success" | "no-change" | "failed";
+export type V4SyncLifecycle = "idle" | "waiting" | "active" | "success" | "no-change" | "failed" | "stopped";
 export type V4SyncPhase =
   | "debouncing"
   | "checking-remote"
@@ -52,6 +52,8 @@ export interface V4SyncProgressSnapshot {
   willRetry?: boolean | "limited" | undefined;
   /** After a failure: the user starts every sync, so none is repeated or paused. */
   automaticSyncOff?: boolean | undefined;
+  /** The run can no longer be stopped and ends by itself. */
+  finishing?: boolean | undefined;
 }
 
 export type V4SyncProgressPatch = Partial<Omit<V4SyncProgressSnapshot, "pull" | "push" | "timings" | "totalElapsedMs">> & {
@@ -130,7 +132,8 @@ function immediateMetadataEqual(left: V4SyncProgressSnapshot, right: V4SyncProgr
     && left.failurePhase === right.failurePhase
     && left.failurePath === right.failurePath
     && left.willRetry === right.willRetry
-    && left.automaticSyncOff === right.automaticSyncOff;
+    && left.automaticSyncOff === right.automaticSyncOff
+    && left.finishing === right.finishing;
 }
 
 function phaseOrLifecycleTransitioned(left: V4SyncProgressSnapshot, right: V4SyncProgressSnapshot): boolean {
@@ -342,7 +345,7 @@ export class V4ProgressStore {
     if (metadataChanged) this.publishEligibleState();
   }
 
-  finish(lifecycle: Extract<V4SyncLifecycle, "success" | "no-change" | "failed">, patch: V4SyncProgressPatch = {}): void {
+  finish(lifecycle: Extract<V4SyncLifecycle, "success" | "no-change" | "failed" | "stopped">, patch: V4SyncProgressPatch = {}): void {
     if (this.disposed) return;
     const now = this.observeMonotonicNow();
     if (this.throttlePending) this.flushPendingSensitive(now);

@@ -1,7 +1,7 @@
-import { App, PluginSettingTab, Notice, Setting, Platform } from "obsidian";
+import { App, type ButtonComponent, PluginSettingTab, Notice, Setting, Platform } from "obsidian";
 import { KofiImage } from "./lib/icons";
 import { GitHubClient } from "./lib/github-api";
-import { checkObjectStorage } from "./lib/object-store/settings";
+import { defaultStorageFolder, inspectObjectStorage } from "./lib/object-store/settings";
 import { assertSafeGitHubBranch, assertSafeGitHubRepositoryCoordinates } from "./lib/github-config";
 import { decodeV4RemoteConfig, decodeV4RemoteHead } from "./lib/v4/remote-index";
 import { V4_CONFIG_PATH, V4_HEAD_PATH, effectiveV4PathLayout, expectedV4PathLayout } from "./lib/v4/protocol-types";
@@ -9,9 +9,21 @@ import { V4_CONFIG_PATH, V4_HEAD_PATH, effectiveV4PathLayout, expectedV4PathLayo
 import FastSync from "./main";
 import { assertPluginSettingsRuntimeSafe, assertPluginSettingsSavable } from "./lib/plugin-settings-validation";
 import { SettingsFileError } from "./lib/settings-storage";
+import { UnsavedSettingsModal } from "./views/unsaved-settings";
+import { randomBytes } from "./lib/bytes";
 import { createDebugPayload } from "./lib/debug";
 import { V4_NETWORK_VAULT_WARNING } from "./lib/v4/network-storage";
 import { V4_DEFAULT_PBKDF2_ITERATIONS, V4_MAX_PBKDF2_ITERATIONS, V4_MIN_NEW_PBKDF2_ITERATIONS } from "./lib/v4/kdf-policy";
+
+/** For vaults that do not exist yet; joining one with a shorter passphrase is always possible. */
+const MIN_NEW_PASSPHRASE_LENGTH = 12
+/** Without characters that look alike. */
+const PASSPHRASE_CHARACTERS = "abcdefghijkmnpqrstuvwxyz23456789"
+
+function generatePassphrase(): string {
+  const characters = [...randomBytes(25)].map(byte => PASSPHRASE_CHARACTERS[byte % PASSPHRASE_CHARACTERS.length]).join("")
+  return characters.match(/.{5}/gu)!.join("-")
+}
 
 // Validation errors can contain user-supplied regex source or other sensitive text.
 // Match only known error categories and show fixed, secret-free recovery guidance.
@@ -39,10 +51,13 @@ function settingsSaveValidationHint(error: unknown): string {
     return "Check Bucket: use the existing bucket's name, in lowercase letters, digits, dots and hyphens."
   }
   if (message === "Invalid object store prefix.") {
-    return "Check Folder: enter a name such as obsidian-sync."
+    return "Check Folder: enter a name such as obsidian-sync/my-vault."
   }
   if (message === "Device ID is required.") {
     return "Enter a Device ID for this Obsidian vault. Keep it unique per device, then Save changes."
+  }
+  if (message.includes("Keep old versions")) {
+    return "Check Keep old versions: enter a whole number of days, at least 1."
   }
   if (error instanceof SyntaxError) {
     return "Check Ignore-path regex: correct the invalid regular expression."
@@ -167,27 +182,83 @@ export class SettingTab extends PluginSettingTab {
     owner: string; repo: string; branch: string; token: string; mode: PluginSettings["encryptionMode"]
   }> | null = null
 
-  private storageCheckResult = ""
+  private storageCheck = { message: "", problem: false }
+  private storageCheckMessageEl: HTMLElement | null = null
+  /** Second entry of the storage passphrase. Never stored. */
+  private repeatedPassphrase = ""
+  /** The last one that was generated here, for as long as it has to be written down. */
+  private generatedPassphrase = ""
+  private passphraseShown = false
+  private shown = false
+  private unsavedModal: UnsavedSettingsModal | null = null
+
+  /** Updates in place: drawing the page again would lose the scroll position and the focus. */
+  private showStorageCheck(message: string, problem = false): void {
+    this.storageCheck = { message, problem }
+    this.storageCheckMessageEl?.setText(message)
+    if (problem) this.storageCheckMessageEl?.addClass("is-problem")
+    else this.storageCheckMessageEl?.removeClass("is-problem")
+  }
 
   /** The result is shown only while the checked values are still in the form. */
   private async testObjectStorage(): Promise<void> {
     const draft = this.tempSettings
     if (!draft || this.connectionCheckBusy) return
+    if (!draft.s3EncryptionPassphrase) {
+      this.showStorageCheck("Enter an encryption passphrase before testing.", true)
+      return
+    }
     const snapshot = JSON.stringify(draft)
     const generation = ++this.connectionCheckGeneration
     this.connectionCheckBusy = true
-    this.storageCheckResult = "Checking storage…"
-    this.display()
-    const result = draft.s3EncryptionPassphrase ? await checkObjectStorage(draft) : "Enter an encryption passphrase before testing."
+    this.showStorageCheck("Checking storage…")
+    const check = await inspectObjectStorage(draft)
     if (generation !== this.connectionCheckGeneration || !this.tempSettings) return
     this.connectionCheckBusy = false
-    this.storageCheckResult = JSON.stringify(this.tempSettings) === snapshot ? result : "Settings changed during the check. Test again."
-    this.display()
+    if (JSON.stringify(this.tempSettings) !== snapshot) {
+      this.showStorageCheck("Settings changed during the check. Test again.", true)
+      return
+    }
+    const weak = check.usable && !check.vault ? this.newPassphraseProblem(draft) : undefined
+    this.showStorageCheck(weak ? `Storage works and is empty. ${weak}` : check.message, !check.usable || !!weak)
+  }
+
+  private newPassphraseProblem({ s3EncryptionPassphrase: passphrase }: PluginSettings): string | undefined {
+    if (passphrase.length < MIN_NEW_PASSPHRASE_LENGTH) return `A new vault needs a passphrase of at least ${MIN_NEW_PASSPHRASE_LENGTH} characters.`
+    return passphrase === this.repeatedPassphrase ? undefined : "For a new vault, type the same passphrase in both fields. A typing mistake would make the data unreadable."
+  }
+
+  /** A new vault is encrypted for good with what was typed, so a weak or mistyped passphrase is refused. */
+  private storagePassphraseProblem(draft: PluginSettings): string | undefined {
+    const target = ["storageProvider", "s3Endpoint", "s3Bucket", "s3Prefix", "s3EncryptionPassphrase"] as const
+    if (draft.storageProvider !== "s3" || !draft.s3EncryptionPassphrase || target.every(key => draft[key] === this.plugin.settings[key])) return undefined
+    return this.newPassphraseProblem(draft)
+  }
+
+  /** One that opens the vault already in the folder is always accepted. */
+  private async problemUnlessJoining(draft: PluginSettings, problem: string): Promise<string | undefined> {
+    const check = await inspectObjectStorage(draft)
+    if (check.vault) return undefined
+    return check.usable ? problem : `${check.message} Until storage confirms that the passphrase opens an existing vault, the rules for a new one apply. ${problem}`
+  }
+
+  private async copyPassphrase(): Promise<void> {
+    const passphrase = this.tempSettings?.s3EncryptionPassphrase
+    if (!passphrase) {
+      new Notice("Sync: Enter or generate a passphrase first.")
+      return
+    }
+    try {
+      await navigator.clipboard.writeText(passphrase)
+      new Notice("Sync: Passphrase copied. Store it in a password manager.")
+    } catch {
+      new Notice("Sync: The passphrase could not be copied. Select Show and write it down.")
+    }
   }
 
   private displayObjectStorageSettings(set: HTMLElement): void {
     const field = (name: string, description: string, key: "s3Endpoint" | "s3Bucket" | "s3Region" | "s3Prefix" | "s3AccessKeyId" | "s3SecretAccessKey", placeholder: string): void => {
-      new Setting(set).setName(name).setDesc(description).addText(text => {
+      new Setting(set).setName(name).setDesc(description).setClass("github-sync-settings-storage-field").addText(text => {
         if (key === "s3SecretAccessKey") text.inputEl.type = "password"
         text.setPlaceholder(placeholder).setValue(this.tempSettings![key]).onChange(value => {
           this.tempSettings![key] = value.trim()
@@ -195,33 +266,69 @@ export class SettingTab extends PluginSettingTab {
         })
       })
     }
-    field("Endpoint", "S3 address from your provider, such as Supabase Storage or Cloudflare R2.", "s3Endpoint", "https://…")
+    field("Endpoint", "S3 address from your provider. Supabase: https://<project>.storage.supabase.co/storage/v1/s3. Cloudflare R2: https://<account-id>.r2.cloudflarestorage.com.", "s3Endpoint", "https://…")
     field("Bucket", "An existing private bucket.", "s3Bucket", "my-vault")
-    field("Folder", "Use a separate folder for each vault, and the same one on all devices of a vault.", "s3Prefix", "obsidian-sync")
+    field("Folder", "One folder for each vault. On another device of the same vault, enter exactly the folder that the first device uses.", "s3Prefix", "obsidian-sync/my-vault")
     field("Access key ID", "Limit this key to the bucket if your provider allows it.", "s3AccessKeyId", "")
     field("Secret access key", "Kept in Obsidian's secure storage, not in the plugin's data file.", "s3SecretAccessKey", "")
     field("Region", "Keep auto unless your provider requires a specific region.", "s3Region", "auto")
-    new Setting(set)
-      .setName("Encryption passphrase")
-      .setDesc("Object storage is always encrypted and has its own passphrase. Use the same one on every device. Without it the data cannot be recovered.")
+
+    const inputs: HTMLInputElement[] = []
+    const passphrase = new Setting(set).setName("Encryption passphrase").setClass("github-sync-settings-passphrase")
+    let showButton: ButtonComponent | undefined
+    const show = (shown: boolean): void => {
+      this.passphraseShown = shown
+      showButton?.setButtonText(shown ? "Hide" : "Show")
+      for (const input of inputs) input.type = shown ? "text" : "password"
+      const generated = !!this.generatedPassphrase && this.tempSettings!.s3EncryptionPassphrase === this.generatedPassphrase
+      passphrase.setDesc(generated
+        ? "This passphrase was generated for you. Copy it to a password manager or write it down now. You need it on every other device, and without it the data cannot be recovered."
+        : `Object storage is always encrypted and has its own passphrase. Use the same one on every device. At least ${MIN_NEW_PASSPHRASE_LENGTH} characters for a new vault. It cannot be changed later, and without it the data cannot be recovered.`)
+    }
+    passphrase
       .addText(text => {
-        text.inputEl.type = "password"
+        inputs.push(text.inputEl)
         text.setValue(this.tempSettings!.s3EncryptionPassphrase).onChange(value => {
           this.tempSettings!.s3EncryptionPassphrase = value
+          show(this.passphraseShown)
           this.updateDirtyState()
         })
       })
+      .addButton(button => {
+        showButton = button.setButtonText("Show")
+        button.onClick(() => show(!this.passphraseShown))
+      })
+      .addButton(button => button.setButtonText("Copy").onClick(() => { void this.copyPassphrase() }))
+    // A saved passphrase may be the only copy of the one that opens the vault.
+    if (!this.plugin.settings.s3EncryptionPassphrase) {
+      passphrase.addButton(button => button.setButtonText("Generate").onClick(() => {
+        const generated = this.generatedPassphrase = generatePassphrase()
+        this.tempSettings!.s3EncryptionPassphrase = this.repeatedPassphrase = generated
+        for (const input of inputs) input.value = generated
+        show(true)
+        this.updateDirtyState()
+      }))
+    }
+    new Setting(set)
+      .setName("Repeat passphrase")
+      .setClass("github-sync-settings-passphrase")
+      .setDesc("Needed only for a new vault. Leave it as it is to join an existing one.")
+      .addText(text => {
+        inputs.push(text.inputEl)
+        text.setValue(this.repeatedPassphrase).onChange(value => { this.repeatedPassphrase = value })
+      })
+    show(this.passphraseShown)
     new Setting(set)
       .setName("Storage check")
-      .setDesc("Tests access, safe concurrent writes and the passphrase. Creates and removes two tiny test files.")
+      .setDesc("Tests access, safe concurrent writes and the passphrase, and tells whether the folder already holds a vault. Creates and removes two tiny test files.")
       .addButton(button => button
         .setButtonText("Test storage")
-        .setDisabled(this.connectionCheckBusy)
         .onClick(() => { void this.testObjectStorage() }))
-    set.createEl("p", { cls: "setting-item-description", text: this.storageCheckResult || "Not checked. Run this before the first Sync." })
+    this.storageCheckMessageEl = set.createEl("p", { cls: "github-sync-settings-check", attr: { role: "status" } })
+    this.showStorageCheck(this.storageCheck.message || "Not checked. Run this before the first sync.", this.storageCheck.problem)
     new Setting(set)
       .setName("Keep old versions (days)")
-      .setDesc("Every sync keeps the replaced versions, so storage grows. Versions newer than this always stay restorable; older ones are removed only when you clean up.")
+      .setDesc("Every sync keeps the replaced versions, so storage grows. Versions newer than this can always be restored from Sync Center; older ones are removed only when you clean up.")
       .addText(text => {
         text.inputEl.type = "number"
         text.inputEl.min = "1"
@@ -290,8 +397,7 @@ export class SettingTab extends PluginSettingTab {
     const generation = ++this.connectionCheckGeneration
     this.connectionCheckFields = fields
     this.connectionCheckBusy = true
-    this.connectionCheckResult = "Checking repository and branch (read-only)…"
-    this.display()
+    this.showConnectionCheck("Checking repository and branch (read-only)…")
 
     let result: string
     const invalidFields = connectionCheckValidationHint(fields)
@@ -335,9 +441,13 @@ export class SettingTab extends PluginSettingTab {
     }
     if (generation !== this.connectionCheckGeneration || !this.tempSettings) return
     this.connectionCheckBusy = false
-    this.connectionCheckResult = this.matchesConnectionCheck(fields)
-      ? result : "Connection settings changed during the check. Test again."
-    this.display()
+    this.showConnectionCheck(this.matchesConnectionCheck(fields) ? result : "Connection settings changed during the check. Test again.")
+  }
+
+  private showConnectionCheck(message: string): void {
+    this.connectionCheckResult = message
+    this.connectionCheckMessageEl?.setText(message)
+    this.connectionCheckButton?.setDisabled(this.connectionCheckBusy)
   }
 
   constructor(app: App, plugin: FastSync) {
@@ -357,7 +467,7 @@ export class SettingTab extends PluginSettingTab {
   private runSavedSettingsManualAction(action: () => void): void {
     if (!this.tempSettings) return
     if (this.settingsSavePending || this.isDirty()) {
-      new Notice("GitHub Sync: Save or discard pending settings changes before syncing.")
+      new Notice("Sync: Save or discard pending settings changes before syncing.")
       return
     }
     action()
@@ -369,9 +479,7 @@ export class SettingTab extends PluginSettingTab {
       this.connectionCheckGeneration++
       this.connectionCheckBusy = false
       this.connectionCheckFields = null
-      this.connectionCheckResult = "Connection settings changed. Test again."
-      this.connectionCheckMessageEl?.setText(this.connectionCheckResult)
-      this.connectionCheckButton?.setDisabled(false)
+      this.showConnectionCheck("Connection settings changed. Test again.")
     }
     if (!this.bannerEl) return
     this.bannerEl.empty()
@@ -384,44 +492,19 @@ export class SettingTab extends PluginSettingTab {
       const saveBtn = btnContainer.createEl("button", { text: "Save changes", cls: "mod-cta" })
       saveBtn.disabled = this.settingsSavePending
       saveBtn.onclick = async () => {
-        if (!this.tempSettings || this.settingsSavePending) return
-        const draft = this.tempSettings
-        const draftSnapshot = JSON.stringify(draft)
-        const nextSettings = JSON.parse(draftSnapshot) as PluginSettings
-        try {
-          assertPluginSettingsSavable(nextSettings)
-        } catch (error) {
-          new Notice(`GitHub Sync: Settings not saved. ${settingsSaveValidationHint(error)}`)
-          return
-        }
-        this.settingsSavePending = true
-        saveBtn.disabled = true
-        discardBtn.disabled = true
-        try {
-          await this.plugin.saveSettings(nextSettings)
-          this.plugin.updateStatusBar()
-          new Notice("GitHub Sync: Settings saved")
-          // Preserve edits made while an asynchronous save was in progress.
-          if (this.tempSettings === draft) {
-            if (JSON.stringify(draft) === draftSnapshot) {
-              this.tempSettings = JSON.parse(JSON.stringify(this.plugin.settings)) as PluginSettings
-            }
-            this.display()
-          }
-        } catch (error) {
-          // Other secure-storage and persistence errors can contain credential values.
-          new Notice(error instanceof SettingsFileError ? `GitHub Sync: ${error.message}` : "GitHub Sync: Settings not saved. Review the values and secure storage before retrying. If Recovery is active, resolve it first.")
-        } finally {
-          this.settingsSavePending = false
-          this.updateDirtyState()
-        }
+        if (this.settingsSavePending) return
+        const saving = this.saveDraft()
+        saveBtn.disabled = this.settingsSavePending
+        discardBtn.disabled = this.settingsSavePending
+        const reason = await saving
+        new Notice(`Sync: ${reason ?? "Settings saved"}`, reason ? 10_000 : undefined)
       }
 
       const discardBtn = btnContainer.createEl("button", { text: "Discard", cls: "mod-warning" })
       discardBtn.disabled = this.settingsSavePending
       discardBtn.onclick = () => {
         if (this.settingsSavePending) return
-        this.tempSettings = JSON.parse(JSON.stringify(this.plugin.settings))
+        this.tempSettings = null
         this.display()
       }
     } else {
@@ -429,16 +512,81 @@ export class SettingTab extends PluginSettingTab {
     }
   }
 
+  /** Resolves with the reason, which is free of secrets, when the settings were not saved. */
+  private async saveDraft(): Promise<string | undefined> {
+    const draft = this.tempSettings
+    if (!draft) return undefined
+    if (this.plugin.unloaded) return "Settings not saved. The plugin was turned off."
+    const draftSnapshot = JSON.stringify(draft)
+    const nextSettings = JSON.parse(draftSnapshot) as PluginSettings
+    try {
+      assertPluginSettingsSavable(nextSettings)
+    } catch (error) {
+      return `Settings not saved. ${settingsSaveValidationHint(error)}`
+    }
+    this.settingsSavePending = true
+    let saved = false
+    try {
+      const problem = this.storagePassphraseProblem(nextSettings)
+      const refusal = problem && await this.problemUnlessJoining(nextSettings, problem)
+      if (refusal) return `Settings not saved. ${refusal}`
+      await this.plugin.saveSettings(nextSettings)
+      saved = true
+      this.plugin.updateStatusBar()
+      if (this.generatedPassphrase && nextSettings.s3EncryptionPassphrase === this.generatedPassphrase) {
+        new Notice("Sync: Store your new encryption passphrase now if you have not done so. You need it on every other device. Show and Copy are next to it in Settings.", 15_000)
+      }
+      // Preserve edits made while an asynchronous save was in progress.
+      if (this.tempSettings === draft && JSON.stringify(draft) === draftSnapshot) this.tempSettings = null
+      return undefined
+    } catch (error) {
+      if (error instanceof SettingsFileError) return error.message
+      // Other secure-storage and persistence errors can contain credential values.
+      return "Settings not saved. Review the values and secure storage before retrying. If Recovery is active, resolve it first."
+    } finally {
+      this.settingsSavePending = false
+      if (this.shown) {
+        if (saved) this.display()
+        else this.updateDirtyState()
+      } else this.askAboutUnsavedSettings()
+    }
+  }
+
+  /** Invalid or unfinished settings must not be saved without asking, and typed ones must not get lost. */
+  private askAboutUnsavedSettings(): void {
+    if (!this.isDirty() || this.unsavedModal) return
+    this.unsavedModal = new UnsavedSettingsModal(this.app, {
+      save: () => this.saveDraft(),
+      discard: () => { this.tempSettings = null },
+      edit: () => {
+        // Not part of the public API; without it the draft still waits in Settings.
+        const { setting } = this.app as App & { setting?: { open?(): void; openTabById?(id: string): void } }
+        setting?.open?.()
+        setting?.openTabById?.(this.plugin.manifest.id)
+      },
+      closed: () => { this.unsavedModal = null },
+    })
+    this.unsavedModal.open()
+  }
+
   override hide(): void {
+    this.shown = false
     this.connectionCheckGeneration++
     this.connectionCheckBusy = false
     this.connectionCheckResult = ""
-    this.storageCheckResult = ""
+    this.storageCheck = { message: "", problem: false }
+    this.storageCheckMessageEl = null
     this.connectionCheckFields = null
     this.connectionCheckMessageEl = null
     this.connectionCheckButton = null
     this.plugin.clipboardReadTip = ""
-    this.tempSettings = null
+    this.passphraseShown = false
+    if (this.settingsSavePending) return
+    if (this.isDirty() && !this.plugin.unloaded) this.askAboutUnsavedSettings()
+    else {
+      this.tempSettings = null
+      this.generatedPassphrase = ""
+    }
   }
 
   /**
@@ -506,6 +654,7 @@ export class SettingTab extends PluginSettingTab {
         .setButtonText("Use the other settings")
         .onClick(() => {
           this.tempSettings = this.plugin.withOutsideSettings(this.tempSettings!)
+          if (!this.tempSettings.s3EncryptionPassphrase) this.repeatedPassphrase = ""
           this.display()
         }))
       .addButton(button => button
@@ -519,9 +668,8 @@ export class SettingTab extends PluginSettingTab {
 
   private displayGitHubSettings(set: HTMLElement): void {
     new Setting(set)
-      .setName("GitHub Connection Settings")
+      .setName("GitHub connection")
       .setHeading()
-      .setClass("github-sync-settings-header")
 
     const apiInfoDiv = set.createDiv("obsidian-github-sync-multi-platform-settings")
     const table = apiInfoDiv.createEl("table", { cls: "obsidian-github-sync-multi-platform-settings-openapi" })
@@ -621,9 +769,8 @@ export class SettingTab extends PluginSettingTab {
     // Section 3: Encryption Settings
     // ==========================================
     new Setting(set)
-      .setName("Encryption Settings")
+      .setName("Encryption")
       .setHeading()
-      .setClass("github-sync-settings-header")
 
     new Setting(set)
       .setName("Encrypted sync")
@@ -670,24 +817,24 @@ export class SettingTab extends PluginSettingTab {
   display(): void {
     const { containerEl: set } = this
 
+    const scrollTop = set.scrollTop
     set.empty()
 
+    this.shown = true
+    this.unsavedModal?.dismiss()
     if (!this.tempSettings) {
-      this.tempSettings = JSON.parse(JSON.stringify(this.plugin.settings))
+      this.tempSettings = JSON.parse(JSON.stringify(this.plugin.settings)) as PluginSettings
+      // One that was saved while GitHub was in use has not been checked yet.
+      this.repeatedPassphrase = this.tempSettings.storageProvider === "s3" ? this.tempSettings.s3EncryptionPassphrase : ""
     }
 
-    this.bannerEl = set.createDiv()
+    this.bannerEl = set.createDiv({ cls: "github-sync-settings-banner" })
     this.updateDirtyState()
     this.displayOutsideChange(set)
 
     // ==========================================
     // Section 1: General Settings
     // ==========================================
-    new Setting(set)
-      .setName("General Settings")
-      .setHeading()
-      .setClass("github-sync-settings-header")
-
     new Setting(set)
       .setName("Enable synchronization")
       .setDesc("After closing, your notes will not be synced.")
@@ -719,16 +866,22 @@ export class SettingTab extends PluginSettingTab {
     new Setting(set)
       .setName("Storage")
       .setHeading()
-      .setClass("github-sync-settings-header")
     new Setting(set)
       .setName("Sync storage")
-      .setDesc("Where the synced vault is kept. Each choice has its own remote copy: after switching, the next Sync uploads this vault there and leaves the old copy unchanged.")
+      .setDesc("Where the synced vault is kept. Each choice has its own remote copy: after switching, the next sync combines this vault with what is stored there and leaves the old copy unchanged.")
       .addDropdown(dropdown => dropdown
         .addOption("github", "GitHub repository")
         .addOption("s3", "S3-compatible storage (Supabase, Cloudflare R2, …)")
         .setValue(this.tempSettings!.storageProvider)
         .onChange(value => {
-          this.tempSettings!.storageProvider = value === "s3" ? "s3" : "github"
+          const draft = this.tempSettings!
+          draft.storageProvider = value === "s3" ? "s3" : "github"
+          if (value === "s3" && !draft.s3Bucket && draft.s3Prefix === DEFAULT_SETTINGS.s3Prefix) {
+            draft.s3Prefix = defaultStorageFolder(this.app.vault.getName())
+          } else if (value !== "s3" && !draft.s3Bucket && draft.s3Prefix === defaultStorageFolder(this.app.vault.getName())) {
+            // Only looking at the other choice is not a change.
+            draft.s3Prefix = this.plugin.settings.s3Prefix
+          }
           this.display()
         }))
     if (objectStorage) this.displayObjectStorageSettings(set)
@@ -736,7 +889,7 @@ export class SettingTab extends PluginSettingTab {
 
     new Setting(set)
       .setName("Device ID (this Obsidian vault)")
-      .setDesc("Local identity for sync history and conflict copies; not the GitHub repository name. New installs get a random ID. Keep a different ID on each device. Changing a saved ID resets local sync tracking on next Sync; change a copied Vault's ID before its first Sync, then keep it stable.")
+      .setDesc(`Identifies this device in sync history and conflict copies${objectStorage ? "" : "; it is not the GitHub repository name"}. New installs get a random ID. Keep a different ID on each device. Changing a saved ID resets local sync tracking on next Sync; change a copied Vault's ID before its first Sync, then keep it stable.`)
       .addText((text) =>
         text
           .setPlaceholder("Enter a device ID (e.g., laptop-notes)")
@@ -753,9 +906,8 @@ export class SettingTab extends PluginSettingTab {
     // Section 4: Manual & Force Operations
     // ==========================================
     new Setting(set)
-      .setName("Manual & Force Operations")
+      .setName("Manual sync and force")
       .setHeading()
-      .setClass("github-sync-settings-header")
 
     new Setting(set)
       .setName("Manual sync")
@@ -795,9 +947,8 @@ export class SettingTab extends PluginSettingTab {
     // Section 5: Automation & Exclusions
     // ==========================================
     new Setting(set)
-      .setName("Automation & Exclusions")
+      .setName("Automation and exclusions")
       .setHeading()
-      .setClass("github-sync-settings-header")
 
     new Setting(set)
       .setName("Sync when Obsidian opens")
@@ -862,34 +1013,8 @@ export class SettingTab extends PluginSettingTab {
       )
 
     new Setting(set)
-      .setName("Sync .obsidian configuration")
-      .setDesc("Sync eligible files in .obsidian. The sync plugin's own directory is always excluded.")
-      .addToggle((toggle) =>
-        toggle.setValue(this.tempSettings!.syncObsidianConfig).onChange((value) => {
-          this.tempSettings!.syncObsidianConfig = value
-          this.updateDirtyState()
-        })
-      )
-
-    new Setting(set)
-      .setName("Sync bookmarks")
-      .setDesc("Sync .obsidian/bookmarks.json independently of the other .obsidian settings.")
-      .addToggle((toggle) =>
-        toggle.setValue(this.tempSettings!.syncBookmarks).onChange((value) => {
-          this.tempSettings!.syncBookmarks = value
-          this.updateDirtyState()
-        })
-      )
-
-    new Setting(set)
-      .setName("Sync installed plugins")
-      .setDesc("Sync other .obsidian/plugins directories. In plaintext mode these files and settings are visible in GitHub.")
-      .addToggle((toggle) =>
-        toggle.setValue(this.tempSettings!.syncPlugins).onChange((value) => {
-          this.tempSettings!.syncPlugins = value
-          this.updateDirtyState()
-        })
-      )
+      .setName("Obsidian configuration")
+      .setDesc("Hidden folders are not synced. This includes .obsidian with your settings, themes, plugins and bookmarks.")
 
     new Setting(set)
       .setName("Abort when too many files change")
@@ -927,9 +1052,8 @@ export class SettingTab extends PluginSettingTab {
     // Section 6: Support & Debug
     // ==========================================
     new Setting(set)
-      .setName("Support & Debug")
+      .setName("Support and debugging")
       .setHeading()
-      .setClass("github-sync-settings-header")
 
     new Setting(set)
       .setName("Verbose console logging")
@@ -986,5 +1110,6 @@ export class SettingTab extends PluginSettingTab {
     })
     const kofiImg = kofiLink.createEl("img", { cls: "kofi-img" })
     kofiImg.src = KofiImage
+    set.scrollTop = scrollTop
   }
 }

@@ -394,7 +394,7 @@ test("F7 files that sync itself writes or deletes are not queued as edits", asyn
 })
 
 test("F7 the answer to a conflict decides which version every device gets", async () => {
-  for (const [button, winner] of [["Use local", "computer"], ["Use remote", "phone"]] as const) {
+  for (const [button, winner] of [["Keep this device's version", "computer"], ["Use storage version", "phone"]] as const) {
     await withHost({ syncOnStartup: true, conflictPolicy: "ask" }, async (host, phone) => {
       await synced(host)
       phone.write("start.md", "phone")

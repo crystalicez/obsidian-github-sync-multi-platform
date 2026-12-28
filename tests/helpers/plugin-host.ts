@@ -11,6 +11,7 @@ type VaultEvent = (file: TFile | TFolder, oldPath?: string) => void
 
 /** A vault folder that reports changes in the order Obsidian does. Two hosts can share one. */
 export class HostVault extends MemoryVault {
+  getName(): string { return "Notes" }
   private readonly listeners = new Map<string, Set<VaultEvent>>()
 
   constructor() {

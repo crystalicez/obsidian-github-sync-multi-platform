@@ -50,7 +50,7 @@ export class StorageCleanupModal extends Modal {
   private fail(error: unknown): void {
     // Errors raised by the storage layer are free of credentials and response text.
     const message = `Cleanup stopped. ${error instanceof Error ? error.message : "Try again."} Your current files are unaffected.`
-    if (this.closed) new Notice(`GitHub Sync: ${message}`)
+    if (this.closed) new Notice(`Storage cleanup: ${message}`)
     else this.show([message])
   }
 
@@ -72,7 +72,7 @@ export class StorageCleanupModal extends Modal {
 
   private async apply(plan: CleanupPlan): Promise<void> {
     if (this.plugin.isSyncInProgress) {
-      new Notice("GitHub Sync: Wait for the current sync to finish, then clean up.")
+      new Notice("Storage cleanup: Wait for the current sync to finish, then clean up.")
       return
     }
     this.show(["Cleaning up…"])
@@ -84,7 +84,7 @@ export class StorageCleanupModal extends Modal {
         `Done. Freed ${formatStorageSize(plan.deletableBytes)}.`,
         ...(repacked ? [] : ["Another sync ran at the same time, so files were not stored more compactly. Clean up again to do that."]),
       ]
-      if (this.closed) new Notice(`GitHub Sync: Storage cleanup. ${result.join(" ")}`)
+      if (this.closed) new Notice(`Storage cleanup: ${result.join(" ")}`)
       else this.show(result)
     } catch (error) {
       this.fail(error)

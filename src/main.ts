@@ -21,6 +21,8 @@ import { formatV4ActiveSyncStatus } from "./lib/v4/status";
 import { V4SyncCenterView, V4_SYNC_CENTER_VIEW } from "./views/sync-center";
 import { V4ReencryptionWizardModal } from "./views/reencryption-wizard";
 import { StorageCleanupModal } from "./views/storage-cleanup";
+import { renderForceConfirm } from "./views/force-confirm";
+import { remoteName } from "./views/format";
 
 
 const UNREADABLE_SETTINGS = "GitHub Sync: The saved settings could not be read, so sync is off. Your notes are safe and the settings file was not changed. Restart Obsidian to try again, or enter your settings again and save them."
@@ -89,7 +91,7 @@ export default class FastSync extends Plugin {
   /** Synchronously checked by the Re-encryption arming gate before disk I/O. */
   isSettingsSaveInProgress(): boolean { return this.settingsSaveInProgress }
   get settingsSaveGeneration(): number { return this.settingsSaveAttemptGeneration }
-  private unloaded = false
+  unloaded = false
   private recoveryReadOnlyCommandInProgress = false
   private stagedRecoveryModal: Modal | null = null
   private recoveryReadOnlyEpoch = 0
@@ -289,6 +291,16 @@ export default class FastSync extends Plugin {
       id: "sync-all-files",
       name: "GitHub Sync: Sync",
       callback: () => this.runManualSyncFromUi(),
+    })
+
+    this.addCommand({
+      id: "stop-sync",
+      name: "GitHub Sync: Stop current sync",
+      checkCallback: checking => {
+        if (!this.v4Runtime?.isSyncing || this.v4Runtime.progressSnapshot.finishing) return false
+        if (!checking) this.v4Runtime.cancelSync()
+        return true
+      },
     })
 
     this.addCommand({
@@ -1195,53 +1207,8 @@ export default class FastSync extends Plugin {
       const branch = objectStorage ? confirmedSettings.s3Prefix : confirmedSettings.githubBranch
       const localFileCount = confirmedLocalFiles.length
 
-      const title = operation === "forcePush" ? "Force push local vault to remote?" : "Force pull remote vault to local?";
-      const message = operation === "forcePush"
-        ? "Make the remote repository exactly match this local vault. Remote files not present locally will be deleted."
-        : "Make this local vault exactly match the remote repository. Local synced files not present remotely will be deleted.";
-
-      modal.titleEl.setText(title)
-      modal.contentEl.createEl("p", { text: message })
-      modal.contentEl.createEl("p", { text: `${objectStorage ? "Bucket" : "Repository"}: ${repo}` })
-      modal.contentEl.createEl("p", { text: `${objectStorage ? "Folder" : "Branch"}: ${branch}` })
-      modal.contentEl.createEl("p", { text: `Local vault files: ${localFileCount}` })
-      modal.contentEl.createEl("p", { text: "Drag the confirmation control fully to the right, then click the unlocked action button." })
-
-      const slider = modal.contentEl.createDiv({ cls: "github-sync-force-confirm-slider" })
-      const fill = slider.createDiv({ cls: "github-sync-force-confirm-fill" })
-      const handle = slider.createDiv({ cls: "github-sync-force-confirm-handle" })
-      const sliderLabel = handle.createEl("span", { text: operation === "forcePush" ? "Slide to unlock force push" : "Slide to unlock force pull" })
-      const unlockMessage = modal.contentEl.createEl("p", { text: "Unlocked. Review the target above, then click the force action button." })
-      unlockMessage.addClass("github-sync-force-confirm-unlocked")
-      unlockMessage.style.display = "none"
-
-      const buttons = modal.contentEl.createDiv()
-      buttons.createEl("button", { text: "Cancel" }).onclick = () => {
-        modal.close()
-        finish()
-      }
-      const confirmButton = buttons.createEl("button", { text: operation === "forcePush" ? "Force push" : "Force pull" })
-      confirmButton.addClass("mod-warning")
-      confirmButton.style.display = "none"
-
-      let dragging = false
-      let unlocked = false
-
-      const resetSlider = () => {
-        fill.style.width = "0%"
-        handle.style.transform = "translateX(0)"
-      }
-      const unlockConfirmButton = () => {
-        if (unlocked) return
-        unlocked = true
-        fill.style.width = "100%"
-        slider.addClass("is-complete")
-        sliderLabel.setText("Unlocked")
-        confirmButton.style.display = ""
-        unlockMessage.style.display = ""
-      }
       const runConfirmedOperation = () => {
-        if (resolved || !unlocked) return
+        if (resolved) return
         if (!stillConfirmed() || this.unloaded) {
           resolved = true
           modal.close()
@@ -1256,33 +1223,15 @@ export default class FastSync extends Plugin {
         else this.runSyncFromUi(() => confirmedRuntime.forcePull())
         finish()
       }
-      confirmButton.onclick = runConfirmedOperation
-      const setProgress = (clientX: number) => {
-        const rect = slider.getBoundingClientRect()
-        const progress = rect.width > 0 ? Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) : 0
-        fill.style.width = `${progress * 100}%`
-        handle.style.transform = `translateX(${progress * Math.max(0, rect.width - handle.offsetWidth)}px)`
-        if (progress >= 0.97) unlockConfirmButton()
-      }
-      slider.onpointerdown = (event: PointerEvent) => {
-        if (unlocked) return
-        dragging = true
-        slider.setPointerCapture?.(event.pointerId)
-        setProgress(event.clientX)
-      }
-      slider.onpointermove = (event: PointerEvent) => {
-        if (dragging && !unlocked) setProgress(event.clientX)
-      }
-      slider.onpointerup = (event: PointerEvent) => {
-        if (!dragging) return
-        dragging = false
-        slider.releasePointerCapture?.(event.pointerId)
-        if (!unlocked) resetSlider()
-      }
-      slider.onpointercancel = () => {
-        dragging = false
-        if (!unlocked) resetSlider()
-      }
+      renderForceConfirm(modal, {
+        operation, localFileCount, remoteName: remoteName(confirmedSettings), impact: confirmedRuntime.forceImpact(operation),
+        target: [`${objectStorage ? "Bucket" : "Repository"}: ${repo}`, `${objectStorage ? "Folder" : "Branch"}: ${branch}`],
+        onCancel: () => {
+          modal.close()
+          finish()
+        },
+        onConfirm: runConfirmedOperation,
+      })
       modal.open()
     })
   }

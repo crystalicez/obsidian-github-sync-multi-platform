@@ -14,7 +14,7 @@ test("status formats phase and separate directional counts", () => {
     push: { completed: 2, total: 7 },
   });
   assert.deepEqual(formatV4ActiveSyncStatus(snapshot), {
-    text: "⏳ GH Sync: Uploading · ↓10/10 ↑2/7",
+    text: "⏳ Sync: Uploading · ↓10/10 ↑2/7",
     title: "Uploading\nPath: Notes/project.md\nPull: 10/10 · remaining 0\nPush: 2/7 · remaining 5",
   });
 });
@@ -22,7 +22,7 @@ test("status formats phase and separate directional counts", () => {
 test("unknown totals never render as zero totals", () => {
   const snapshot = { ...createIdleV4Progress(), lifecycle: "active" as const, phase: "scanning-local" as const };
   const display = formatV4ActiveSyncStatus(snapshot);
-  assert.equal(display.text, "⏳ GH Sync: Scanning local…");
+  assert.equal(display.text, "⏳ Sync: Scanning local…");
   assert.doesNotMatch(display.title, /0\/0/u);
   assert.match(display.title, /Pull: 0\/\? · remaining unknown/u);
   assert.match(display.title, /Push: 0\/\? · remaining unknown/u);

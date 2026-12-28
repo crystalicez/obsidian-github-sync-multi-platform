@@ -28,7 +28,8 @@ import { V4GitMutationOutcomeUnknownError } from "./git-mutation-policy"
 import { resolveV4RateLimitDelay } from "./transport-policy"
 import { v4FailureGuidance } from "./status"
 import { expectedV4PathLayout, V4_FORMAT_VERSION, V4_CONFIG_PATH, V4_HEAD_PATH, type V4RemoteConfig, type V4StorageMode } from "./protocol-types"
-import { V4HistoryNotInitializedError, V4HistoryService } from "./history-service"
+import { V4HistoryNotInitializedError, V4HistoryService, type V4HistoryChange, type V4HistoryCommit } from "./history-service"
+import { saveV4HistoryVersion } from "./history-recovery"
 import { V4LocalTargetChangedError, type V4SessionVault } from "./local-io"
 import { V4SourceChangedError } from "./object-stream"
 import { ObjectStoreOutcomeUnknownError, ObjectStoreUnreachableError } from "../object-store/types"
@@ -54,6 +55,7 @@ import {
 } from "./reencryption-candidate-ref-preflight"
 import { armV4ReencryptionSyncFence, assertV4ReencryptionSyncFenceClear, V4ReencryptionSyncFencedError, type V4ReencryptionSyncFenceReport } from "./reencryption-sync-fence"
 import type { V4InitiatorLocalReader } from "./reencryption-initiator-parity"
+import { v4ForceImpact, type V4ForceImpact } from "./force-impact"
 import { createV4StagingStore, type V4StagingStore } from "./staging-store"
 import { V4ProgressStore, type V4SyncPhase, type V4SyncProgressSnapshot } from "./progress"
 import { createV4RunDiagnostics } from "./run-diagnostics"
@@ -70,6 +72,9 @@ import { sanitizeV4SettingsForPersistence } from "./secrets"
 import { protectedV4InstalledSettings, resolveV4InstalledActiveIndexRoot, V4_INSTALLED_ACTIVE_ROUTE_PATH, V4InstalledActiveIndexRecoveryError, type V4InstalledActiveRouteObservation } from "./reencryption-installed-active-route"
 import { discoverV4InstalledSettingsIntent, V4_INSTALLED_CUTOVER_INTENT_PATH } from "./reencryption-installed-settings-cutover"
 import { discoverV4InstalledSecretIdentity, installedSecretReceiptRoot } from "./reencryption-installed-secret"
+import { askConflict } from "../../views/conflict-dialog"
+import { askToJoinVault } from "../../views/join-dialog"
+import { remoteName } from "../../views/format"
 import { V4_RUNTIME_INDEX_ROOT } from "./reencryption-index-root"
 import { inspectV4ReencryptionColdStartIndexRoute, type V4ReencryptionColdStartRouteReport } from "./reencryption-runtime-index-route"
 import { decodeV4ReencryptionCutoverCandidateManifest } from "./reencryption-cutover-candidate-manifest"
@@ -2393,6 +2398,8 @@ export class V4PluginRuntime {
   }
 
   manualSync(): Promise<unknown> { return this.coordinator.run({ operation: "normal", trigger: "manual" }) }
+  /** False when nothing is running or when the run can only be finished. */
+  cancelSync(): boolean { return !this.progressStore.snapshot.finishing && this.coordinator.cancelActive() }
   startupSync(): Promise<unknown> { return this.coordinator.run({ operation: "normal", trigger: "startup" }) }
   scheduledSync(): Promise<unknown> {
     if (this.reencryptionSyncFenced) return Promise.resolve({ status: "skipped", changedFiles: 0 })
@@ -2400,6 +2407,20 @@ export class V4PluginRuntime {
   }
   forcePush(allowThresholdOverride = false): Promise<unknown> { return this.coordinator.run({ operation: "forcePush", trigger: "forcePush", allowThresholdOverride }) }
   forcePull(allowThresholdOverride = false): Promise<unknown> { return this.coordinator.run({ operation: "forcePull", trigger: "forcePull", allowThresholdOverride }) }
+
+  /**
+   * Counts what a force operation would change with one look at the remote. Undefined when that is not
+   * enough, such as after a sync of another device.
+   */
+  async forceImpact(operation: "forcePush" | "forcePull"): Promise<V4ForceImpact | undefined> {
+    const { settings, githubClient: github } = this.plugin
+    // Hidden files are not part of the file list used below.
+    if (!github || this.disposed || this.coordinator.isSyncing || settings.syncObsidianConfig || settings.syncBookmarks || settings.syncPlugins) return undefined
+    const index = await loadV4LocalIndex(this.adapter, V4_INDEX_ROOT)
+    if (!index.remoteCommitSha || index.repoId !== this.repoId(settings) || index.deviceId !== settings.vault) return undefined
+    if ((await github.getGitRefOrNull())?.sha !== index.remoteCommitSha) return undefined
+    return v4ForceImpact(operation, index, this.plugin.app.vault.getFiles(), this.scopePredicate(settings))
+  }
 
   async createHistoryService(): Promise<V4HistoryService> {
     this.assertNotDisposed()
@@ -2411,6 +2432,22 @@ export class V4PluginRuntime {
       ? await this.keyringForConfig(config, await this.passphraseFor(this.plugin.githubClient, this.plugin.settings))
       : undefined
     return new V4HistoryService({ github: this.plugin.githubClient, config, keyring })
+  }
+
+  /** Saves an old version as a new file and returns its path. */
+  async saveHistoryVersion(service: V4HistoryService, commit: V4HistoryCommit, change: V4HistoryChange, options: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void } = {}): Promise<string> {
+    this.assertNotDisposed()
+    const path = await saveV4HistoryVersion({
+      io: this.sessionVault(() => true), service, commit, change, ...options,
+      onProgress: (done, total) => {
+        options.onProgress?.(done, total)
+        this.assertNotDisposed()
+      },
+      createBinary: (path, bytes) => this.plugin.app.vault.createBinary(path, bytes.slice().buffer),
+    })
+    // Files that the plugin writes itself are otherwise not noticed as changes.
+    this.enqueueModify(path, Date.now())
+    return path
   }
 
   async fileIdForPath(path: string): Promise<string | null> {
@@ -2601,6 +2638,18 @@ export class V4PluginRuntime {
     return { config, source: "speculative-empty" }
   }
 
+  /** Object storage only: two vaults end up in one folder when both keep the same name for it. */
+  private async confirmJoin(github: V4RemoteClient, folder: string, inScope: (path: string) => boolean, signal: AbortSignal, syncedBefore: boolean): Promise<void> {
+    if (!github.describeVault) return
+    const localFiles = this.plugin.app.vault.getFiles().filter(file => inScope(file.path)).length
+    if (localFiles === 0) return
+    const stored = await github.describeVault()
+    if (!stored?.files) return
+    throwIfV4Aborted(signal)
+    const { files: storedFiles, ...details } = stored
+    if (!await askToJoinVault(this.plugin.app, { folder, storedFiles, localFiles, signal, syncedBefore, ...details })) throw new V4CancelledError("Joining the stored vault was not confirmed.")
+  }
+
   private async loadIndex(config: V4RemoteConfig, deviceId = this.plugin.settings.vault, root = V4_INDEX_ROOT): Promise<V4LocalIndex> {
     const loaded = this.matchingIndex(await loadV4LocalIndex(this.adapter, root), config, deviceId)
     if (loaded) return loaded
@@ -2611,11 +2660,14 @@ export class V4PluginRuntime {
   /**
    * The index of one storage is set aside while another is in use. Without it, returning to a storage
    * would bring deleted notes back and turn edits into conflicts. `stored` is where it was kept.
+   * `syncedBefore` tells that this vault was synced with this storage, possibly under another device ID.
    */
-  private async openIndex(config: V4RemoteConfig, deviceId: string, root: string): Promise<{ index: V4LocalIndex; stored?: string }> {
+  private async openIndex(config: V4RemoteConfig, deviceId: string, root: string): Promise<{ index: V4LocalIndex; stored?: string; syncedBefore?: boolean }> {
     if (root !== V4_INDEX_ROOT) return { index: await this.loadIndex(config, deviceId, root) }
     const current = await loadV4LocalIndex(this.adapter, root)
-    if (current.repoId === config.repoId) return { index: this.matchingIndex(current, config, deviceId) ?? this.emptyIndex(config, deviceId) }
+    if (current.repoId === config.repoId) {
+      return { index: this.matchingIndex(current, config, deviceId) ?? this.emptyIndex(config, deviceId), syncedBefore: !!current.remoteCommitSha }
+    }
     const storedRoot = async (repoId: string): Promise<string> => `${V4_INDEX_ROOT}-other/${(await sha256Hex(utf8ToBytes(repoId))).slice(0, 32)}`
     if (current.repoId) await saveV4LocalIndex(this.adapter, await storedRoot(current.repoId), current)
     const stored = await storedRoot(config.repoId)
@@ -2946,6 +2998,7 @@ export class V4PluginRuntime {
     const runPatch = {
       operation: request.operation,
       trigger: request.trigger,
+      finishing: undefined,
       attempt: 1,
       currentPath: undefined,
       currentDirection: undefined,
@@ -2982,18 +3035,23 @@ export class V4PluginRuntime {
       trigger: request.trigger,
     })
     const restoreThrottling = pauseBackgroundThrottling()
+    /** An earlier attempt of this run may have published its changes. */
+    let maybeStored = false
     try {
       const activeRouteAtStart = await this.assertInstalledSyncRouteMayBeChecked(request.operation)
       if (this.uncVault && !this.networkStorageNoticeShown) {
         this.networkStorageNoticeShown = true
         new Notice(`GitHub Sync: UNC network vault detected. ${V4_NETWORK_VAULT_WARNING}`, 10000)
       }
-      if (!github) throw new V4DecisionRequiredError("The connection is not configured. Complete it in Settings.")
+      if (!github) throw new V4DecisionRequiredError(`${this.plugin.settings.storageProvider === "s3" ? "Storage" : "GitHub"} connection is not configured. Complete it in Settings.`)
       ;(github as unknown as { setV4AbortSignal?(signal?: AbortSignal): void }).setV4AbortSignal?.(signal)
       throwIfV4Aborted(signal)
       if (request.operation !== "forcePull") await this.confirmPublicRepository(github, settings, signal)
       let lastError: unknown
       let progressAttempt = 0
+      /** Answers for the files that were counted in the question, each bound to the content on both sides. */
+      const conflictAnswers = new Map<string, V4ConflictResolution>()
+      let joinConfirmed = false
       const runState: V4SyncRunState = { runId: toBase64Url(randomBytes(12)), conflictCopies: new Map(), conflictCopyStages: new Map() }
       for (let casAttempt = 1; casAttempt <= 3; casAttempt++) {
         // Conflict resolution and ignore scope may change after a losing CAS
@@ -3006,6 +3064,7 @@ export class V4PluginRuntime {
           progressAttempt++
           this.progressStore.update({
             phase: "checking-remote",
+            finishing: undefined,
             attempt: progressAttempt,
             currentPath: undefined,
             currentDirection: undefined,
@@ -3042,6 +3101,10 @@ export class V4PluginRuntime {
           // Without this, a recreated or replaced storage repository would look like mass deletion.
           if (index.remoteCommitSha && github.ownsCommit && !await github.ownsCommit(index.remoteCommitSha)) {
             index = this.emptyIndex(config, settings.vault)
+          }
+          if (request.operation === "normal" && !index.remoteCommitSha && !joinConfirmed) {
+            await this.confirmJoin(github, settings.s3Prefix, attemptScope, signal, !!opened.syncedBefore)
+            joinConfirmed = true
           }
           const previousShardStates = opened.stored && opened.index === index ? {} : v4LocalIndexShardStates(index)
           const recoveryNamespace = (await sha256Hex(utf8ToBytes(config.repoId))).slice(0, 32)
@@ -3131,7 +3194,14 @@ export class V4PluginRuntime {
             forceFullLocalHash: indexRoot !== V4_INDEX_ROOT && request.trigger === "manual",
             conflictPolicy: attemptSettings.conflictPolicy,
             abortChangePercent: attemptSettings.abortChangePercent,
-            askConflict: input => this.askConflict(input.path),
+            askConflict: async ({ path }, details) => {
+              const earlier = conflictAnswers.get(details.key)
+              if (earlier) return earlier
+              const similar = details.similar.filter(key => !conflictAnswers.has(key))
+              const { resolution, forAll } = await askConflict(this.plugin.app, { path, details, similar: similar.length, signal, remoteName: remoteName(settings) })
+              if (forAll) for (const key of [details.key, ...similar]) conflictAnswers.set(key, resolution)
+              return resolution
+            },
             includePath,
             runState,
             recoveryStore,
@@ -3148,6 +3218,10 @@ export class V4PluginRuntime {
             onDecryptionMeasured: milliseconds => {
               if (!Number.isFinite(milliseconds) || milliseconds < 0) return
               this.runDecryptionMs = (this.runDecryptionMs ?? 0) + milliseconds
+            },
+            onFinishing: () => {
+              maybeStored = request.operation === "normal"
+              this.progressStore.update({ finishing: true })
             },
             onProgress: patch => {
               if (patch.phase === "checking-remote") return
@@ -3212,13 +3286,15 @@ export class V4PluginRuntime {
           lastError = error
           if (error instanceof V4ChangeGuardError && !request.allowThresholdOverride && request.operation !== "normal") {
             this.progressStore.update({ phase: "blocked", currentPath: undefined, currentDirection: undefined })
-            const confirmed = await this.confirmThresholdOverride(error, request.operation)
+            const confirmed = await this.confirmThresholdOverride(error, request.operation, signal)
+            throwIfV4Aborted(signal)
             if (!confirmed) throw new V4DecisionRequiredError("Sync cancelled because the modification threshold was exceeded.")
             request.allowThresholdOverride = true
             casAttempt--
             continue
           }
           const publicationRace = isV4PublicationRaceError(error)
+          if (publicationRace && error.publicationOutcome === "not-published") maybeStored = false
           const recoveryReplan = error instanceof V4RecoveryReplanRequiredError && request.operation === "normal"
           if (casAttempt === 3 || (!publicationRace && !recoveryReplan)) {
             if (publicationRace && casAttempt === 3) {
@@ -3252,8 +3328,17 @@ export class V4PluginRuntime {
         this.plugin.disableWatch?.()
         this.progressStore.update({ phase: "blocked" })
       }
-      if (error instanceof V4CancelledError) return { changedFiles: 0 }
-      let retry = request.operation === "normal" && !this.coordinator.isAutomaticSyncPaused
+      // A stopped transfer can surface as a different error. The ones below describe files that need attention.
+      if (error instanceof V4CancelledError || (signal.aborted && !(error instanceof V4OpenEditorConflictError
+        || error instanceof V4ManualRecoveryRequiredError || error instanceof V4PublishedLocalApplyError))) {
+        this.waitingForNote = undefined
+        this.progressStore.finish("stopped")
+        if (!this.disposed) new Notice(maybeStored
+          ? `Sync stopped. Your files are safe. Some changes may already be stored in ${remoteName(settings)}. Select Sync now to finish.`
+          : "Sync stopped. Your files are safe. Automatic sync waits until you select Sync now.")
+        return { changedFiles: 0, cancelled: true }
+      }
+      let retry = request.operation === "normal" && !signal.aborted && !this.coordinator.isAutomaticSyncPaused
         ? retryAfterV4Failure(error, unfinished, this.progressStore.snapshot.phase) : undefined
       if (retry?.limited && ++this.otherFailures >= MAX_OTHER_FAILURES) retry = undefined
       if (retry && this.transferredBytes() >= LARGE_TRANSFER_BYTES) retry.longest = true
@@ -3310,7 +3395,7 @@ export class V4PluginRuntime {
       this.plugin.isSyncInProgress = false
       if (!this.disposed && !this.reencryptionSyncFenced) {
         this.plugin.enableWatch()
-        if (this.coordinator.pendingCount > 0 && this.progressStore.snapshot.lifecycle !== "failed") this.beginWaitingRun()
+        if (this.coordinator.pendingCount > 0 && !["failed", "stopped"].includes(this.progressStore.snapshot.lifecycle)) this.beginWaitingRun()
       }
     }
   }
@@ -3365,10 +3450,10 @@ export class V4PluginRuntime {
   private askUserToReviewPublishedMerge(error: V4PublishedLocalApplyError, safeMessage: string, guidance: string): void {
     const modal = new Modal(this.plugin.app)
     modal.titleEl.setText("GitHub Sync: Published Merge needs manual review")
-    modal.contentEl.createEl("p", { text: "GitHub accepted the new commit, but this device could not finish applying the merged note locally. The Local Index may still reference the older commit." })
+    modal.contentEl.createEl("p", { text: `The merged note is stored in ${remoteName(this.plugin.settings)}, but this device could not finish writing it locally. The local index may still refer to the older version.` })
     modal.contentEl.createEl("p", { text: `Affected note: ${error.targetPath}` })
     modal.contentEl.createEl("p", { text: `Published commit: ${error.publishedCommitSha}` })
-    modal.contentEl.createEl("p", { text: "Preserve the current Vault and remote branch. Back up the Vault, inspect all recently merged notes (some may already be written), compare the published commit, and resolve differences manually before retrying. Do not Force Push or Force Pull to dismiss this warning." })
+    modal.contentEl.createEl("p", { text: "Leave the vault and the stored data as they are. Back up the vault, inspect all recently merged notes (some may already be written), compare them with the published version in Sync Center, and resolve differences manually before retrying. Do not Force Push or Force Pull to dismiss this warning." })
     modal.contentEl.createEl("p", { text: guidance })
     const buttons = modal.contentEl.createDiv()
     buttons.createEl("button", { text: "Keep files unchanged" }).onclick = () => modal.close()
@@ -3405,29 +3490,8 @@ export class V4PluginRuntime {
     modal.open()
   }
 
-  private async askConflict(path: string): Promise<V4ConflictResolution> {
-    return new Promise(resolve => {
-      const modal = new Modal(this.plugin.app)
-      let settled = false
-      const finish = (resolution: V4ConflictResolution) => {
-        if (settled) return
-        settled = true
-        modal.close()
-        resolve(resolution)
-      }
-      modal.onClose = () => { if (!settled) { settled = true; resolve({ action: "ask" }) } }
-      modal.titleEl.setText("Resolve sync conflict")
-      modal.contentEl.createEl("p", { text: `Both local and remote changed: ${path}` })
-      const buttons = modal.contentEl.createDiv()
-      buttons.createEl("button", { text: "Keep both" }).onclick = () => finish({ action: "keep-local-copy-remote" })
-      buttons.createEl("button", { text: "Use local" }).onclick = () => finish({ action: "use-local" })
-      buttons.createEl("button", { text: "Use remote" }).onclick = () => finish({ action: "use-remote" })
-      buttons.createEl("button", { text: "Cancel" }).onclick = () => finish({ action: "ask" })
-      modal.open()
-    })
-  }
-
-  private async confirmThresholdOverride(error: V4ChangeGuardError, operation: "forcePush" | "forcePull"): Promise<boolean> {
+  private async confirmThresholdOverride(error: V4ChangeGuardError, operation: "forcePush" | "forcePull", signal: AbortSignal): Promise<boolean> {
+    throwIfV4Aborted(signal)
     return new Promise(resolve => {
       const modal = new Modal(this.plugin.app)
       let settled = false
@@ -3437,7 +3501,12 @@ export class V4PluginRuntime {
         modal.close()
         resolve(value)
       }
-      modal.onClose = () => { if (!settled) { settled = true; resolve(false) } }
+      const stop = () => finish(false)
+      signal.addEventListener("abort", stop, { once: true })
+      modal.onClose = () => {
+        signal.removeEventListener("abort", stop)
+        if (!settled) { settled = true; resolve(false) }
+      }
       modal.titleEl.setText("Modification threshold exceeded")
       modal.contentEl.createEl("p", { text: `${error.changePercent}% of logical files would change; the limit is ${error.thresholdPercent}%.` })
       modal.contentEl.createEl("p", { text: "Override the guard for this force operation only?" })

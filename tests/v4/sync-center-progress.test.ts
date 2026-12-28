@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { Notice, WorkspaceLeaf } from "obsidian";
+import { Notice, TFile, WorkspaceLeaf } from "obsidian";
 import { createIdleV4Progress, V4ProgressStore, type V4SyncProgressSnapshot } from "../../src/lib/v4/progress";
+import { formatLocalTime } from "../../src/views/format";
 import { V4SyncCenterView } from "../../src/views/sync-center";
 import { V4ReencryptionSyncFencedError } from "../../src/lib/v4/reencryption-sync-fence";
 import { V4HistoryNotInitializedError, V4HistoryPreviewLimitError, V4HistoryService } from "../../src/lib/v4/history-service";
@@ -237,7 +238,7 @@ test("D464 Refresh history remains usable while inspecting a commit and a file p
     async getCommitChanges() { return [change]; },
     async getFileVersions() {
       versionReads++;
-      return [{ commit: { ...commit, authoredAt: `Version load ${versionReads}` }, change }];
+      return [{ commit: { ...commit, sha: `load-${versionReads}`, authoredAt: "" }, change }];
     },
     async previewChange() {
       return { kind: "text" as const, text: "# Preview stays selectable", bytes: new TextEncoder().encode("# Preview stays selectable") };
@@ -253,13 +254,13 @@ test("D464 Refresh history remains usable while inspecting a commit and a file p
     await waitForCondition(() => view.contentEl.flattenText().includes("Remote commit load 2"),
       "refresh remains available after selecting commit details");
     view.contentEl.findByText("Current file")?.onclick?.();
-    await waitForCondition(() => view.contentEl.flattenText().includes("Version load 1"),
+    await waitForCondition(() => view.contentEl.flattenText().includes("load-1"),
       "file versions loaded");
     view.contentEl.findByClass("github-sync-center__row")?.onclick?.();
     await waitForCondition(() => view.contentEl.flattenText().includes("# Preview stays selectable"),
       "historical note preview loaded");
     view.contentEl.findByText("Refresh history")?.onclick?.();
-    await waitForCondition(() => view.contentEl.flattenText().includes("Version load 2"),
+    await waitForCondition(() => view.contentEl.flattenText().includes("load-2"),
       "file refresh remains available after selecting historical preview");
     assert.equal(commitReads, 2);
     assert.equal(versionReads, 2);
@@ -332,7 +333,7 @@ test("D463 Current file refreshes remote note versions without changing the acti
     assert.ok(view.contentEl.findByText("Refresh history"));
     remoteUpdated = true;
     view.contentEl.findByText("Refresh history")?.onclick?.();
-    await waitForCondition(() => view.contentEl.flattenText().includes("MODIFY · Notes/project.md"),
+    await waitForCondition(() => view.contentEl.flattenText().includes("Changed · Notes/project.md"),
       "history updated without running Sync");
     assert.equal(requests, 2);
     assert.equal(syncs, 0);
@@ -402,7 +403,7 @@ test("D463 Current file Retry history restores versions after a transient GitHub
       "a failed Current file lookup exposes retry");
     assert.doesNotMatch(view.contentEl.flattenText(), /sensitive remote response/u);
     view.contentEl.findByText("Retry history")?.onclick?.();
-    await waitForCondition(() => view.contentEl.flattenText().includes("MODIFY · Notes/project.md"),
+    await waitForCondition(() => view.contentEl.flattenText().includes("Changed · Notes/project.md"),
       "Current file versions recover after retry");
     assert.equal(requests, 2);
   } finally {
@@ -415,13 +416,11 @@ test("D459 restored Markdown offers an explicit Open recovered note action after
   const source = new FakeProgressSource();
   const plugin = createSyncCenterPluginFixture(source, () => undefined) as any;
   const writes: string[] = [];
-  const opened: Array<{ path: string; sourcePath: string; newLeaf: boolean }> = [];
-  plugin.app.workspace.openLinkText = async (path: string, sourcePath: string, newLeaf: boolean) => {
-    opened.push({ path, sourcePath, newLeaf });
-  };
+  const opened: string[] = [];
+  plugin.app.workspace.getLeaf = (where: string) => ({ openFile: async (file: TFile) => { opened.push(`${where}:${file.path}`); } });
   plugin.app.vault = {
     on: () => ({}), offref: () => undefined,
-    getAbstractFileByPath: () => null,
+    getAbstractFileByPath: (path: string) => writes.includes(path) ? new (TFile as any)(path) : null,
     async create(path: string, content: string) {
       assert.equal(content, "# Historical working copy");
       writes.push(path);
@@ -460,9 +459,7 @@ test("D459 restored Markdown offers an explicit Open recovered note action after
     assert.ok(open);
     open.onclick?.();
     await waitForCondition(() => opened.length === 1, "explicit open succeeds");
-    assert.deepEqual(opened, [
-      { path: "Recovered-project-abc12345.md", sourcePath: "", newLeaf: true },
-    ]);
+    assert.deepEqual(opened, ["tab:Recovered-project-abc12345.md"]);
     assert.equal(writes.length, 1, "opening recovered note must not write again");
     assert.equal(open.disabled, true, "opening twice must not create duplicate tabs");
     open.onclick?.();
@@ -484,15 +481,15 @@ test("D459 failed navigation keeps recovered file and hides private errors", asy
   let attempts = 0;
   plugin.app.vault = {
     on: () => ({}), offref: () => undefined,
-    getAbstractFileByPath: () => null,
+    getAbstractFileByPath: (path: string) => attempts > 0 ? new (TFile as any)(path) : null,
     async create(path: string) { attempts++; return { path }; },
   };
   let shouldFailOpening = true;
   let openCalls = 0;
-  plugin.app.workspace.openLinkText = async () => {
+  plugin.app.workspace.getLeaf = () => ({ openFile: async () => {
     openCalls++;
     if (shouldFailOpening) throw new Error("private note content and token must never enter a Notice");
-  };
+  } });
   const commit = { sha: "abc12345", message: "old", authoredAt: "2026-11-01", source: "plugin" as const };
   const change = { kind: "modify" as const, path: "Notes/project.md", fileId: "file-id", source: "plugin" as const };
   plugin.v4Runtime.createHistoryService = async () => ({
@@ -600,11 +597,11 @@ test("D456 oversized history preview explains the 5 MiB limit without suggesting
       "historical version row");
     view.contentEl.findByClass("github-sync-center__row")?.onclick?.();
     await waitForCondition(() => view.contentEl.flattenText().includes("Could not load history")
-      || view.contentEl.flattenText().includes("cannot be previewed"), "preview error appears");
-    assert.match(view.contentEl.flattenText(), /cannot be previewed.*5 MiB.*8 MiB.*Vault/iu);
+      || view.contentEl.flattenText().includes("too large to show"), "preview error appears");
+    assert.match(view.contentEl.flattenText(), /too large.*5 MiB.*save it as a copy/iu);
     assert.doesNotMatch(view.contentEl.flattenText(), /Check the GitHub connection/iu);
     assert.doesNotMatch(view.contentEl.flattenText(), /private file data/iu);
-    assert.equal(Notice.messages.length, beforeNotices + 1);
+    assert.equal(Notice.messages.length, beforeNotices);
   } finally {
     await view.onClose();
     Notice.messages.length = beforeNotices;
@@ -755,11 +752,11 @@ test("D452 Current file lists newest versions first and copies historical note t
   try {
     await view.onOpen();
     view.contentEl.findByText("Current file")?.onclick?.();
-    await waitForCondition(() => view.contentEl.flattenText().includes("2026-11-20"),
+    await waitForCondition(() => view.contentEl.flattenText().includes(formatLocalTime("2026-11-20")!),
       "two historical versions become visible");
     const firstRow = view.contentEl.findByClass("github-sync-center__master")?.findByClass("github-sync-center__row");
     assert.ok(firstRow);
-    assert.match(firstRow.flattenText(), /2026-11-20/u, "the most recently synced version is first");
+    assert.ok(firstRow.flattenText().includes(formatLocalTime("2026-11-20")!), "the most recently synced version is first");
     assert.equal(previewReads, 0, "listing versions does not decrypt their contents");
     assert.deepEqual(copied, [], "opening history must never copy secrets to the clipboard");
     firstRow.onclick?.();
@@ -856,12 +853,12 @@ test("D450 incomplete first-use connection shows setup guidance without GitHub r
   const view = new V4SyncCenterView(new WorkspaceLeaf(plugin.app), plugin as never);
   try {
     await view.onOpen();
-    assert.match(view.contentEl.flattenText(), /GitHub Sync is not configured.*Settings.*Encrypted GitHub Sync \(Multi-Platform\).*token.*Save changes/su);
+    assert.match(view.contentEl.flattenText(), /Sync is not configured.*Settings.*Encrypted GitHub Sync \(Multi-Platform\).*token.*Save changes/su);
     assert.equal(historyRequests, 0, "unconfigured Commit history must not contact GitHub");
     assert.equal(fileLookups, 0);
 
     view.contentEl.findByText("Current file")?.onclick?.();
-    await waitForCondition(() => view.contentEl.flattenText().includes("GitHub Sync is not configured"),
+    await waitForCondition(() => view.contentEl.flattenText().includes("Sync is not configured"),
       "Current file setup guidance");
     assert.equal(historyRequests, 0);
     assert.equal(fileLookups, 0, "unconfigured Current file history must not load a remote index");
@@ -905,14 +902,14 @@ test("D480 History identifies the actual missing saved field in Commit and Curre
     try {
       await view.onOpen();
       const commitMessage = view.contentEl.flattenText();
-      assert.match(commitMessage, /GitHub Sync is not configured/u);
+      assert.match(commitMessage, /Sync is not configured/u);
       assert.ok(commitMessage.includes(scenario.field),
         `Commit History must identify the missing ${scenario.field}`);
       assert.doesNotMatch(commitMessage, /secret-never-show-in-history-guidance/u);
       assert.equal(historyReads, 0, "missing configuration must never read remote history");
 
       view.contentEl.findByText("Current file")?.onclick?.();
-      await waitForCondition(() => view.contentEl.flattenText().includes("GitHub Sync is not configured"),
+      await waitForCondition(() => view.contentEl.flattenText().includes("Sync is not configured"),
         "Current file missing-field guidance");
       const fileMessage = view.contentEl.flattenText();
       assert.ok(fileMessage.includes(scenario.field),
@@ -945,7 +942,7 @@ test("D450 encrypted history without a saved passphrase shows setup guidance off
   const view = new V4SyncCenterView(new WorkspaceLeaf(plugin.app), plugin as never);
   try {
     await view.onOpen();
-    assert.match(view.contentEl.flattenText(), /GitHub Sync is not configured.*passphrase.*Save changes/su);
+    assert.match(view.contentEl.flattenText(), /Sync is not configured.*passphrase.*Save changes/su);
     assert.equal(historyRequests, 0);
   } finally {
     await view.onClose();
@@ -1130,7 +1127,7 @@ test("D430 successful first Sync refreshes Current file versions without switchi
   const source = new FakeProgressSource();
   const plugin = createSyncCenterPluginFixture(source, () => undefined);
   const commit = { sha: "new-commit-sha", message: "first upload", authoredAt: "2026-11-19", source: "plugin" as const };
-  const change = { kind: "add" as const, path: "Notes/project.md", source: "plugin" as const, fileId: "file-id" };
+  const change = { kind: "create" as const, path: "Notes/project.md", source: "plugin" as const, fileId: "file-id" };
   let committed = false;
   let versionRequests = 0;
   plugin.v4Runtime.fileIdForPath = async () => committed ? "file-id" : undefined;
@@ -1147,12 +1144,12 @@ test("D430 successful first Sync refreshes Current file versions without switchi
   try {
     await view.onOpen();
     view.contentEl.findByText("Current file")?.onclick?.();
-    await waitForCondition(() => view.contentEl.flattenText().includes("not been synced by V4 yet"),
+    await waitForCondition(() => view.contentEl.flattenText().includes("not been synced yet"),
       "new local file is initially unsynced");
     source.publish(uploadingFixture);
     committed = true;
     source.publish({ ...uploadingFixture, lifecycle: "no-change", phase: undefined, currentPath: undefined });
-    await waitForCondition(() => view.contentEl.flattenText().includes("ADD · Notes/project.md"),
+    await waitForCondition(() => view.contentEl.flattenText().includes("Added · Notes/project.md"),
       "new file version displayed after successful no-change sync");
     assert.match(view.contentEl.flattenText(), /Versions of Notes\/project\.md/u);
     assert.equal(versionRequests, 1);
@@ -1216,7 +1213,7 @@ test("D434 renaming the active note refreshes Current file versions without a fi
   const reads: string[] = [];
   const oldVersions = deferred<Array<{
     commit: { sha: string; message: string; authoredAt: string; source: "plugin" };
-    change: { kind: "add"; path: string; source: "plugin"; fileId: string };
+    change: { kind: "create"; path: string; source: "plugin"; fileId: string };
   }>>();
   plugin.v4Runtime.fileIdForPath = async path => path;
   plugin.v4Runtime.createHistoryService = async () => ({
@@ -1226,7 +1223,7 @@ test("D434 renaming the active note refreshes Current file versions without a fi
       reads.push(fileId);
       if (fileId === "Notes/starting.md") return oldVersions.promise;
       return [{ commit: { sha: "new", message: "renamed", authoredAt: "", source: "plugin" as const },
-        change: { kind: "add" as const, path: fileId, source: "plugin" as const, fileId } }];
+        change: { kind: "create" as const, path: fileId, source: "plugin" as const, fileId } }];
     },
     async previewChange(): Promise<never> { throw new Error("not used"); },
   });
@@ -1247,14 +1244,14 @@ test("D434 renaming the active note refreshes Current file versions without a fi
 
     active.path = "Archive/starting.md";
     fireRename(active, "Notes/starting.md");
-    await waitForCondition(() => view.contentEl.flattenText().includes("ADD · Archive/starting.md"),
+    await waitForCondition(() => view.contentEl.flattenText().includes("Added · Archive/starting.md"),
       "renamed note versions appear without file-open");
     oldVersions.resolve([{ commit: { sha: "old", message: "old path", authoredAt: "", source: "plugin" },
-      change: { kind: "add", path: "Notes/starting.md", source: "plugin", fileId: "Notes/starting.md" } }]);
+      change: { kind: "create", path: "Notes/starting.md", source: "plugin", fileId: "Notes/starting.md" } }]);
     await Promise.resolve();
     await Promise.resolve();
     assert.match(view.contentEl.flattenText(), /Versions of Archive\/starting\.md/u);
-    assert.doesNotMatch(view.contentEl.flattenText(), /ADD · Notes\/starting\.md/u);
+    assert.doesNotMatch(view.contentEl.flattenText(), /Added · Notes\/starting\.md/u);
     assert.deepEqual(reads, ["Notes/starting.md", "Archive/starting.md"]);
   } finally {
     oldVersions.resolve([]);
@@ -1288,7 +1285,7 @@ test("D433 Current file history follows opened notes, ignores duplicate opens an
     async getFileVersions(fileId: string) {
       reads.push(fileId);
       return [{ commit: { sha: fileId, message: "version", authoredAt: "", source: "plugin" as const },
-        change: { kind: "add" as const, path: fileId, source: "plugin" as const, fileId } }];
+        change: { kind: "create" as const, path: fileId, source: "plugin" as const, fileId } }];
     },
     async previewChange(): Promise<never> { throw new Error("not used"); },
   });
@@ -1300,11 +1297,11 @@ test("D433 Current file history follows opened notes, ignores duplicate opens an
     await view.onOpen();
     assert.equal(fileOpenListeners.size, 1, "reopening a view must not duplicate active-file listeners");
     view.contentEl.findByText("Current file")?.onclick?.();
-    await waitForCondition(() => view.contentEl.flattenText().includes("ADD · Notes/one.md"),
+    await waitForCondition(() => view.contentEl.flattenText().includes("Added · Notes/one.md"),
       "first note versions");
     activePath = "Notes/two.md";
     fireFileOpen();
-    await waitForCondition(() => view.contentEl.flattenText().includes("ADD · Notes/two.md"),
+    await waitForCondition(() => view.contentEl.flattenText().includes("Added · Notes/two.md"),
       "second note versions appear automatically");
     assert.doesNotMatch(view.contentEl.flattenText(), /Notes\/one\.md/u);
     const readCount = reads.length;
@@ -1344,7 +1341,7 @@ test("D433 pending old file versions cannot repaint a newly opened note", async 
   });
   const oldVersions = deferred<Array<{
     commit: { sha: string; message: string; authoredAt: string; source: "plugin" };
-    change: { kind: "add"; path: string; source: "plugin"; fileId: string };
+    change: { kind: "create"; path: string; source: "plugin"; fileId: string };
   }>>();
   let oldReadStarted = false;
   plugin.v4Runtime.fileIdForPath = async path => path;
@@ -1354,7 +1351,7 @@ test("D433 pending old file versions cannot repaint a newly opened note", async 
     async getFileVersions(fileId: string) {
       if (fileId === "Notes/old.md") { oldReadStarted = true; return oldVersions.promise; }
       return [{ commit: { sha: "new", message: "current", authoredAt: "", source: "plugin" as const },
-        change: { kind: "add" as const, path: fileId, source: "plugin" as const, fileId } }];
+        change: { kind: "create" as const, path: fileId, source: "plugin" as const, fileId } }];
     },
     async previewChange(): Promise<never> { throw new Error("not used"); },
   });
@@ -1365,10 +1362,10 @@ test("D433 pending old file versions cannot repaint a newly opened note", async 
     await waitForCondition(() => oldReadStarted, "old note's slow history request");
     activePath = "Notes/new.md";
     for (const listener of [...listeners]) listener();
-    await waitForCondition(() => view.contentEl.flattenText().includes("ADD · Notes/new.md"),
+    await waitForCondition(() => view.contentEl.flattenText().includes("Added · Notes/new.md"),
       "new note versions shown without waiting on old request");
     oldVersions.resolve([{ commit: { sha: "old", message: "stale", authoredAt: "", source: "plugin" },
-      change: { kind: "add", path: "Notes/old.md", source: "plugin", fileId: "Notes/old.md" } }]);
+      change: { kind: "create", path: "Notes/old.md", source: "plugin", fileId: "Notes/old.md" } }]);
     await Promise.resolve();
     await Promise.resolve();
     assert.match(view.contentEl.flattenText(), /Versions of Notes\/new\.md/u);
@@ -1396,7 +1393,7 @@ test("D432 saving a different GitHub branch keeps Current file open and loads th
       async getFileVersions() {
         versionsByBranch.push(branch);
         return [{ commit: { sha: branch, message: "sync", authoredAt: "", source: "plugin" as const },
-          change: { kind: "add" as const, path: `Notes/${branch}.md`, source: "plugin" as const, fileId: "file-id" } }];
+          change: { kind: "create" as const, path: `Notes/${branch}.md`, source: "plugin" as const, fileId: "file-id" } }];
       },
       async previewChange(): Promise<never> { throw new Error("not used"); },
     };
@@ -1431,7 +1428,7 @@ test("D432 late old branch file versions cannot overwrite the saved branch's Cur
       githubBranch: "old-branch", encryptionMode: "plaintext" as const },
     githubClient: { branch: "old-branch" },
   });
-  const oldVersions = deferred<Array<{ commit: { sha: string; message: string; authoredAt: string; source: "plugin" }; change: { kind: "add"; path: string; source: "plugin"; fileId: string } }>>();
+  const oldVersions = deferred<Array<{ commit: { sha: string; message: string; authoredAt: string; source: "plugin" }; change: { kind: "create"; path: string; source: "plugin"; fileId: string } }>>();
   let requestedOld = false;
   plugin.v4Runtime.createHistoryService = async () => {
     const branch = plugin.settings.githubBranch;
@@ -1441,7 +1438,7 @@ test("D432 late old branch file versions cannot overwrite the saved branch's Cur
       async getFileVersions() {
         if (branch === "old-branch") { requestedOld = true; return oldVersions.promise; }
         return [{ commit: { sha: "new", message: "new version", authoredAt: "", source: "plugin" as const },
-          change: { kind: "add" as const, path: "Notes/new-saved-branch.md", source: "plugin" as const, fileId: "file-id" } }];
+          change: { kind: "create" as const, path: "Notes/new-saved-branch.md", source: "plugin" as const, fileId: "file-id" } }];
       },
       async previewChange(): Promise<never> { throw new Error("not used"); },
     };
@@ -1457,7 +1454,7 @@ test("D432 late old branch file versions cannot overwrite the saved branch's Cur
     await waitForCondition(() => view.contentEl.flattenText().includes("Notes/new-saved-branch.md"),
       "new branch versions appear without changing Current file mode");
     oldVersions.resolve([{ commit: { sha: "old", message: "stale version", authoredAt: "", source: "plugin" },
-      change: { kind: "add", path: "Notes/stale-old-branch.md", source: "plugin", fileId: "file-id" } }]);
+      change: { kind: "create", path: "Notes/stale-old-branch.md", source: "plugin", fileId: "file-id" } }]);
     await Promise.resolve();
     await Promise.resolve();
     assert.match(view.contentEl.flattenText(), /Notes\/new-saved-branch\.md/u);
@@ -1619,9 +1616,9 @@ test("Sync Center shows measured HTTP request and RSS diagnostics without invent
     peakRendererRssBytes: 104857600,
   } });
   const shown = view.contentEl.flattenText();
-  assert.match(shown, /Upload API.*Download API.*GitHub API.*GitHub in flight.*Peak renderer RAM/su);
+  assert.match(shown, /Uploaded.*Downloaded.*Requests.*Requests in progress.*Peak memory/su);
   assert.match(shown, /7 requests/su);
-  assert.match(shown, /100\.0 MiB/su);
+  assert.match(shown, /100 MB/su);
   assert.match(shown, /Decryption not measured/su);
   source.publish({ ...uploadingFixture, diagnostics: {
     apiRequests: 7, apiFailures: 0, uploadBytes: 2048, downloadBytes: 4096,
@@ -1642,9 +1639,9 @@ test("Sync Center recomputes measured run-average rates as time advances without
     apiLatencyMs: 100, inFlightApiRequests: 0, oldestInFlightApiMs: 0,
   };
   source.publish({ ...uploadingFixture, totalElapsedMs: 1000, diagnostics });
-  assert.match(view.contentEl.flattenText(), /run avg 2\.0 KiB\/s/u);
+  assert.match(view.contentEl.flattenText(), /run avg 2\.0 KB\/s/u);
   source.publish({ ...uploadingFixture, totalElapsedMs: 2000, diagnostics });
-  assert.match(view.contentEl.flattenText(), /run avg 1\.0 KiB\/s/u);
+  assert.match(view.contentEl.flattenText(), /run avg 1\.0 KB\/s/u);
   await view.onClose();
 });
 
@@ -1846,4 +1843,162 @@ test("stale image preview completion cannot revoke or replace a reopened view UR
     URL.createObjectURL = originalCreate;
     URL.revokeObjectURL = originalRevoke;
   }
+});
+
+const syncCommit = { sha: "abc12345", message: "obsidian-sync-v4:Zm9vYmFy", authoredAt: "2026-07-16T09:30:00Z", source: "plugin" as const };
+const imageChange = { kind: "modify" as const, path: "Pictures/map.png", fileId: "map", source: "plugin" as const, after: { remotePath: "x", sha: "", size: 3 } };
+
+function historyFixture(source: FakeProgressSource, overrides: Record<string, unknown> = {}, runtime: Record<string, unknown> = {}) {
+  let loads = 0;
+  const plugin = createSyncCenterPluginFixture(source, () => undefined) as any;
+  Object.assign(plugin.v4Runtime, {
+    async createHistoryService() {
+      return {
+        async listCommits() { loads++; return { items: [syncCommit], hasMore: true }; },
+        async getCommitChanges() { return [imageChange]; },
+        async getFileVersions() { return [{ commit: syncCommit, change: imageChange }]; },
+        async previewChange() { return { kind: "binary" as const, bytes: new Uint8Array(3) }; },
+        ...overrides,
+      };
+    },
+    ...runtime,
+  });
+  return { plugin, view: new V4SyncCenterView(new WorkspaceLeaf(plugin.app), plugin), loads: () => loads };
+}
+
+test("an automatic sync keeps the opened version and says that the list is older", async () => {
+  const source = new FakeProgressSource();
+  const { view, loads } = historyFixture(source);
+  const finish = (lifecycle: "success" | "no-change") => {
+    source.publish(uploadingFixture);
+    source.publish({ ...uploadingFixture, lifecycle, phase: undefined });
+  };
+  await view.onOpen();
+  try {
+    view.contentEl.findByClass("github-sync-center__row")!.onclick?.();
+    await waitForCondition(() => view.contentEl.findByClass("github-sync-center__change") !== undefined, "changes of the commit");
+    view.contentEl.findByClass("github-sync-center__change")!.onclick?.();
+    await waitForCondition(() => /No preview for this file type/u.test(view.contentEl.flattenText()), "the opened version");
+    finish("no-change");
+    assert.doesNotMatch(view.contentEl.flattenText(), /A sync finished after/u);
+    finish("success");
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.match(view.contentEl.flattenText(), /No preview for this file type/u);
+    assert.match(view.contentEl.flattenText(), /A sync finished after this list was loaded/u);
+    assert.equal(loads(), 1);
+    // In a narrow pane only the opened version is shown until the user goes back.
+    assert.ok(view.contentEl.findByClass("is-detail-open"));
+    view.contentEl.findByText("Back to list")!.onclick?.();
+    assert.equal(view.contentEl.findByClass("is-detail-open"), undefined);
+    finish("success");
+    await waitForCondition(() => loads() === 2, "the list alone is refreshed");
+  } finally { await view.onClose(); }
+});
+
+test("a running sync can be stopped from Sync Center", async () => {
+  const source = new FakeProgressSource();
+  let stops = 0;
+  const { view, plugin } = historyFixture(source, {}, { cancelSync: () => { stops++; return true; } });
+  plugin.runManualSyncFromUi = () => assert.fail("must not start another sync");
+  await view.onOpen();
+  try {
+    assert.equal(view.contentEl.findByText("Stop sync"), undefined);
+    source.publish(uploadingFixture);
+    const button = view.contentEl.findByText("Stop sync")!;
+    button.onclick?.();
+    assert.equal(stops, 1);
+    assert.deepEqual([button.text, button.disabled], ["Stopping…", true]);
+    for (const [operation, text] of [["forcePull", "Finishing force pull"], ["forcePush", "Finishing force push"], ["normal", "Finishing sync"]] as const) {
+      source.publish({ ...uploadingFixture, operation, finishing: true });
+      assert.deepEqual([button.text, button.disabled], [text, true]);
+    }
+    source.publish({ ...uploadingFixture, lifecycle: "stopped", finishing: true });
+    assert.deepEqual([button.text, button.disabled], ["Sync now", false]);
+    assert.match(view.contentEl.flattenText(), /You stopped this sync. Your files are safe/u);
+    assert.doesNotMatch(view.contentEl.flattenText(), /Failed|Error/u);
+  } finally { await view.onClose(); }
+});
+
+test("an opened version replaces the list of changes and leads back to it", async () => {
+  const { view } = historyFixture(new FakeProgressSource(), {
+    async getCommitChanges() { return Array.from({ length: 1_500 }, (_, index) => ({ ...imageChange, path: `Files/${index}.png` })); },
+  });
+  await view.onOpen();
+  try {
+    view.contentEl.findByClass("github-sync-center__row")!.onclick?.();
+    await waitForCondition(() => view.contentEl.findByText("Files/1499.png") !== undefined, "changes of the commit");
+    const row = (view.contentEl.findByClass("github-sync-center__changes") as any).children[1_499];
+    row.onclick();
+    assert.ok(view.contentEl.findByClass("is-file-open"));
+    await waitForCondition(() => /No preview for this file type/u.test(view.contentEl.findByClass("github-sync-center__preview")!.flattenText()), "the version");
+    view.contentEl.findByText("Back to changes")!.onclick?.();
+    assert.equal(view.contentEl.findByClass("is-file-open"), undefined);
+    assert.equal(row.focused, true, "the place in the list is kept");
+  } finally { await view.onClose(); }
+});
+
+test("a version of any type can be saved as a copy, with progress and cancel", async () => {
+  const source = new FakeProgressSource();
+  const saves: Array<{ signal: AbortSignal; onProgress: (done: number, total: number) => void }> = [];
+  const { view, plugin } = historyFixture(source, {
+    async previewChange() { throw new V4HistoryPreviewLimitError("too large"); },
+  }, {
+    saveHistoryVersion: (_service: unknown, commit: unknown, change: unknown, options: any) => {
+      assert.deepEqual([commit, change], [syncCommit, imageChange]);
+      saves.push(options);
+      return new Promise((resolve, reject) => {
+        options.signal.addEventListener("abort", () => reject(new Error("secret server text")));
+        if (saves.length === 2) resolve("Recovered-map-abc12345.png");
+      });
+    },
+  });
+  const opened: unknown[] = [];
+  const copy = new (TFile as any)("Recovered-map-abc12345.png");
+  let stored = [copy];
+  plugin.app.vault = { on: () => ({}), offref: () => undefined, getAbstractFileByPath: (path: string) => stored.find(file => file.path === path) ?? null };
+  plugin.app.workspace.getLeaf = () => ({ openFile: async (file: unknown) => { opened.push(file); } });
+  plugin.app.workspace.openLinkText = async () => assert.fail("a link would create a missing file");
+  await view.onOpen();
+  try {
+    view.contentEl.findByText("Current file")!.onclick?.();
+    await waitForCondition(() => view.contentEl.findByClass("github-sync-center__row") !== undefined, "versions");
+    view.contentEl.findByClass("github-sync-center__row")!.onclick?.();
+    await waitForCondition(() => view.contentEl.findByText("Save this version as a copy") !== undefined, "too large to show, not to save");
+    const save = view.contentEl.findByText("Save this version as a copy")!;
+    save.onclick?.();
+    await waitForCondition(() => saves.length === 1, "saving starts");
+    save.onclick?.();
+    saves[0]!.onProgress(12 * 1024 * 1024, 70 * 1024 * 1024);
+    assert.match(view.contentEl.flattenText(), /Saving 12\.0 MB of 70\.0 MB/u);
+    view.contentEl.findByText("Cancel")!.onclick?.();
+    await waitForCondition(() => view.contentEl.flattenText().includes("Cancelled. Nothing was saved."), "cancelled");
+    assert.equal(view.contentEl.findByText("Cancel"), undefined);
+    save.onclick?.();
+    await waitForCondition(() => view.contentEl.findByText("Open copy") !== undefined, "saved");
+    view.contentEl.findByText("Open copy")!.onclick?.();
+    assert.deepEqual(opened, [copy]);
+    stored = [];
+    view.contentEl.findByText("Open copy")!.onclick?.();
+    await waitForCondition(() => /Could not open Recovered-map/u.test(Notice.messages.at(-1)!), "a deleted copy is not created again");
+    assert.equal(opened.length, 1);
+    assert.equal(saves.length, 2);
+  } finally { await view.onClose(); }
+});
+
+test("history shows local times instead of internal names, and object storage is not called GitHub", async () => {
+  const source = new FakeProgressSource();
+  const { view, plugin } = historyFixture(source, { async getCommitChanges() { throw new Error("network"); } });
+  Object.assign(plugin.settings, {
+    storageProvider: "s3", s3Endpoint: "https://x.example", s3Bucket: "vault", s3Prefix: "p", s3Region: "auto",
+    s3AccessKeyId: "a", s3SecretAccessKey: "b", s3EncryptionPassphrase: "c",
+  });
+  await view.onOpen();
+  try {
+    const shown = () => view.contentEl.flattenText();
+    assert.ok(shown().includes(formatLocalTime(syncCommit.authoredAt)!), shown());
+    view.contentEl.findByClass("github-sync-center__row")!.onclick?.();
+    await waitForCondition(() => /Could not load history/u.test(shown()), "failure");
+    source.publish({ ...uploadingFixture, lifecycle: "failed", errorMessage: "Storage did not answer." });
+    assert.doesNotMatch(shown() + view.getDisplayText(), /GitHub|obsidian-sync-v4|T09:30/u);
+  } finally { await view.onClose(); }
 });

@@ -93,13 +93,7 @@ export class V4HistoryService {
     if (descriptor.size > V4_HISTORY_PREVIEW_MAX_BYTES) {
       throw new V4HistoryPreviewLimitError(`V4 history preview exceeds the ${V4_HISTORY_PREVIEW_MAX_BYTES}-byte preview limit.`)
     }
-    const gitCommit = await this.input.github.getGitCommit(commit.sha)
-    const parentSha = gitCommit.parentShas[0] ?? commit.parentShas[0]
-    if (!change.after && !parentSha) throw new Error("Deleted version has no parent commit.")
-    const versionCommit = change.after ? gitCommit : await this.input.github.getGitCommit(parentSha!)
-    const tree = await this.input.github.getTreeAt(versionCommit.treeSha, true)
-    if (tree.truncated) throw new Error("Historical Git tree is truncated; preview is unsafe.")
-    const blobs = new Map(tree.tree.filter(node => node.type === "blob").map(node => [node.path, node]))
+    const { blobs } = await this.versionTree(commit, change)
     const record = this.recordFromDescriptor(change, descriptor)
     const encryptionOverhead = this.input.config.mode === "encrypted" ? V4_ENCRYPTED_PAYLOAD_OVERHEAD_BYTES : 0
     const maxSingleBlobBytes = V4_HISTORY_PREVIEW_MAX_BYTES + encryptionOverhead
@@ -184,6 +178,41 @@ export class V4HistoryService {
     }
     if (IMAGE_MIME[ext]) return { kind: "image", mime: IMAGE_MIME[ext], bytes }
     return { kind: "binary", bytes }
+  }
+
+  /** Streams a version of any type and size, and rejects unless it is complete and has its recorded hash. */
+  async readVersion(
+    commit: V4HistoryCommit,
+    change: V4HistoryChange,
+    append: (bytes: Uint8Array) => Promise<void>,
+    signal?: AbortSignal,
+  ): Promise<{ plaintextSha256: string; size: number }> {
+    const descriptor = change.after ?? change.before
+    if (!descriptor) throw new Error("This change has no saved version.")
+    const { sha, blobs } = await this.versionTree(commit, change)
+    const record = this.recordFromDescriptor(change, descriptor)
+    const content = await this.input.github.readContent?.(record.remotePath, sha)
+    if (content === null) throw new Error(`Version content is missing: ${record.remotePath}`)
+    return this.codec.readToSink({
+      record, signal, content,
+      reader: async path => {
+        const blob = blobs.get(path)
+        if (!blob) throw new Error(`Version blob is missing: ${path}`)
+        return this.input.github.getBlob(blob.sha)
+      },
+      sink: { append, async finish() { throw new Error("The caller finishes the file.") }, async abort() {} },
+    })
+  }
+
+  /** The files at the time of the version: for a deletion that is the commit before it. */
+  private async versionTree(commit: V4HistoryCommit, change: V4HistoryChange) {
+    const gitCommit = await this.input.github.getGitCommit(commit.sha)
+    const parentSha = gitCommit.parentShas[0] ?? commit.parentShas[0]
+    if (!change.after && !parentSha) throw new Error("Deleted version has no parent commit.")
+    const versionCommit = change.after ? gitCommit : await this.input.github.getGitCommit(parentSha!)
+    const tree = await this.input.github.getTreeAt(versionCommit.treeSha, true)
+    if (tree.truncated) throw new Error("Historical Git tree is truncated; preview is unsafe.")
+    return { sha: versionCommit.sha, blobs: new Map(tree.tree.filter(node => node.type === "blob").map(node => [node.path, node])) }
   }
 
   async getFileVersions(

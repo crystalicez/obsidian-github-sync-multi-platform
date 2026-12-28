@@ -62,7 +62,7 @@ export class MemoryVault {
 
 export interface DeviceOptions {
   passphrase?: string
-  conflictPolicy?: "copy" | "merge" | "newer"
+  conflictPolicy?: "copy" | "merge" | "newer" | "ask"
   now?: () => number
   transport?: HttpTransport
   /** Replaces the simulated server. */
@@ -72,6 +72,8 @@ export interface DeviceOptions {
   encryptionMode?: "plaintext" | "encrypted"
   /** What Obsidian keeps for this vault outside the vault folder; unavailable without it. */
   localStorage?: Map<string, unknown>
+  /** Shows the question before joining a stored vault. Otherwise the answer is yes. */
+  asksToJoin?: boolean
 }
 
 /** One device: the real plugin runtime over a real S3 client, with only Obsidian itself faked. */
@@ -117,6 +119,7 @@ export class Device {
       addIgnoredFile: (path: string) => { ignored.add(path) }, removeIgnoredFile: (path: string) => { ignored.delete(path) }, enableWatch() {}, disableWatch() {},
     }
     this.runtime = new V4PluginRuntime(this.plugin as never)
+    if (!this.options.asksToJoin) (this.runtime as unknown as Record<string, unknown>)["confirmJoin"] = async () => undefined
   }
 
   /** What saving other storage settings does: a new client and new settings in the running plugin. */

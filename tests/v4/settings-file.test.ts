@@ -392,6 +392,7 @@ test("a file from a device without the newest ignore rule never removes the rule
       assert.equal(a.plugin.outsideChange, "")
 
       // Saved by the other device without any event here.
+      a.plugin.settingTab.hide()
       stale({ ignorePathRegex: "", syncBookmarks: true })
       assert.match(await noticesOf(() => a.plugin.saveSettings({ ...a.plugin.settings, s3HistoryDays: 42 })), /Another device changed/u)
       assert.deepEqual(kept(a.data.settings), [strict, false, 42])
@@ -410,7 +411,7 @@ test("a file from a device without the newest ignore rule never removes the rule
 
 test("a sync storage chosen on another device is used only after the user confirms it with its passphrase", async () => {
   await twoComputers({ scheduledSyncEnabled: true }, async (a, b, copy) => {
-    await b.plugin.saveSettings({ ...b.plugin.settings, s3Prefix: "moved", s3EncryptionPassphrase: "new phrase" })
+    await b.plugin.saveSettings({ ...b.plugin.settings, s3Prefix: "moved", s3EncryptionPassphrase: "another long phrase" })
     copy(b, a)
     const { settings, githubClient } = a.plugin
     const timer = a.plugin.scheduledSyncTimer
@@ -425,13 +426,14 @@ test("a sync storage chosen on another device is used only after the user confir
     const page = new SettingsPage(a)
     try {
       await click(a, "Use the other settings")
-      assert.deepEqual([page.value("Folder"), page.value("Encryption passphrase")], ["moved", ""], "the old passphrase does not fit")
-      page.enter("Encryption passphrase", "new phrase")
+      assert.deepEqual([page.value("Folder"), page.value("Encryption passphrase"), page.value("Repeat passphrase")], ["moved", "", ""], "the old passphrase does not fit")
+      page.enter("Encryption passphrase", "another long phrase")
+      page.enter("Repeat passphrase", "another long phrase")
       await page.save()
     } finally { page.close() }
-    assert.deepEqual(connection(), ["moved", "new phrase"])
+    assert.deepEqual(connection(), ["moved", "another long phrase"])
     assert.equal(await noticesOf(() => a.restart()), "")
-    assert.deepEqual(connection(), ["moved", "new phrase"])
+    assert.deepEqual(connection(), ["moved", "another long phrase"])
   })
 })
 

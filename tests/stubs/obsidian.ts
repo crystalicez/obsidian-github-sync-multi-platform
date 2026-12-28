@@ -41,6 +41,10 @@ export class ElementStub {
   text = "";
   title = "";
   disabled = false;
+  value = "";
+  checked = false;
+  focused = false;
+  oninput?: () => void;
   onclick?: () => void;
   onpointerdown?: (event: PointerEvent) => void;
   onpointermove?: (event: PointerEvent) => void;
@@ -64,6 +68,8 @@ export class ElementStub {
   get ownMutationCount(): number { return this.ownMutations; }
 
   private mutate(): void { this.root.mutations++; this.ownMutations++; }
+
+  focus() { this.focused = true; }
 
   setText(text: string) {
     this.text = text;
