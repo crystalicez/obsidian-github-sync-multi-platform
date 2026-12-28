@@ -13,6 +13,7 @@ import { deriveV4Keyring } from "../../src/lib/v4/crypto";
 import { publishV4TreeChanges } from "../../src/lib/v4/git-tree-writer";
 import { migrateV4Secrets, sanitizeV4SettingsForPersistence, storeV4Secrets } from "../../src/lib/v4/secrets";
 import { selectV4RuntimeConfig, V4PluginRuntime } from "../../src/lib/v4/runtime";
+import { V4_RUNTIME_INDEX_ROOT } from "../../src/lib/v4/reencryption-index-root";
 import { V4ManualRecoveryRequiredError } from "../../src/lib/v4/platform-io";
 import type { V4SyncCoordinator, V4SyncRequest, V4QueuedChange } from "../../src/lib/v4/sync-coordinator";
 import { buildV4RemoteMetadata } from "../../src/lib/v4/remote-index";
@@ -2150,6 +2151,8 @@ function runtimeFixture(input: { remoteConfig: V4RemoteConfig; localIndexRepoId:
   return { runtime: new V4PluginRuntime(plugin as never), plugin, get vaultLists() { return vaultLists; }, get indexWrites() { return indexWrites; }, get storedDeviceId() { return (JSON.parse(files.get(indexPath)!) as { deviceId: string }).deviceId; } };
 }
 
+interface OpensIndex { openIndex(config: V4RemoteConfig, deviceId: string, root: string): Promise<{ index: V4LocalIndex }> }
+
 test("v4 runtime reuses a local index only when repository, mode, and path layout all match", async () => {
   const remote: V4RemoteConfig = {
     formatVersion: V4_FORMAT_VERSION,
@@ -2162,8 +2165,8 @@ test("v4 runtime reuses a local index only when repository, mode, and path layou
   };
   const desired = selectV4RuntimeConfig(remote, "encrypted", remote.repoId);
   const loadIndex = async (fixture: ReturnType<typeof runtimeFixture>) => (
-    fixture.runtime as unknown as { loadIndex(config: V4RemoteConfig): Promise<V4LocalIndex> }
-  ).loadIndex(desired);
+    await (fixture.runtime as unknown as OpensIndex).openIndex(desired, fixture.plugin.settings.vault, V4_RUNTIME_INDEX_ROOT)
+  ).index;
 
   for (const localIndexPathLayout of [undefined, "plaintext-v1"] as const) {
     const fixture = runtimeFixture({ remoteConfig: remote, localIndexRepoId: remote.repoId, localIndexPathLayout, cachedShard: true });
@@ -2201,8 +2204,8 @@ test("D443 cloned configured vault rebinds local index to changed Device ID with
   });
   const config = selectV4RuntimeConfig(remote, "encrypted", remote.repoId);
   const load = async () => (
-    fixture.runtime as unknown as { loadIndex(config: V4RemoteConfig): Promise<V4LocalIndex> }
-  ).loadIndex(config);
+    await (fixture.runtime as unknown as OpensIndex).openIndex(config, fixture.plugin.settings.vault, V4_RUNTIME_INDEX_ROOT)
+  ).index;
 
   try {
     fixture.plugin.settings.vault = "original-device";

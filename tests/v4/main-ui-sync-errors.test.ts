@@ -1295,7 +1295,7 @@ test("D482 Force confirmation expires on Vault file events even when path, size 
   }
 })
 
-test("D483 Force approval tracks explicitly synchronized Obsidian config, bookmarks and plugins", async () => {
+test("D483 Force approval tracks every file that can sync, and no hidden file whatever the settings say", async () => {
   for (const kind of ["forcePush", "forcePull"] as const) {
     const ui = setupUi()
     resetModalTestState()
@@ -1332,34 +1332,29 @@ test("D483 Force approval tracks explicitly synchronized Obsidian config, bookma
       }
 
       for (const scenario of [
-        { settings: { syncObsidianConfig: true }, path: ".obsidian/hotkeys.json", event: "modify" },
-        { settings: { syncBookmarks: true }, path: ".obsidian/bookmarks.json", event: "modify" },
-        { settings: { syncPlugins: true }, path: ".obsidian/community-plugins.json", event: "modify" },
-        { settings: { syncPlugins: true }, path: ".obsidian/plugins/other-plugin/main.js", event: "create" },
-        { settings: { syncBookmarks: true }, path: ".obsidian/bookmarks.json", event: "rename" },
+        { path: "Notes/plan.md", event: "modify" },
+        { path: "Images/photo.png", event: "create" },
+        { path: "Notes/plan.md", event: "rename" },
       ]) {
-        ui.plugin.settings = { ...ui.plugin.settings,
-          syncObsidianConfig: false, syncBookmarks: false, syncPlugins: false,
-          ...scenario.settings }
         ui.plugin.app.vault.getFiles = () => [trackedPath("Notes/readme.md"), trackedPath(scenario.path)]
         const before = ui.attempts.length
         const { pending, action } = launch()
         assert.match(Modal.lastCreated!.contentEl.flattenText(), /Local vault files: 2/u,
-          `Force confirmation must show the synchronized ${scenario.path} in its inventory`)
-        if (scenario.event === "rename") emit("rename", trackedPath(".obsidian/new-file.md"), scenario.path)
+          `Force confirmation must show ${scenario.path} in its inventory`)
+        if (scenario.event === "rename") emit("rename", trackedPath("Notes/new-file.md"), scenario.path)
         else emit(scenario.event, trackedPath(scenario.path))
         action.click()
         await pending
         assert.equal(ui.attempts.length, before,
-          `stale ${kind} cannot authorize after changed synced config ${scenario.path}`)
+          `stale ${kind} cannot authorize after changed ${scenario.path}`)
         assert.match(Notice.messages.at(-1) ?? "", /Force confirmation expired/u)
         assert.equal(released, subscribed, "closed dialog must unregister all four change listeners")
       }
 
-      // Disabled scopes, workspace metadata, our plugin directory, and ignored
-      // paths must NOT force needless reconfirmation when they cannot Sync.
-      ui.plugin.settings = { ...ui.plugin.settings, syncObsidianConfig: false,
-        syncBookmarks: false, syncPlugins: false, ignorePathRegex: "^Ignored/" }
+      // Obsidian does not list hidden files, so the switches for them have no
+      // effect. They and ignored paths must NOT force needless reconfirmation.
+      ui.plugin.settings = { ...ui.plugin.settings, syncObsidianConfig: true,
+        syncBookmarks: true, syncPlugins: true, ignorePathRegex: "^Ignored/" }
       ui.plugin.app.vault.getFiles = () => [
         trackedPath("Notes/readme.md"), trackedPath("Ignored/log.md"),
         trackedPath(".obsidian/bookmarks.json"), trackedPath(".obsidian/hotkeys.json"),
