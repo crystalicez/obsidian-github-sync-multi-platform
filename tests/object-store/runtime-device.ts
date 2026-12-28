@@ -126,7 +126,12 @@ export class Device {
   get error(): string { return this.runtime.progressSnapshot.errorMessage ?? "" }
 
   async sync(operation: "manualSync" | "forcePush" | "forcePull" = "manualSync"): Promise<string> {
-    return (await this.runtime[operation]() as { status: string }).status
+    for (;;) {
+      const { status } = await this.runtime[operation]() as { status: string }
+      // On a slow computer an automatic sync may have started, 5 seconds after the last edit.
+      if (status !== "busy") return status
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
   }
 
   /** Fails the test with the runtime's own message instead of a bare status. */
