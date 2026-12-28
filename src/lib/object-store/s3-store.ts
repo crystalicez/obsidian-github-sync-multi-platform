@@ -231,8 +231,8 @@ export class S3ObjectStore implements ObjectStore {
     const response = await this.transport(request)
     this.metrics.bytesReceived += response.body.byteLength
     const responseHeaders = Object.fromEntries(Object.entries(response.headers).map(([name, value]) => [name.toLowerCase(), value]))
-    // A compressed answer is longer than announced, never shorter.
-    if (response.body.byteLength < Number(responseHeaders["content-length"])) throw new ObjectStoreUnreachableError("Object storage sent an incomplete answer.")
+    // The announced length is that of the compressed answer.
+    if (!responseHeaders["content-encoding"] && response.body.byteLength < Number(responseHeaders["content-length"])) throw new ObjectStoreUnreachableError("Object storage sent an incomplete answer.")
     return { ...response, headers: responseHeaders }
   }
 

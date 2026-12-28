@@ -330,7 +330,7 @@ test("a running device adopts what a sync tool or another window wrote", async (
       await b.plugin.saveSettings({ ...b.plugin.settings, ignorePathRegex: "^Private/", scheduledSyncEnabled: true })
       const { githubClient } = a.plugin
       const written = file(a)
-      assert.equal(await noticesOf(async () => a.plugin.onExternalSettingsChange()), "")
+      assert.match(await noticesOf(async () => a.plugin.onExternalSettingsChange()), /limited which files sync/u)
       assert.deepEqual([a.plugin.settings.ignorePathRegex, a.plugin.settings.vault, a.plugin.settings.s3SecretAccessKey], ["^Private/", "host", "test"])
       assert.ok(a.plugin.scheduledSyncTimer)
       assert.notEqual(a.plugin.githubClient, githubClient)
@@ -374,7 +374,7 @@ test("a file from a device without the newest ignore rule never removes the rule
     }
     stale({ s3HistoryDays: 40 })
     const notices = await noticesOf(async () => a.plugin.onExternalSettingsChange())
-    assert.match(notices, /^GitHub Sync: Another device changed "Regex of path to ignore" and "Sync \.obsidian configuration"\. This device keeps its own settings\. Open Settings to choose\.$/u)
+    assert.match(notices, /limited which files sync.*\nGitHub Sync: Another device changed "Regex of path to ignore" and "Sync \.obsidian configuration"\. This device keeps its own settings\. Open Settings to choose\.$/u)
     const kept = (settings: Record<string, unknown>) => [settings["ignorePathRegex"], settings["syncObsidianConfig"], settings["s3HistoryDays"]]
     const strict = "^Private/\n^Diary/\n^Work/"
     assert.deepEqual(kept(a.plugin.settings), [strict, false, 40], "a rule is added at once, but none is dropped")
@@ -392,18 +392,19 @@ test("a file from a device without the newest ignore rule never removes the rule
       assert.equal(a.plugin.outsideChange, "")
 
       // Saved by the other device without any event here.
-      stale({})
+      stale({ ignorePathRegex: "", syncBookmarks: true })
       assert.match(await noticesOf(() => a.plugin.saveSettings({ ...a.plugin.settings, s3HistoryDays: 42 })), /Another device changed/u)
       assert.deepEqual(kept(a.data.settings), [strict, false, 42])
       page.reopen()
       await click(a, "Use the other settings")
       assert.deepEqual(kept(a.plugin.settings), [strict, false, 42], "nothing changes before the user saves")
       await page.save()
-      assert.deepEqual(kept(a.plugin.settings), ["^Work/", true, 42])
+      assert.deepEqual(kept(a.plugin.settings), ["", false, 42])
+      assert.equal(a.plugin.settings.syncBookmarks, true)
       assert.equal(a.plugin.outsideChange, "")
     } finally { page.close() }
     assert.equal(await noticesOf(() => a.restart()), "")
-    assert.deepEqual(kept(a.plugin.settings), ["^Work/", true, 42])
+    assert.deepEqual(kept(a.plugin.settings), ["", false, 42])
   })
 })
 
@@ -455,5 +456,54 @@ test("a device without credentials takes the connection that arrives later", asy
     assert.equal(fresh.plugin.settings.s3Bucket, "vault")
     await fresh.restart()
     assert.equal(fresh.plugin.settings.s3Bucket, "vault")
+  })
+})
+
+test("a stricter value from another device applies at once and is announced once", async () => {
+  await twoComputers({}, async (a, b, copy) => {
+    await b.plugin.saveSettings({ ...b.plugin.settings, ignorePathRegex: "^Attachments/" })
+    copy(b, a)
+    const event = () => noticesOf(async () => a.plugin.onExternalSettingsChange())
+    assert.equal(await event(), "GitHub Sync: Another device limited which files sync, and this device now does the same. To change it, open Settings: \"Regex of path to ignore\".")
+    assert.equal(a.plugin.settings.ignorePathRegex, "^Attachments/")
+    assert.equal(await event(), "")
+    assert.equal(await noticesOf(() => a.restart()), "")
+
+    // Arrives while Obsidian is closed.
+    await b.plugin.saveSettings({ ...b.plugin.settings, ignorePathRegex: "# media\n^Attachments/", syncEnabled: false })
+    copy(b, a)
+    assert.match(await noticesOf(() => a.restart()), /^GitHub Sync: Another device turned sync off, and this device now does the same\. To change it, open Settings: "Enable synchronization"\.$/u)
+    assert.equal(a.plugin.settings.syncEnabled, false)
+    assert.equal(await noticesOf(() => a.restart()), "")
+  })
+})
+
+test("two devices that keep different settings on purpose are asked once each", async () => {
+  await twoComputers({}, async (a, b, copy) => {
+    await a.plugin.saveSettings({ ...a.plugin.settings, ignorePathRegex: "^A/" })
+    await b.plugin.saveSettings({ ...b.plugin.settings, s3Prefix: "moved" })
+    const receive = (from: PluginHost, to: PluginHost) => {
+      copy(from, to)
+      return noticesOf(async () => to.plugin.onExternalSettingsChange())
+    }
+    const keep = async (host: PluginHost) => {
+      const page = new SettingsPage(host)
+      try { await click(host, "Keep this device's settings") } finally { page.close() }
+      assert.equal(host.plugin.outsideChange, "")
+    }
+    assert.match(await receive(b, a), /folder moved .* and "Regex of path to ignore"/u)
+    await keep(a)
+    assert.match(await receive(a, b), /folder repo/u)
+    await keep(b)
+    for (let round = 0; round < 2; round++) {
+      for (const [from, to] of [[b, a], [a, b]] as const) {
+        assert.equal(await receive(from, to), "")
+        assert.equal(await noticesOf(() => to.restart()), "")
+        await to.plugin.saveSettings({ ...to.plugin.settings, s3HistoryDays: 40 + round })
+      }
+    }
+    assert.deepEqual([a.plugin.settings.s3Prefix, b.plugin.settings.s3Prefix], ["repo", "moved"])
+    await b.plugin.saveSettings({ ...b.plugin.settings, s3Prefix: "third" })
+    assert.match(await receive(b, a), /folder third/u, "a different value is a new question")
   })
 })

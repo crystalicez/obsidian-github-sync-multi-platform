@@ -130,7 +130,7 @@ test("a wrong clock, a proxy and an incomplete answer count as a connection prob
   const range = { offset: 0, length: 9 }
   await assert.rejects(open("https://s3.example.com", answer(206, "short", { "content-length": "5" })).get("objects/1", { range }),
     (error: unknown) => !(error instanceof ObjectStoreUnreachableError), "the stored object itself is too short")
-  assert.equal((await open("https://s3.example.com", answer(200, "unpacked", { "content-length": "3" })).get("objects/1")).status, "found")
+  assert.equal((await open("https://s3.example.com", answer(200, "small", { "content-length": "25", "content-encoding": "gzip" })).get("objects/1")).status, "found")
 })
 
 test("errors never contain credentials or response text", async () => {
