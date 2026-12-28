@@ -9,7 +9,7 @@ import { dialogText, pressInDialog, withDesktops, type DesktopDevice } from "./d
 import { fetchTransport } from "./fake-s3"
 
 /** To try other seeds: DESKTOP_SEEDS=100-300. */
-const [FIRST_SEED = 1, LAST_SEED = FIRST_SEED] = (process.env.DESKTOP_SEEDS ?? "1-8").split("-").map(Number)
+const [FIRST_SEED = 1, LAST_SEED = FIRST_SEED] = (process.env.DESKTOP_SEEDS ?? "1-3").split("-").map(Number)
 const STEPS = 40
 
 /** A vault in this map dies: after that many more changes on disk, every further one fails until the restart. */

@@ -131,7 +131,12 @@ export class DesktopDevice {
   get error(): string { return this.runtime.progressSnapshot.errorMessage ?? "" }
 
   async sync(operation: "manualSync" | "scheduledSync" | "forcePush" | "forcePull" = "manualSync"): Promise<string> {
-    return (await this.runtime[operation]() as { status: string }).status
+    // On a slow computer the timer can have started an automatic sync in the meantime.
+    for (;;) {
+      const { status } = await this.runtime[operation]() as { status: string }
+      if (status !== "busy") return status
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
   }
 
   /** Fails the test with the runtime's own message instead of a bare status. */
