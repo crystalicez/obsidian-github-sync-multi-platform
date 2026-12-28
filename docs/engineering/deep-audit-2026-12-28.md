@@ -100,29 +100,6 @@ Six reviewers examined commit `529dadb` separately: security, sync engine, S3 st
 
 The owner decision about the re-encryption code is unchanged and blocks none of this.
 
-## Fix status when the owner paused the work (2026-12-28 03:10)
+## Fix status
 
-The owner ordered: one agent fixes each group, another agent audits each fix. Nothing is merged or pushed; `spike/2026-12-27-r2-object-store` still has none of the fixes. All branches start at `cb053b3` and exist only on the owner's computer, in `.worktrees/fix-<name>`. Shared instructions: `.tmp/audit/FIX-BRIEF.md` and `AUDIT-BRIEF.md` in the `r2-spike` worktree.
-
-| Branch `fix/2026-12-28-…` | Findings | State |
-|---|---|---|
-| `engine` | A1-A9, B2-B6, E5 (engine) | First round nearly done at `004a9cc`, with uncommitted edits in `sync-session.ts` and `desktop-files.test.ts`. No report yet, not audited |
-| `daily` | B1, B7, D1, D2, D4-D6, F1, F4, F7 | Audited: not mergeable. Second round at `b71947f`, with uncommitted edits in `main.ts` and `settings-file.test.ts` |
-| `storage` | C2, C3, C5-C8, F5, storage side of C1 | First round done at `c490ac6`. Its audit was stopped without a report |
-| `ui` | E1-E10, D3, C5 (UI), F6 | Audited: not mergeable. Second round committed up to `189ce4b`; no report yet |
-
-**Audit of `daily`, first round** (reproductions in `fix-daily/.tmp/reaudit/`): every unclassified error was retried forever, downloading 125 MB each time when an object was missing; a remote edit to an open note still paused automatic sync; an unreadable `data.json` still counted as a new installation when `exists()` returned false; `s3AccessKeyId` was missing from the per-device values; a running device overwrote settings written by another, including an ignore rule; some deliberate faults still passed the tests.
-
-**Audit of `ui`, first round** (reproductions in `fix-ui/.tmp/reaudit/`): stopping Force Pull only postponed it to the next start, which removed local notes; Stop during Force Push claimed that files were safe after storage was replaced; "do the same for all" was reused for files never shown; large commits, one-sided comparisons, and a generated passphrase that disappeared. Decision for Force Pull: Stop works only until the first local change.
-
-**Open questions**
-- `runtime-random.test.ts` with seeds 123, 125, 149 (sync keeps failing) and **159 (devices differ although every sync succeeded)** also fails on `cb053b3`. Cause unknown; given to `engine`.
-- Force Push now downloads everything stored in order to verify it. Consider a cheaper check for large vaults.
-- Receiving a renamed file downloads it again (second half of F1); given to `engine`.
-
-**To continue**
-1. Finish and commit `engine`, `daily` and `ui`. Check the uncommitted edits before trusting them.
-2. Audit `engine` and `storage`, then the second rounds of `daily` and `ui`; fix and repeat until each is mergeable.
-3. Merge in the order engine, storage, daily, ui. About ten files conflict. Keep one `describeVault` and one folder-name helper; `cancelled` must not trigger automatic retry; the UI fixer's `saveDraft()` must show `SettingsFileError`.
-4. C1 and C4 (work in batches), F2 and F3, with their own audit.
-5. Whole suite, real Obsidian, real Supabase.
+The fixes are on separate branches and not merged yet. State, audit results, decisions and next steps: [audit-fix-handoff-2026-12-28.md](audit-fix-handoff-2026-12-28.md).
