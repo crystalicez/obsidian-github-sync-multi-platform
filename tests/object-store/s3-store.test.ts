@@ -4,7 +4,7 @@ import { newestNumber, numberedKey } from "../../src/lib/object-store/numbered"
 import { assertAtomicCreate } from "../../src/lib/object-store/probe"
 import { S3ObjectStore, type HttpTransport } from "../../src/lib/object-store/s3-store"
 import { signS3Request } from "../../src/lib/object-store/sigv4"
-import { ObjectStoreHttpError, ObjectStoreOutcomeUnknownError } from "../../src/lib/object-store/types"
+import { ObjectStoreHttpError, ObjectStoreOutcomeUnknownError, ObjectStoreUnreachableError } from "../../src/lib/object-store/types"
 import { fetchTransport, startFakeS3 } from "./fake-s3"
 
 const credentials = { accessKeyId: "AKIAIOSFODNN7EXAMPLE", secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" }
@@ -110,6 +110,27 @@ test("a throttled create waits at least one second and then succeeds", async () 
     assert.equal(sleeps.length, 1)
     assert.ok((sleeps[0] ?? 0) >= 1_000)
   } finally { await server.close() }
+})
+
+test("a wrong clock, a proxy and an incomplete answer count as a connection problem and name the cause", async () => {
+  const answer = (status: number, body: string, headers: Record<string, string> = {}): HttpTransport =>
+    async () => ({ status, headers, body: bytes(body).buffer as ArrayBuffer })
+  const failures: Array<[HttpTransport, RegExp]> = [
+    [answer(403, "<Error><Code>RequestTimeTooSkewed</Code></Error>"), /clock of this device is wrong\. Check its date and time/u],
+    [answer(407, "<html>"), /network proxy refused/u],
+    [answer(200, "short", { "Content-Length": "9" }), /incomplete answer/u],
+  ]
+  for (const [transport, message] of failures) {
+    await assert.rejects(open("https://s3.example.com", transport).get("objects/1"), (error: unknown) => {
+      assert.ok(error instanceof ObjectStoreUnreachableError)
+      assert.match(error.message, message)
+      return true
+    })
+  }
+  const range = { offset: 0, length: 9 }
+  await assert.rejects(open("https://s3.example.com", answer(206, "short", { "content-length": "5" })).get("objects/1", { range }),
+    (error: unknown) => !(error instanceof ObjectStoreUnreachableError), "the stored object itself is too short")
+  assert.equal((await open("https://s3.example.com", answer(200, "unpacked", { "content-length": "3" })).get("objects/1")).status, "found")
 })
 
 test("errors never contain credentials or response text", async () => {

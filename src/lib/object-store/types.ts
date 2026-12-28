@@ -35,10 +35,10 @@ export class ObjectStoreOutcomeUnknownError extends Error {
   }
 }
 
-/** There was no answer, for example without a connection. */
+/** There was no usable answer. The same request can succeed later. */
 export class ObjectStoreUnreachableError extends Error {
-  constructor() {
-    super("Object storage could not be reached.")
+  constructor(message = "Object storage could not be reached.") {
+    super(message)
     this.name = "ObjectStoreUnreachableError"
   }
 }

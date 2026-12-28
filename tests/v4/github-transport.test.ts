@@ -934,6 +934,29 @@ test("D92 default branch lookup fails closed on missing, unsafe and unavailable 
   }
 })
 
+test("only a 403 that names a rate limit is one; without write permission it is an access error", async () => {
+  const quota = { "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "4990", "x-ratelimit-reset": "1" }
+  const answers: Array<[Record<string, string>, string, boolean]> = [
+    [quota, "Resource not accessible by personal access token", false],
+    [{ ...quota, "x-ratelimit-remaining": "0" }, "API rate limit exceeded", true],
+    [{ ...quota, "retry-after": "0" }, "", true],
+    [quota, "You have exceeded a secondary rate limit. Please wait a few minutes.", true],
+  ]
+  try {
+    for (const [headers, message, limited] of answers) {
+      let requests = 0
+      setRequestUrlHandler(async () => { requests++; return { status: 403, headers, text: JSON.stringify({ message }), json: { message } } })
+      const client = new GitHubClient({ token: "fixture", owner: "owner", repo: "repo", branch: "main" }, { sleep: async () => undefined })
+      await assert.rejects(client.getRepositoryDefaultBranch(), (error: Error & { headers?: object }) => {
+        assert.equal(error.headers !== undefined, limited, message)
+        if (!limited) assert.match(error.message, /HTTP 403\. Check the permissions of the GitHub token/u)
+        return true
+      })
+      assert.equal(requests > 1, limited, message)
+    }
+  } finally { setRequestUrlHandler(null) }
+})
+
 test("GitHubClient refuses missing or malformed ref fields instead of fabricating a branch/type", async () => {
   const valid = { ref: "refs/heads/main", object: { sha: "a".repeat(40), type: "commit" } }
   const bodies: unknown[] = [

@@ -185,8 +185,9 @@ export class GitHubClient {
         const responseHeaders = Object.fromEntries(Object.entries(response.headers ?? {}).map(([key, value]) => [key.toLowerCase(), value]));
         const rateLimited = response.status === 429 || (response.status === 403 && (
           responseHeaders["retry-after"] !== undefined
-          || responseHeaders["x-ratelimit-reset"] !== undefined
           || responseHeaders["x-ratelimit-remaining"] === "0"
+          // GitHub names this limit only in the message. Every answer has the other headers.
+          || /secondary rate limit|abuse detection/iu.test(response.text ?? "")
         ));
         if (rateLimited) {
           const error = new Error(`GitHub request failed: HTTP ${response.status} (rate-limited).`) as Error & { status?: number; headers?: Record<string, string> };
@@ -370,7 +371,7 @@ export class GitHubClient {
   private gitHttpError(action: string, status: number): Error & { status?: number } {
     // GitHub error bodies are untrusted and may echo credentials or file data.
     // Keep the status for retry decisions, never include the body in notices.
-    const error = new Error(`${action}: HTTP ${status}`) as Error & { status?: number };
+    const error = new Error(`${action}: HTTP ${status}${status === 403 ? ". Check the permissions of the GitHub token" : ""}`) as Error & { status?: number };
     error.status = status;
     return error;
   }

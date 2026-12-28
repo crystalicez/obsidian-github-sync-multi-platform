@@ -2,6 +2,7 @@ import { encodeS3Component, signS3Request, type S3Credentials } from "./sigv4"
 import {
   ObjectStoreHttpError,
   ObjectStoreOutcomeUnknownError,
+  ObjectStoreUnreachableError,
   type ObjectGetOptions,
   type ObjectGetResult,
   type ObjectListEntry,
@@ -229,15 +230,17 @@ export class S3ObjectStore implements ObjectStore {
     }
     const response = await this.transport(request)
     this.metrics.bytesReceived += response.body.byteLength
-    return {
-      ...response,
-      headers: Object.fromEntries(Object.entries(response.headers).map(([name, value]) => [name.toLowerCase(), value])),
-    }
+    const responseHeaders = Object.fromEntries(Object.entries(response.headers).map(([name, value]) => [name.toLowerCase(), value]))
+    // A compressed answer is longer than announced, never shorter.
+    if (response.body.byteLength < Number(responseHeaders["content-length"])) throw new ObjectStoreUnreachableError("Object storage sent an incomplete answer.")
+    return { ...response, headers: responseHeaders }
   }
 
-  private httpError(operation: string, response: HttpResponse): ObjectStoreHttpError {
+  private httpError(operation: string, response: HttpResponse): Error {
+    if (response.status === 407) return new ObjectStoreUnreachableError("A network proxy refused the connection to object storage. Check the proxy and its sign-in.")
     // Expose only the S3 error code; the body can echo request details.
     const code = xmlValue(new TextDecoder().decode(response.body.slice(0, 4_096)), "Code") ?? ""
+    if (code === "RequestTimeTooSkewed") return new ObjectStoreUnreachableError("Object storage refused the request because the clock of this device is wrong. Check its date and time.")
     return new ObjectStoreHttpError(operation, response.status, /^[A-Za-z0-9]{1,64}$/u.test(code) ? code : "")
   }
 }
