@@ -257,7 +257,7 @@ export class SettingTab extends PluginSettingTab {
 
   private displayObjectStorageSettings(set: HTMLElement): void {
     const field = (name: string, description: string, key: "s3Endpoint" | "s3Bucket" | "s3Region" | "s3Prefix" | "s3AccessKeyId" | "s3SecretAccessKey", placeholder: string): void => {
-      new Setting(set).setName(name).setDesc(description).addText(text => {
+      new Setting(set).setName(name).setDesc(description).setClass("github-sync-settings-storage-field").addText(text => {
         if (key === "s3SecretAccessKey") text.inputEl.type = "password"
         text.setPlaceholder(placeholder).setValue(this.tempSettings![key]).onChange(value => {
           this.tempSettings![key] = value.trim()
