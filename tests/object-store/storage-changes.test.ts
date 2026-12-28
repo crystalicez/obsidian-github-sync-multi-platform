@@ -349,8 +349,17 @@ test("the full check finds altered content, names the files, and the next force 
   assert.equal(found.ok, false)
   assert.match(found.message, /1 file \(film\.bin\).*Use Force Push/u)
   a.restart() // Only storage remembers it now.
+  assert.equal(keysIn(server, "reports").length, 1)
+  server.objects.set("repo/reports/" + packs[1]![0].split("/").at(-1)!, server.objects.get(keysIn(server, "reports")[0]!)!)
   await a.mustSync("forcePush")
   assert.equal((await a.runtime.checkStorage()).ok, true)
+  assert.deepEqual(keysIn(server, "reports"), [])
+  // A report about content that turns out to be good ends without uploading anything.
+  const good = [...server.objects].filter(([key]) => key.includes("/objects/")).sort((x, y) => y[1].bytes.length - x[1].bytes.length)[0]!
+  server.objects.set(good[0].replace("/objects/", "/reports/"), good[1])
+  a.restart()
+  await a.mustSync("forcePush")
+  assert.ok(a.connection.metrics.bytesSent < 100_000)
   assert.deepEqual(keysIn(server, "reports"), [])
   const b = device("b")
   await b.mustSync()

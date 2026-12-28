@@ -180,7 +180,7 @@ export class SnapshotDamagedError extends Error {
 const newId = (): string => toHex(randomBytes(16))
 export const OBJECT_FOLDER = "objects"
 /**
- * An empty entry here names an object that some device could not read. Only reading reveals content that was
+ * A small entry here names an object that some device could not read. Only reading reveals content that was
  * altered but kept its size, and the device that notices is often not the one that can replace it.
  */
 const REPORT_FOLDER = "reports"
@@ -352,6 +352,9 @@ export class SnapshotRepository {
       onProgress?.(checkedBytes += group.chunks.reduce((sum, chunk) => sum + chunk.length, 0), totalBytes)
     })
     if (signal?.aborted) throw v4CancellationError(signal)
+    // Everything needed from these was read now, so an earlier read failed for another reason.
+    const damaged = new Set([...lost].map(location => wanted.get(location)!.object))
+    await this.clearReports([...new Set(unread.map(chunk => chunk.object))].filter(id => this.suspects.has(id) && !damaged.has(id)))
     return lost
   }
 
@@ -383,9 +386,8 @@ export class SnapshotRepository {
   }
 
   /** After a repair was published. A report that remains only causes another look. */
-  async clearReports(): Promise<void> {
-    const ids = [...this.suspects]
-    this.suspects.clear()
+  async clearReports(ids: readonly string[] = [...this.suspects]): Promise<void> {
+    for (const id of ids) this.suspects.delete(id)
     await boundedMap(ids, this.concurrency, id => this.store.delete(`${REPORT_FOLDER}/${id}`).catch(() => undefined))
   }
 
@@ -478,7 +480,7 @@ export class SnapshotRepository {
         if (recent && !this.suspects.has(recent.ref.object) && this.within(recent.at, MAX_PREPARED_AGE_MS)) return recent.ref
         this.uploaded.delete(hash)
         const ref = known?.get(hash)
-        return ref && !this.suspects.has(ref.object) ? ref : undefined
+        return ref && !this.suspects.has(ref.object) && !this.lost.has(locationOf(ref)) ? ref : undefined
       },
       seal: (bytes, hash) => encryptV4Payload(this.keys.contentKey, bytes, this.chunkContext(hash)),
       now: this.now,
@@ -539,7 +541,7 @@ export class SnapshotRepository {
     const paths = [...puts.map(put => put.path), ...deletes]
     if (new Set(paths).size !== paths.length) throw new Error("A path may appear only once in a commit.")
     if (!COMMIT_ID.test(commit.commitId) || commit.message.length > MAX_MESSAGE_CHARS) throw new Error("Invalid snapshot commit.")
-    if (commit.repaired && puts.some(put => put.chunks.some(chunk => this.lost.has(locationOf(chunk))))) throw new SnapshotDamagedError()
+    if (puts.some(put => put.chunks.some(chunk => this.lost.has(locationOf(chunk))))) throw new SnapshotDamagedError()
     return {
       commitId: commit.commitId, segment: { version: FORMAT_VERSION, puts, deletes }, baseVersions: new Map(),
       uploads: started(writer.finish()), startedAt: Math.min(startedAt, writer.startedAt), parent: commit.parent, message: commit.message,
