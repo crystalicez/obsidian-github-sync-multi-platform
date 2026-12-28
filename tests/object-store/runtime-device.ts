@@ -21,7 +21,9 @@ class MemoryVault {
   readonly data = new Map<string, string | Uint8Array>()
   /** Notes whose content was read. */
   readonly reads: string[] = []
-  mtime = 1
+
+  /** Files of two devices must not have the same time by accident, because equal size and time mean unchanged. */
+  constructor(public mtime: number) {}
 
   readonly adapter = {
     read: async (path: string): Promise<string> => {
@@ -74,7 +76,8 @@ export interface DeviceOptions {
 
 /** One device: the real plugin runtime over a real S3 client, with only Obsidian itself faked. */
 export class Device {
-  readonly vault = new MemoryVault()
+  private static created = 0
+  readonly vault = new MemoryVault(++Device.created * 1_000_000)
   runtime!: V4PluginRuntime
   remote!: ObjectStoreRemote
   /** The store of the current session, for its request counters. */
