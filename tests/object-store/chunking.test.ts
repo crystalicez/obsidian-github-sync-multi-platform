@@ -7,7 +7,7 @@ import { S3ObjectStore, type HttpTransport } from "../../src/lib/object-store/s3
 import { SnapshotHeadChangedError, SnapshotRepository, type SnapshotPut } from "../../src/lib/object-store/snapshot-repository"
 import type { V4ContentSource } from "../../src/lib/v4/content-source"
 import { fetchTransport, startFakeS3, type FakeS3 } from "./fake-s3"
-import { withServer } from "./runtime-device"
+import { allowingDeletions, withServer } from "./runtime-device"
 
 const MIB = 1024 * 1024
 const DAY = 24 * 60 * 60 * 1000
@@ -337,7 +337,7 @@ test("the sync runtime streams a large edit, asks few questions and hides repack
     same(b.vault.bytes.get("book.pdf"), edited)
 
     for (let index = 1; index < 36; index++) a.remove(`n${index}.md`)
-    await a.mustSync()
+    await allowingDeletions(() => a.mustSync())
     time += 40 * DAY
     const plan = await a.remote.planCleanup(30)
     assert.ok(plan.repackObjects.length > 0 && plan.expiredGenerations.length > 0)
@@ -347,7 +347,7 @@ test("the sync runtime streams a large edit, asks few questions and hides repack
     // Both devices accept the rewritten storage as the same content.
     const objects = server.objects.size
     await a.mustSync()
-    await b.mustSync()
+    await allowingDeletions(() => b.mustSync())
     assert.equal(server.objects.size, objects)
     assert.deepEqual(b.text, a.text)
     const service = await a.runtime.createHistoryService()

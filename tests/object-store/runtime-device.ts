@@ -1,4 +1,4 @@
-import { Platform, TFile } from "obsidian"
+import { Modal, Platform, TFile } from "obsidian"
 import { ObjectStoreRemote } from "../../src/lib/object-store/object-store-remote"
 import { S3ObjectStore, type HttpTransport } from "../../src/lib/object-store/s3-store"
 import { V4PluginRuntime } from "../../src/lib/v4/runtime"
@@ -66,6 +66,16 @@ class MemoryVault {
     this.bytes.set(to, bytes)
     this.files.set(to, file)
   }
+}
+
+/** The user agrees to large deletions, which a manual sync asks about. */
+export async function allowingDeletions(run: () => Promise<void>): Promise<void> {
+  const { open } = Modal.prototype
+  Modal.prototype.open = function () {
+    const button = (this.contentEl as unknown as { findByText(text: string): { onclick(): void } | undefined }).findByText("Allow once")
+    setTimeout(() => button?.onclick(), 0)
+  }
+  try { await run() } finally { Modal.prototype.open = open }
 }
 
 export interface DeviceOptions {

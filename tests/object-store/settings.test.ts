@@ -9,7 +9,7 @@ import FastSync from "../../src/main"
 import { describeCleanup, formatStorageSize, StorageCleanupModal } from "../../src/views/storage-cleanup"
 import { DEFAULT_SETTINGS, SettingTab, type PluginSettings } from "../../src/setting"
 import { fetchTransport, startFakeS3, type FakeS3 } from "./fake-s3"
-import { withServer } from "./runtime-device"
+import { allowingDeletions, withServer } from "./runtime-device"
 
 const SECRET = "storage-secret-that-must-stay-private"
 const settingsFor = (endpoint = "https://project.storage.supabase.co/storage/v1/s3"): PluginSettings => ({
@@ -147,7 +147,7 @@ test("storage is cleaned up only after the preview was confirmed", async () => {
     assert.deepEqual(modalButtons, [])
 
     for (let index = 1; index < 30; index++) a.remove(`n${index}.md`)
-    await a.mustSync()
+    await allowingDeletions(() => a.mustSync())
     time += 10 * 24 * 60 * 60 * 1000
     const objects = [...server.objects.keys()].sort()
     const view = await open()
