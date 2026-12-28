@@ -1,5 +1,8 @@
 import assert from "node:assert/strict"
+import { randomBytes } from "node:crypto"
 import fs from "node:fs"
+import fsPromises from "node:fs/promises"
+import { syncBuiltinESMExports } from "node:module"
 import path from "node:path"
 import test from "node:test"
 import { clickNotice, DesktopDevice, dialogText, lastDialog, noticeMessages, PLUGIN_FOLDER, pressInDialog, withDesktops } from "./desktop-device"
@@ -435,6 +438,60 @@ test("a note changed on both sides is not decided while the other version has no
     await exchange(b, a)
     assert.deepEqual(Object.values(a.text).sort(), ["1", "from a", "from b"])
   } finally { fs.rmSync(outside, { recursive: true, force: true }) }
+}))
+
+test("a received rename uses the content that is already here", () => withDesktops(async (device, server) => {
+  const a = device("a")
+  const b = device("b")
+  const texts = Array.from({ length: 5 }, (_, index) => `${index}${randomBytes(300_000).toString("hex")}`)
+  for (const [index, text] of texts.entries()) a.write(`folder/${index}.md`, text)
+  await exchange(a, b)
+  const uploads = server.log.filter(({ method }) => method === "PUT").map(({ key }) => key)
+  a.renameFolder("folder", "other")
+  await a.mustSync()
+  const before = server.log.length
+  await b.mustSync()
+  assert.deepEqual(b.text, a.text)
+  assert.deepEqual(server.log.slice(before).filter(({ key }) => uploads.includes(key)), [])
+  assert.equal(b.trashed.length, 5)
+
+  // Content that changed since the last look at the vault is downloaded.
+  const { mtime } = fs.statSync(b.vault.full("other/1.md"))
+  a.rename("other/1.md", "1.md")
+  await a.mustSync()
+  const own = "own".padEnd(texts[1]!.length)
+  b.put("other/1.md", own)
+  fs.utimesSync(b.vault.full("other/1.md"), mtime, mtime)
+  await b.mustSync()
+  await exchange(b, a)
+  assert.deepEqual(Object.values(a.text).sort(), [...texts, own].sort())
+}))
+
+test("a full disk during a received rename is reported without downloading the content", () => withDesktops(async (device, server) => {
+  const a = device("a")
+  const b = device("b")
+  a.write("note.md", randomBytes(300_000).toString("hex"))
+  await exchange(a, b)
+  const uploads = server.log.filter(({ method }) => method === "PUT").map(({ key }) => key)
+  a.rename("note.md", "other.md")
+  await a.mustSync()
+  const before = server.log.length
+  const { writeFile } = fsPromises
+  fsPromises.writeFile = async (...args) => {
+    if (String(args[0]).includes("github-sync-v4-stage")) throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" })
+    return writeFile(...args)
+  }
+  syncBuiltinESMExports()
+  try {
+    assert.equal(await b.sync(), "failed")
+    assert.match(b.error, /no space left/u)
+  } finally {
+    fsPromises.writeFile = writeFile
+    syncBuiltinESMExports()
+  }
+  assert.deepEqual(server.log.slice(before).filter(({ key }) => uploads.includes(key)), [])
+  assert.deepEqual(Object.keys(b.text), ["note.md"])
+  await exchange(b, a)
 }))
 
 test("two conflicts with the same note in one sync keep every version", () => withDesktops(async device => {

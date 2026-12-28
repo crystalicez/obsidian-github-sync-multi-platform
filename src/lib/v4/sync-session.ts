@@ -1070,7 +1070,7 @@ export class V4SyncSession {
     let pulledFiles = 0
     let recoveryPlan: { payload: V4RecoveryPayload; pullCompletionIds: Set<string>; copies: V4LogicalFile[] } | undefined
     if (this.input.recoveryStore) {
-      recoveryPlan = await this.prepareRecoveryLocalPayload(batch, steps, ownedStages)
+      recoveryPlan = await this.prepareRecoveryLocalPayload(batch, steps, onDisk, ownedStages)
       pulledFiles = batch.pulls.length
       pullCompleted = pulledFiles - recoveryPlan.pullCompletionIds.size
     } else {
@@ -1985,13 +1985,65 @@ export class V4SyncSession {
     }
   }
 
+  /** A received rename needs no download, because its content is still here under the old name. */
+  private async stageOwnContent(file: V4LogicalFile, binding: V4PullBinding, ownedStages: V4StageRef[]): Promise<V4StageRef | undefined> {
+    const record = binding.remoteRecord!
+    this.assertSyncFileSize("download", binding.change.path, record.size)
+    if (!this.localIo.staging || !this.localIo.openContentSource) return undefined
+    // Only a file that cannot be read is worth a download. A full disk or a cancelled sync ends the attempt.
+    let readError: unknown
+    const reading = async <T>(read: Promise<T>): Promise<T> => {
+      try { return await read } catch (error) {
+        throwIfV4Aborted(this.input.signal)
+        readError = error
+        throw error
+      }
+    }
+    let stage: V4StageRef
+    try {
+      const source = await reading(this.localIo.openContentSource({
+        kind: "vault", path: file.path, expectedHash: file.hash, expectedSize: file.size, expectedMtime: file.mtime,
+      }, this.input.signal))
+      stage = await this.localIo.staging.stageSource({
+        size: source.size,
+        async *chunks(chunkBytes, signal) {
+          const chunks = source.chunks(chunkBytes, signal)[Symbol.asyncIterator]()
+          try {
+            for (let next = await reading(chunks.next()); !next.done; next = await reading(chunks.next())) yield next.value
+          } finally { await chunks.return?.() }
+        },
+      }, {
+        mtime: record.mtime,
+        existingTargetBytes: 0,
+        atomicReplace: false,
+        ...(this.input.signal === undefined ? {} : { signal: this.input.signal }),
+      })
+    } catch (error) {
+      if (readError === undefined || error !== readError) throw error
+      return undefined
+    }
+    // The hash was taken while copying, so a file that changed since the scan is not used.
+    if (stage.hash !== record.plaintextSha256 || stage.size !== record.size) {
+      await this.cleanupStages([stage])
+      return undefined
+    }
+    ownedStages.push(stage)
+    return stage
+  }
+
   private async prepareRecoveryLocalPayload(
     batch: V4ResolvedBatch,
     steps: readonly V4LocalStep[],
+    onDisk: readonly V4LogicalFile[],
     ownedStages: V4StageRef[],
   ): Promise<{ payload: V4RecoveryPayload; pullCompletionIds: Set<string>; copies: V4LogicalFile[] }> {
     const writeSteps = new Set(steps.filter(step => step.kind === "stage-write").map(step => step.id))
     const incoming = batch.pulls.filter(binding => writeSteps.has(`pull:${binding.change.fileId}:write`))
+    const ownByHash = new Map(onDisk.map(file => [file.hash, file]))
+    await boundedMap(incoming, CONTENT_DOWNLOADS, async binding => {
+      const own = binding.stage ? undefined : ownByHash.get(binding.remoteRecord?.plaintextSha256 ?? "")
+      if (own) binding.stage = await this.stageOwnContent(own, binding, ownedStages)
+    })
     for (let index = 0; index < incoming.length; index += PREFETCH_PULLS) {
       const next = incoming.slice(index, index + PREFETCH_PULLS).filter(binding => !binding.stage)
       await this.prefetchPulls(next)
