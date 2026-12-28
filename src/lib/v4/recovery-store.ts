@@ -114,6 +114,8 @@ function isPayload(value: unknown): value is V4RecoveryPayload {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
   const payload = value as Partial<V4RecoveryPayload>
   if (!Array.isArray(payload.mutations) || !Array.isArray(payload.completedMutationIds)) return false
+  if (payload.operation !== undefined && !["normal", "forcePush", "forcePull"].includes(payload.operation)) return false
+  if (payload.abandoned !== undefined && payload.abandoned !== true) return false
   const ids = new Set<string>()
   for (const mutation of payload.mutations) {
     if (!mutation || typeof mutation !== "object" || Array.isArray(mutation)) return false
@@ -503,12 +505,25 @@ export async function applyV4RecoveryLocalMutations(input: {
   }
 }
 
+/**
+ * After a Force Pull that failed, only a new Force Pull may replace or remove what it did not reach.
+ * Returns whether there was such a plan.
+ */
+export async function abandonV4RecoveryPlan(store: V4RecoveryStore): Promise<boolean> {
+  const latest = await store.load()
+  if (latest?.payload?.operation !== "forcePull" || ["index-committed", "replan-required"].includes(latest.header.phase)) return false
+  await saveFromSnapshot(store, latest, latest.header.phase, { ...latest.payload, abandoned: true })
+  return true
+}
+
 export async function recoverV4PendingState(input: {
   store: V4RecoveryStore
   snapshot: V4RecoverySnapshot
   io: V4LocalIo
   currentRemoteHead: string | null
   publicationGithub?: V4PublishReconcilerGithub
+  /** A Force Push publishes what is here now, so it does not finish an earlier Force Pull. */
+  abandonForcePull?: boolean
   signal?: AbortSignal | undefined
 }): Promise<V4RecoveryLocalApplyResult> {
   throwIfV4Aborted(input.signal)
@@ -546,7 +561,8 @@ export async function recoverV4PendingState(input: {
 
   if (snapshot.header.phase === "remote-verified" || snapshot.header.phase === "local-committing") {
     const verified = snapshot.header.verifiedRemoteHead
-    if (!verified || input.currentRemoteHead !== verified) {
+    const { operation = "forcePull", abandoned } = snapshot.payload ?? {}
+    if (!verified || input.currentRemoteHead !== verified || abandoned || (input.abandonForcePull && operation === "forcePull")) {
       snapshot = await saveFromSnapshot(input.store, snapshot, "replan-required", snapshot.payload)
       return { snapshot, replanRequired: true, skipped: [] }
     }

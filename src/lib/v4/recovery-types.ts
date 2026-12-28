@@ -58,6 +58,10 @@ export interface V4RecoveryPublishedCreate {
 }
 
 export interface V4RecoveryPayload {
+  /** The sync that made this plan. Plans of earlier versions do not say. */
+  operation?: "normal" | "forcePush" | "forcePull" | undefined
+  /** The sync ended without finishing its local changes. They must not be made later, only undone or kept. */
+  abandoned?: true | undefined
   publishedCreates?: V4RecoveryPublishedCreate[] | undefined
   /** Exact descendant HEAD proven to contain the published candidate; never a local replay authorization. */
   publishedCreateVerifiedHead?: string | undefined

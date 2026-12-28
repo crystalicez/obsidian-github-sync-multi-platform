@@ -54,7 +54,7 @@ import { createV4StagingStore, type V4StagingStore } from "./staging-store"
 import { V4ProgressStore, type V4SyncProgressSnapshot } from "./progress"
 import { createV4RunDiagnostics } from "./run-diagnostics"
 import type { V4TransportMetricsSnapshot } from "./transport-metrics"
-import { createV4RecoveryStore, discardV4RecoveryStages, markV4RecoveryIndexCommitted, recoverV4PendingState, V4RecoveryRequiredError } from "./recovery-store"
+import { abandonV4RecoveryPlan, createV4RecoveryStore, discardV4RecoveryStages, markV4RecoveryIndexCommitted, recoverV4PendingState, V4RecoveryRequiredError } from "./recovery-store"
 import { V4KeyringCache } from "./keyring-cache"
 import { pauseBackgroundThrottling } from "./background-throttling"
 import { boundedMap } from "./bounded-map"
@@ -3047,6 +3047,7 @@ export class V4PluginRuntime {
     let approvedChanges = this.approvedChanges
     this.approvedChanges = undefined
     this.closeReviewNotice()
+    let abandonPlan: (() => Promise<boolean>) | undefined
     let bootstrapRecoveryKeyCache: { repoId: string; credentialGeneration: number; key: Uint8Array } | undefined
     const bootstrapRecoveryKeyFor = async (passphrase: string, repoId: string): Promise<Uint8Array> => {
       if (bootstrapRecoveryKeyCache?.repoId === repoId && bootstrapRecoveryKeyCache.credentialGeneration === runCredentialGeneration) {
@@ -3072,6 +3073,7 @@ export class V4PluginRuntime {
       ;(github as unknown as { setV4AbortSignal?(signal?: AbortSignal): void }).setV4AbortSignal?.(signal)
       throwIfV4Aborted(signal)
       let lastError: unknown
+      let continuedForcePull = false
       let progressAttempt = 0
       const runState: V4SyncRunState = { runId: toBase64Url(randomBytes(12)), conflictCopies: new Map(), conflictCopyStages: new Map() }
       for (let casAttempt = 1; casAttempt <= 3; casAttempt++) {
@@ -3162,6 +3164,7 @@ export class V4PluginRuntime {
               throw error
             }
           }
+          if (request.operation === "forcePull") abandonPlan = () => abandonV4RecoveryPlan(recoveryStore)
           let reconciledRecovery = pendingRecovery
           if (pendingRecovery && pendingRecovery.header.phase !== "index-committed") {
             const recoveryHead = indexRoot !== V4_INDEX_ROOT
@@ -3173,9 +3176,12 @@ export class V4PluginRuntime {
               io: this.sessionVault(() => true),
               currentRemoteHead: recoveryHead,
               publicationGithub: github,
+              abandonForcePull: request.operation === "forcePush",
               signal,
             })
             reconciledRecovery = recovered.snapshot
+            continuedForcePull ||= pendingRecovery.payload?.operation === "forcePull"
+              && (recovered.snapshot.payload?.completedMutationIds.length ?? 0) > pendingRecovery.payload.completedMutationIds.length
             if (recovered.replanRequired) {
               const keepStageIds = pendingRecovery.header.runId === runState.runId
                 ? new Set([...runState.conflictCopyStages?.values() ?? []].map(copy => copy.stage.stageId))
@@ -3269,7 +3275,9 @@ export class V4PluginRuntime {
             && request.operation === "normal"
             && configSelection.source === "speculative-empty"
             && !!result.commitSha
-          if (result.changedFiles === 0 && request.trigger === "manual" && !initializedEmptyBranch) {
+          if (continuedForcePull && request.operation === "normal") {
+            new Notice("GitHub Sync continued a Force Pull that was interrupted. Files that you changed since then were kept.", 15000)
+          } else if (result.changedFiles === 0 && request.trigger === "manual" && !initializedEmptyBranch) {
             new Notice("GitHub Sync: No changes")
           }
           // What was left out is looked at again, also when no change is reported for it.
@@ -3337,13 +3345,20 @@ export class V4PluginRuntime {
         this.plugin.disableWatch?.()
         this.progressStore.update({ phase: "blocked" })
       }
-      if (error instanceof V4CancelledError) return { changedFiles: 0 }
+      // When Obsidian closes, the plan stays and the next start can finish it.
+      const isUnfinished = !this.disposed && await abandonPlan?.().catch(() => false)
+      const unfinished = "Force Pull is not finished. Files that it did not reach are unchanged, and the next sync treats them as your edits. To replace them too, run Force Pull again."
+      if (error instanceof V4CancelledError) {
+        if (isUnfinished) new Notice(unfinished, 15000)
+        return { changedFiles: 0 }
+      }
       // Third-party adapters can reject with null, a string, or an arbitrary
       // value. Never throw again while publishing the terminal failed state,
       // or expose a raw non-Error payload (which may contain credentials).
-      const message = error instanceof Error && typeof error.message === "string" && error.message.trim()
+      const reason = error instanceof Error && typeof error.message === "string" && error.message.trim()
         ? redactConfiguredSecrets(error.message, settings)
         : "Unexpected Sync failure. Review Sync status before retrying manually."
+      const message = isUnfinished ? `${reason} ${unfinished}` : reason
       const snapshot = this.progressStore.snapshot
       const publicationRace = isV4PublicationRaceError(error) ? error : undefined
       syncConsoleLog(settings, "warn", "V4 sync failed", {
@@ -3363,6 +3378,7 @@ export class V4PluginRuntime {
       this.progressStore.finish("failed", { errorMessage: message })
       if (error instanceof V4OpenEditorConflictError) {
         this.askUserToReviewOpenEditor(error)
+        if (isUnfinished) new Notice(unfinished, 15000)
       } else if (error instanceof V4ManualRecoveryRequiredError) {
         // Never present a destructive override when backup evidence is missing.
         this.askUserToReviewRecovery(error, message)

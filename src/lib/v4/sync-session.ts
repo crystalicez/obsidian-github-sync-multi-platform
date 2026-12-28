@@ -1073,7 +1073,7 @@ export class V4SyncSession {
     let pulledFiles = 0
     let recoveryPlan: { payload: V4RecoveryPayload; pullCompletionIds: Set<string>; copies: V4LogicalFile[] } | undefined
     if (this.input.recoveryStore) {
-      recoveryPlan = await this.prepareRecoveryLocalPayload(batch, steps, onDisk, ownedStages)
+      recoveryPlan = await this.prepareRecoveryLocalPayload(options.operation, batch, steps, onDisk, ownedStages)
       pulledFiles = batch.pulls.length
       pullCompleted = pulledFiles - recoveryPlan.pullCompletionIds.size
     } else {
@@ -2035,6 +2035,7 @@ export class V4SyncSession {
   }
 
   private async prepareRecoveryLocalPayload(
+    operation: V4RecoveryPayload["operation"],
     batch: V4ResolvedBatch,
     steps: readonly V4LocalStep[],
     onDisk: readonly V4LogicalFile[],
@@ -2155,7 +2156,7 @@ export class V4SyncSession {
       expected.hash = observedHash
       await checkStable()
     }
-    return { payload: { mutations, completedMutationIds: [] }, pullCompletionIds, copies }
+    return { payload: { operation, mutations, completedMutationIds: [] }, pullCompletionIds, copies }
   }
 
   private get skippedFiles(): V4SkippedFile[] {

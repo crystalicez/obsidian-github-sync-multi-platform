@@ -639,3 +639,76 @@ test("a name that is too long is left out without being deleted elsewhere", { sk
   await exchange(a, b)
   assert.equal(b.text["plan b.md"], "edited meanwhile")
 }))
+
+/** `b` has edits that nobody else has, and its Force Pull stops after the first note. */
+async function interruptedForcePull(device: (name: string) => DesktopDevice, how: "open note" | "crash"): Promise<[DesktopDevice, DesktopDevice]> {
+  const a = device("a")
+  const b = device("b")
+  for (const name of ["1", "2", "3"]) a.write(`${name}.md`, `base ${name}`)
+  await exchange(a, b)
+  a.write("1.md", "from a 1")
+  a.write("2.md", "from a 2")
+  await a.mustSync()
+  b.write("3.md", "only on b 3")
+  b.write("new.md", "only on b")
+  let checks = 0
+  Object.defineProperty(b, "openNote", {
+    configurable: true,
+    get: () => {
+      if (b.text["1.md"] !== "from a 1") return undefined
+      if (how === "crash" && checks++ === 0) b.runtime.dispose()
+      return "2.md"
+    },
+  })
+  const status = await b.sync("forcePull")
+  Object.defineProperty(b, "openNote", { configurable: true, writable: true, value: undefined })
+  assert.notEqual(status, "completed")
+  assert.deepEqual(b.text, { "1.md": "from a 1", "2.md": "base 2", "3.md": "only on b 3", "new.md": "only on b" })
+  if (how === "open note") assert.match(b.error, /not finished.*next sync treats them as your edits/u)
+  return [a, b]
+}
+
+for (const how of ["open note", "open note and restart", "crash"] as const) {
+  const start = async (device: (name: string) => DesktopDevice): Promise<[DesktopDevice, DesktopDevice]> => {
+    const [a, b] = await interruptedForcePull(device, how === "crash" ? how : "open note")
+    if (how !== "open note") b.restart()
+    return [a, b]
+  }
+
+  test(`Force Push after an interrupted Force Pull publishes what is here (${how})`, () => withDesktops(async device => {
+    const [a, b] = await start(device)
+    await b.mustSync("forcePush")
+    const expected = { "1.md": "from a 1", "2.md": "base 2", "3.md": "only on b 3", "new.md": "only on b" }
+    assert.deepEqual(b.text, expected)
+    await a.mustSync()
+    assert.deepEqual(a.text, expected)
+    await exchange(b, a)
+  }))
+
+  test(`a normal sync after an interrupted Force Pull keeps edits (${how})`, () => withDesktops(async device => {
+    const [a, b] = await start(device)
+    b.write("3.md", "edited later")
+    b.write("later.md", "written later")
+    noticeMessages().length = 0
+    await b.mustSync()
+    await exchange(a, b)
+    assert.deepEqual(b.text, { "1.md": "from a 1", "2.md": "from a 2", "3.md": "edited later", "later.md": "written later", "new.md": "only on b" })
+    // Only after a crash the Force Pull goes on, and then the user is told.
+    assert.equal(noticeMessages().some(message => message.includes("continued a Force Pull")), how === "crash")
+  }))
+
+  test(`a second Force Pull finishes an interrupted one (${how})`, () => withDesktops(async device => {
+    const [a, b] = await start(device)
+    await b.mustSync("forcePull")
+    assert.deepEqual(b.text, { "1.md": "from a 1", "2.md": "from a 2", "3.md": "base 3" })
+    await exchange(b, a)
+  }))
+}
+
+test("a Force Pull that a crash interrupted is finished when nothing changed since", () => withDesktops(async device => {
+  const [a, b] = await interruptedForcePull(device, "crash")
+  b.restart()
+  await b.mustSync()
+  await exchange(a, b)
+  assert.deepEqual(b.text, { "1.md": "from a 1", "2.md": "from a 2", "3.md": "base 3" })
+}))

@@ -328,3 +328,34 @@ test("a phone knows the time of the files it received", () => withServer(async (
   assert.equal(attempts, 1)
   assert.deepEqual(b.text, { "one.md": "b" })
 }))
+
+for (const restart of [false, true]) for (const next of ["forcePush", "manualSync", "forcePull"] as const) {
+  test(`${next} after a Force Pull that met a locked file${restart ? " and a restart" : ""} loses no edit`, () => withServer(async (_server, device) => {
+    const a = device("a")
+    const b = device("b")
+    for (const name of ["1", "2", "3"]) a.write(`${name}.md`, `base ${name}`)
+    await a.mustSync()
+    await b.mustSync()
+    a.write("1.md", "from a 1")
+    a.write("2.md", "from a 2")
+    await a.mustSync()
+    b.write("3.md", "only on b 3")
+    b.write("new.md", "only on b")
+    const { modifyBinary } = b.vault
+    b.vault.modifyBinary = async (file, value) => {
+      if (file.path === "2.md") throw new Error("The file is locked")
+      return modifyBinary.call(b.vault, file, value)
+    }
+    assert.equal(await b.sync("forcePull"), "failed")
+    assert.match(b.error, /locked.*Force Pull is not finished/u)
+    b.vault.modifyBinary = modifyBinary
+    if (restart) b.restart()
+
+    await b.mustSync(next)
+    await a.mustSync()
+    assert.deepEqual(b.text, next === "forcePull"
+      ? { "1.md": "from a 1", "2.md": "from a 2", "3.md": "base 3" }
+      : { "1.md": "from a 1", "2.md": next === "forcePush" ? "base 2" : "from a 2", "3.md": "only on b 3", "new.md": "only on b" })
+    assert.deepEqual(a.text, b.text)
+  }))
+}
