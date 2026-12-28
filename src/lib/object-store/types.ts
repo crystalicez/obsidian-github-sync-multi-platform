@@ -52,7 +52,8 @@ export class ObjectStoreHttpError extends Error {
 }
 
 export class ObjectStoreTimeoutError extends Error {
-  constructor() {
+  /** `unreachable`: small requests got no answer either, so trying again at once is pointless. */
+  constructor(readonly unreachable = false) {
     super("Object storage did not answer in time. Check the connection, then sync again.")
     this.name = "ObjectStoreTimeoutError"
   }

@@ -60,10 +60,17 @@ export interface S3StoreOptions {
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"])
 const RETRYABLE = new Set([429, 500, 502, 503, 504])
 const TIMEOUT_MS = 60_000
-/** Slower than this per request means stuck. Six uploads at once still work at 200 kbit/s in total. */
-const MIN_BYTES_PER_SECOND = 4 * 1024
-/** For answers of unknown size: also enough for 16 MiB at 256 kbit/s. */
-const UNKNOWN_BYTES = 2 * 1024 * 1024
+/**
+ * Obsidian reports no progress, so a transfer that stopped can only be told from a slow one by its time. This
+ * is 200 kbit/s for everything that is transferred at once, which even a weak mobile connection reaches.
+ */
+const MIN_BYTES_PER_SECOND = 24 * 1024
+/** A first attempt may be this many times slower than the last transfer. The second one gets the full time. */
+const MAX_SLOWDOWN = 8
+/** Smaller transfers mostly measure the delay and not the speed. */
+const MIN_MEASURED_BYTES = 256 * 1024
+/** For answers of unknown size: an index of about 100,000 files. */
+const UNKNOWN_BYTES = 16 * 1024 * 1024
 const LIST_ENTRY_BYTES = 1024
 /** S3 refuses requests signed with a time further off than this. */
 const MAX_CLOCK_DIFFERENCE_MS = 15 * 60_000
@@ -120,6 +127,11 @@ export class S3ObjectStore implements ObjectStore {
   private readonly now: () => number
   private readonly timeoutMs: number
   private signal: AbortSignal | undefined
+  private bytesInFlight = 0
+  /** Of the last larger transfer, together with what was transferred at the same time. */
+  private bytesPerSecond = 0
+  private answeredAt = 0
+  private reachable: Promise<boolean> | undefined
 
   constructor(private readonly config: S3StoreConfig, private readonly transport: HttpTransport, options: S3StoreOptions = {}) {
     const { endpoint, prefix } = assertS3Location(config)
@@ -159,7 +171,7 @@ export class S3ObjectStore implements ObjectStore {
     for (let attempt = 1; ; attempt++) {
       let response: HttpResponse
       try {
-        response = await this.send("PUT", this.objectUrl(key), { "if-none-match": "*" }, bytes)
+        response = await this.send("PUT", this.objectUrl(key), { "if-none-match": "*" }, bytes, 0, true)
       } catch {
         throw new ObjectStoreOutcomeUnknownError("create")
       }
@@ -232,12 +244,14 @@ export class S3ObjectStore implements ObjectStore {
     for (let attempt = 1; ; attempt++) {
       let response: HttpResponse | undefined
       try {
-        response = await this.send(method, url, headers, body, expectedBytes)
+        response = await this.send(method, url, headers, body, expectedBytes, timedOut)
       } catch (error) {
         if (attempt >= this.maxAttempts || error instanceof V4CancelledError || error instanceof ObjectStoreUnexpectedAnswerError) throw error
         // One more try uses a new connection, for example after the computer slept. More would only wait longer.
-        if (error instanceof ObjectStoreTimeoutError && timedOut) throw error
-        timedOut ||= error instanceof ObjectStoreTimeoutError
+        if (error instanceof ObjectStoreTimeoutError) {
+          if (timedOut || error.unreachable) throw error
+          timedOut = true
+        }
       }
       if (response && (!RETRYABLE.has(response.status) || attempt >= this.maxAttempts)) return response
       await this.backoff(attempt, response)
@@ -252,16 +266,19 @@ export class S3ObjectStore implements ObjectStore {
     await this.until(this.sleep(Math.min(30_000, delay) + Math.random() * 100))
   }
 
-  /** Stops waiting on abort or after the limit. The task itself cannot be stopped; its late result is ignored. */
-  private async until<T>(task: Promise<T>, limitMs?: number): Promise<T> {
+  /**
+   * Stops waiting on abort, or after the limit and then returns undefined. The task itself cannot be stopped;
+   * its late result is ignored.
+   */
+  private async until<T>(task: Promise<T>, limitMs?: number): Promise<T | undefined> {
     const { signal } = this
     let timer: ReturnType<typeof globalThis.setTimeout> | undefined
     let onAbort = (): void => undefined
-    const stopped = new Promise<never>((_resolve, reject) => {
+    const stopped = new Promise<undefined>((resolve, reject) => {
       onAbort = () => reject(v4CancellationError(signal))
       if (signal?.aborted) onAbort()
       signal?.addEventListener("abort", onAbort, { once: true })
-      if (limitMs !== undefined) timer = globalThis.setTimeout(() => reject(new ObjectStoreTimeoutError()), limitMs)
+      if (limitMs !== undefined) timer = globalThis.setTimeout(() => resolve(undefined), limitMs)
     })
     try {
       return await Promise.race([task, stopped])
@@ -271,10 +288,59 @@ export class S3ObjectStore implements ObjectStore {
     }
   }
 
-  private async send(method: string, url: URL, headers: Record<string, string>, body: Uint8Array = new Uint8Array(), expectedBytes = 0): Promise<HttpResponse> {
-    const signed = await signS3Request({
-      method, url, body, headers: method === "PUT" ? { ...headers, "content-type": "application/octet-stream" } : headers, region: this.config.region, credentials: this.config.credentials, now: new Date(this.now()),
-    })
+  /** Waits as long as a slow connection may need, but only while storage can be reached at all. */
+  private async transfer(request: HttpRequest, bytes: number, patient: boolean): Promise<HttpResponse> {
+    this.bytesInFlight += bytes
+    const startedAt = performance.now()
+    const elapsed = (): number => performance.now() - startedAt
+    const task = this.transport(request)
+    task.catch(() => undefined) // It may still fail after nobody waits for it any more.
+    try {
+      for (let shared = 0; ;) {
+        shared = Math.max(shared, this.bytesInFlight)
+        const speed = Math.max(MIN_BYTES_PER_SECOND, patient ? 0 : this.bytesPerSecond / MAX_SLOWDOWN)
+        const left = this.timeoutMs + shared / speed * 1_000 - elapsed()
+        if (left <= 0) {
+          this.bytesPerSecond = 0
+          throw new ObjectStoreTimeoutError()
+        }
+        const response = await this.until(task, Math.min(left, this.timeoutMs))
+        if (response) {
+          this.answeredAt = performance.now()
+          if (bytes >= MIN_MEASURED_BYTES) this.bytesPerSecond = shared / Math.max(1, elapsed()) * 1_000
+          return response
+        }
+        if (left > 2 * this.timeoutMs && performance.now() - this.answeredAt >= this.timeoutMs
+          && !await this.until(Promise.race([task.then(() => true), this.isReachable()]))) throw new ObjectStoreTimeoutError(true)
+      }
+    } finally {
+      this.bytesInFlight -= bytes
+    }
+  }
+
+  /** Asks twice, because a small request also has to wait while a slow connection is busy. */
+  private isReachable(): Promise<boolean> {
+    return this.reachable ??= (async () => {
+      const url = this.bucketUrl("")
+      url.search = `list-type=2&prefix=${encodeS3Component(this.root)}&max-keys=1`
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const headers = await this.sign("GET", url, {}, new Uint8Array())
+        this.metrics.requests++
+        if (await this.until(this.transport({ url: url.toString(), method: "GET", headers }), this.timeoutMs).catch(() => undefined)) {
+          this.answeredAt = performance.now()
+          return true
+        }
+      }
+      return false
+    })().finally(() => { this.reachable = undefined })
+  }
+
+  private sign(method: string, url: URL, headers: Record<string, string>, body: Uint8Array): Promise<Record<string, string>> {
+    return signS3Request({ method, url, body, headers, region: this.config.region, credentials: this.config.credentials, now: new Date(this.now()) })
+  }
+
+  private async send(method: string, url: URL, headers: Record<string, string>, body: Uint8Array = new Uint8Array(), expectedBytes = 0, patient = false): Promise<HttpResponse> {
+    const signed = await this.sign(method, url, method === "PUT" ? { ...headers, "content-type": "application/octet-stream" } : headers, body)
     if (this.signal?.aborted) throw v4CancellationError(this.signal)
     this.metrics.requests++
     if (method === "PUT" || method === "DELETE") this.metrics.writes++
@@ -284,7 +350,7 @@ export class S3ObjectStore implements ObjectStore {
       // Avoid copying a whole pack when the view already owns its buffer.
       request.body = (body.byteLength === body.buffer.byteLength ? body.buffer : body.slice().buffer) as ArrayBuffer
     }
-    const answer = await this.until(this.transport(request), this.timeoutMs + (body.byteLength + expectedBytes) / MIN_BYTES_PER_SECOND * 1_000)
+    const answer = await this.transfer(request, body.byteLength + expectedBytes, patient)
     this.metrics.bytesReceived += answer.body.byteLength
     const response = { ...answer, headers: Object.fromEntries(Object.entries(answer.headers).map(([name, value]) => [name.toLowerCase(), value])) }
     // Overloaded services also send error pages; those are worth another attempt.

@@ -216,17 +216,50 @@ test("a request that is never answered ends with an error; a create then has an 
   assert.equal((await recovering.get("a", { maxBytes: 1 })).status, "found")
 })
 
+const answered = (method: string): Awaited<ReturnType<HttpTransport>> => ({ status: 200, headers: {}, body: method === "PUT" ? new ArrayBuffer(0) : new ArrayBuffer(24 * 1_024) })
+const isSmall = (request: Parameters<HttpTransport>[0]): boolean => request.url.includes("max-keys=1")
+
 test("a large transfer over a slow connection is not cut off", async () => {
-  const slow: HttpTransport = async ({ method }) => {
-    await new Promise(resolve => setTimeout(resolve, 400))
-    return { status: 200, headers: {}, body: method === "PUT" ? new ArrayBuffer(0) : new ArrayBuffer(8_192) }
-  }
-  // 400 ms is far beyond the limit for small requests; 8 KiB may take 2 seconds more.
-  const store = impatient(slow)
-  await store.put("a", new Uint8Array(8_192))
-  assert.equal(await store.create("b", new Uint8Array(8_192)), "created")
-  assert.equal((await store.get("a", { maxBytes: 8_192 })).status, "found")
+  let transfers = 0
+  // 500 ms is far beyond the limit for small requests; 24 KiB may take one second more.
+  const store = impatient(async request => {
+    if (!isSmall(request)) {
+      transfers++
+      await new Promise(resolve => setTimeout(resolve, 500))
+    }
+    return answered(request.method)
+  })
+  await store.put("a", new Uint8Array(24 * 1_024))
+  assert.equal(await store.create("b", new Uint8Array(24 * 1_024)), "created")
+  assert.equal((await store.get("a", { maxBytes: 24 * 1_024 })).status, "found")
+  assert.equal(transfers, 3)
   await assert.rejects(store.put("a", new Uint8Array(1)), ObjectStoreTimeoutError)
+  // What is transferred at the same time shares the connection, so each one may take longer.
+  await Promise.all([store.put("a", new Uint8Array(6 * 1_024)), store.put("b", new Uint8Array(6 * 1_024))])
+  assert.equal(transfers, 7)
+})
+
+test("a transfer that stopped ends soon when storage cannot be reached, and is repeated when it can", async () => {
+  const MIB = 1_024 * 1_024
+  let calls = 0
+  const offline = impatient(request => { calls++; return never(request) })
+  let startedAt = performance.now()
+  await assert.rejects(offline.put("a", new Uint8Array(8 * MIB)), ObjectStoreTimeoutError)
+  assert.ok(performance.now() - startedAt < 3_000) // 8 MiB alone could take almost six minutes.
+  assert.equal(calls, 3) // Two small requests asked whether it is worth waiting.
+
+  let stopped = false
+  let transfers = 0
+  const online = impatient(async request => {
+    if (!isSmall(request)) transfers++
+    return stopped && !isSmall(request) && transfers === 2 ? never(request) : answered(request.method)
+  })
+  await online.put("a", new Uint8Array(MIB))
+  stopped = true
+  startedAt = performance.now()
+  await online.put("a", new Uint8Array(MIB))
+  assert.equal(transfers, 3)
+  assert.ok(performance.now() - startedAt < 10_000)
 })
 
 test("an abort ends the wait for an answer and for the next attempt", async () => {
