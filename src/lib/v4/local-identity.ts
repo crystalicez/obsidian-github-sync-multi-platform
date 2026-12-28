@@ -29,6 +29,8 @@ export async function matchV4LocalIdentities(input: {
   base: readonly V4LogicalFile[]
   remote: readonly V4LogicalFile[]
   received: ReadonlyMap<string, V4ReceivedFile>
+  /** Files in the storage that are not in scope here. A file that is sent must not replace one of them. */
+  hiddenIds: ReadonlySet<string>
   /** Conflict copies of this run keep their identity. */
   reservedIds: ReadonlySet<string>
   newFileId: (path: string) => Promise<string>
@@ -72,9 +74,10 @@ export async function matchV4LocalIdentities(input: {
     const claimed = claims.get(file)
     const owned = owner.get(file.fileId)
     if (claimed !== undefined) local.push({ ...file, fileId: claimed })
-    else if (!owned) local.push(file)
+    else if (!owned && !input.hiddenIds.has(file.fileId)) local.push(file)
     else if (changed(file, originalBase.get(file.fileId))) local.push({ ...file, fileId: await input.newFileId(file.path) })
-    else leftovers.add(file)
+    else if (owned) leftovers.add(file)
+    else local.push(file)
   }
 
   const localIds = new Set(local.map(file => file.fileId))

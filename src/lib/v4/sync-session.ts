@@ -744,6 +744,9 @@ export class V4SyncSession {
     let localFiles = (await this.scanLocalStable(identityBaseRecords, scanChanges, identitySeedByPath, runCopyIdentityByPath)).filter(file => includePath(file.path))
     if (hasKnownBase) await this.addFilesStillOnDisk(localFiles, identityBaseRecords)
     localFiles = this.withoutClashingNames(localFiles, identityBaseRecords, allRemoteRecords.filter(record => !includePath(record.path)))
+    // Another device moved these files to a place that is not in scope here.
+    const hiddenIds = new Set(allRemoteRecords.filter(record => !includePath(record.path)).map(record => record.fileId))
+    if (!isNormal) for (const file of localFiles) if (hiddenIds.has(file.fileId)) file.fileId = await this.newFileId(file.path)
     const localIds = new Set(localFiles.map(file => file.fileId))
     for (const file of localFiles) {
       const record = recoveredPulls.get(file.path)
@@ -767,7 +770,7 @@ export class V4SyncSession {
     if (isNormal && remote && !isLayoutMigration) {
       const diskPaths = new Set(onDisk.map(file => file.path))
       const matched = await matchV4LocalIdentities({
-        local: localFiles, base: baseFiles, remote: logical(remoteRecords), received: this.receivedFiles(),
+        local: localFiles, base: baseFiles, remote: logical(remoteRecords), received: this.receivedFiles(), hiddenIds,
         reservedIds: new Set(runCopyIdentityByPath.values()), newFileId: path => this.newFileId(path),
       })
       localFiles = matched.local

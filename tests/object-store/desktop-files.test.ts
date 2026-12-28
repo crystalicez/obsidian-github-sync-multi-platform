@@ -148,6 +148,27 @@ test("removing an ignore rule receives the files instead of deleting them everyw
   assert.deepEqual(b.text, { "big/x.md": "x", "n.md": "n" })
 }))
 
+test("a note that was moved to an ignored folder elsewhere and edited here becomes two notes", () => withDesktops(async device => {
+  for (const operation of ["manualSync", "forcePush"] as const) {
+    const a = device(`a-${operation}`)
+    const b = device(`b-${operation}`)
+    a.write("note.md", "1")
+    a.write("same.md", "1")
+    await a.mustSync("forcePush")
+    await b.mustSync("forcePull")
+    b.set({ ignorePathRegex: "^hidden/" })
+    a.rename("note.md", "hidden/note.md")
+    a.write("hidden/note.md", "moved")
+    a.rename("same.md", "hidden/same.md")
+    await a.mustSync()
+    b.write("note.md", "edited")
+    await b.mustSync(operation)
+    await a.mustSync()
+    const expected = { "hidden/note.md": "moved", "hidden/same.md": "1", "note.md": "edited" }
+    assert.deepEqual(a.text, operation === "forcePush" ? { ...expected, "same.md": "1" } : expected)
+  }
+}))
+
 test("a version from before an ignore rule does not replace a newer one", () => withDesktops(async device => {
   const a = device("a")
   const b = device("b")
