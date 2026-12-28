@@ -47,6 +47,13 @@ function adoptStoragePassphrase(settings: PluginSettings): PluginSettings {
     ? { ...settings, s3EncryptionPassphrase: settings.encryptionPassphrase } : settings
 }
 
+/** Adds the fields that another device or window saved since `known`; damaged ones are left out. */
+function withSettingsFrom(file: Record<string, unknown>, settings: PluginSettings, known: PluginSettings): PluginSettings {
+  const { settings: usable, repaired } = repairPluginSettingsOnLoad({ ...DEFAULT_SETTINGS, ...file }, DEFAULT_SETTINGS)
+  const read = Object.entries(usable).filter(([key]) => key in file && !repaired.includes(key))
+  return withOtherChanges(settings, known, Object.fromEntries(read))
+}
+
 export default class FastSync extends Plugin {
   settingTab!: SettingTab
   settings!: PluginSettings
@@ -780,24 +787,17 @@ export default class FastSync extends Plugin {
     }
   }
 
-  /** Adds the fields that another device or window saved in the meantime; damaged ones are left out. */
-  private withSettingsFrom(file: Record<string, unknown>, settings: PluginSettings): PluginSettings {
-    const { settings: usable, repaired } = repairPluginSettingsOnLoad({ ...DEFAULT_SETTINGS, ...file }, DEFAULT_SETTINGS)
-    const read = Object.entries(usable).filter(([key]) => key in file && !repaired.includes(key))
-    return withOtherChanges(settings, this.knownSettings ?? this.settings, Object.fromEntries(read))
-  }
-
   /** Obsidian calls this after data.json was changed by a sync tool or another window. */
   override async onExternalSettingsChange(): Promise<void> {
     const previous = this.settings
     const runtime = this.v4Runtime
-    // Saving merges the change into settings that are being edited.
     const busy = () => this.unloaded || !runtime || this.v4Runtime !== runtime || this.settings !== previous || this.settingsSaveInProgress
-      || this.savedSettingsUnreadable || this.secretStorageReadUnavailable || this.settingTab.isDirty()
+      || this.savedSettingsUnreadable || this.secretStorageReadUnavailable
     if (busy()) return
     const file = await readSavedSettings(this)
     if (!file || busy()) return
-    const next = this.withSettingsFrom(file, previous)
+    const known = this.knownSettings ?? previous
+    const next = withSettingsFrom(file, previous, known)
     if (JSON.stringify(next) === JSON.stringify(previous)) return
     this.settingsSaveAttemptGeneration++
     this.settingsSaveInProgress = true
@@ -811,13 +811,15 @@ export default class FastSync extends Plugin {
     }
     if (busy()) return
     runtime.settingsSaveStarted()
-    this.useSettings(next)
+    FastSync.useSettings(this, next)
     runtime.settingsSaveFinished(true)
     this.updateStatusBar()
     if (this.startupSyncTimeout !== null) this.registerStartupSync()
-    if (this.settingTab.tempSettings) {
-      this.settingTab.hide()
-      this.settingTab.display()
+    const { tempSettings } = this.settingTab
+    if (tempSettings) {
+      // Fields that are being edited stay as they are, and so does the page, to not interrupt typing.
+      this.settingTab.tempSettings = withSettingsFrom(file, tempSettings, known)
+      if (!this.settingTab.isDirty()) this.settingTab.display()
     }
     // The other device may use a connection whose credentials were never entered here.
     if (hasGitHubSyncConfig(previous)) this.requireConfiguredGitHubForUi()
@@ -840,7 +842,7 @@ export default class FastSync extends Plugin {
       // Pause old-target local debounces before the first awaited Settings write.
       settingsRuntime?.settingsSaveStarted?.()
       const file = this.savedSettingsUnreadable ? undefined : await readSavedSettings(this)
-      const prepared = file ? this.withSettingsFrom(file, draft) : draft
+      const prepared = file ? withSettingsFrom(file, draft, this.knownSettings ?? previous) : draft
       if (!prepared.githubTokenSecretId || prepared.githubToken !== previous.githubToken) {
         prepared.githubTokenSecretId = this.createSecretId("github-token")
       }
@@ -901,7 +903,7 @@ export default class FastSync extends Plugin {
       saveCommitted = true
       this.savedSettingsUnreadable = false
       if (damagedCopy) new Notice(`GitHub Sync: The settings file that could not be read was kept as ${damagedCopy}.`, 12000)
-      this.useSettings(prepared)
+      FastSync.useSettings(this, prepared)
       // Scrub old credentials only after the new record is durable.
       for (const [oldId, newId] of [
         [previous.githubTokenSecretId, newTokenId],
@@ -928,17 +930,17 @@ export default class FastSync extends Plugin {
     }
   }
 
-  private useSettings(settings: PluginSettings): void {
-    this.settings = settings
-    this.knownSettings = { ...settings }
+  private static useSettings(plugin: FastSync, settings: PluginSettings): void {
+    plugin.settings = settings
+    plugin.knownSettings = { ...settings }
     // In-progress sessions pin their original settings and GitHub client.
     // The next session must not reuse a derived key after credential changes.
-    this.v4Runtime?.credentialsChanged()
-    if (this.unloaded) return
-    this.initGitHubClient()
-    this.registerScheduledSync()
-    this.updateRibbonIcon(hasGitHubSyncConfig(settings))
-    for (const leaf of this.app.workspace?.getLeavesOfType?.(V4_SYNC_CENTER_VIEW) ?? []) {
+    plugin.v4Runtime?.credentialsChanged()
+    if (plugin.unloaded) return
+    plugin.initGitHubClient()
+    plugin.registerScheduledSync()
+    plugin.updateRibbonIcon(hasGitHubSyncConfig(settings))
+    for (const leaf of plugin.app.workspace?.getLeavesOfType?.(V4_SYNC_CENTER_VIEW) ?? []) {
       if (leaf.view instanceof V4SyncCenterView) leaf.view.onSettingsSaved()
     }
   }

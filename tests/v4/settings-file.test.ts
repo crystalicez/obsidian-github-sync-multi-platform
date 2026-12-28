@@ -285,12 +285,14 @@ test("a device that saves one setting keeps what another device saved meanwhile,
       page.enter("Keep old versions (days)", "60")
       await b.plugin.saveSettings({ ...b.plugin.settings, ignorePathRegex: "^Private/", conflictPolicy: "merge", s3HistoryDays: 90 })
       await a.plugin.onExternalSettingsChange()
-      assert.equal(page.value("Regex of path to ignore"), "", "settings that are being edited are left alone")
+      assert.equal(a.plugin.settings.ignorePathRegex, "^Private/", "the rule applies even if the page is closed without saving")
+      assert.equal(a.plugin.settings.s3HistoryDays, 90)
+      await b.plugin.saveSettings({ ...b.plugin.settings, syncBookmarks: true })
       await page.save()
       assert.equal(page.value("Regex of path to ignore"), "^Private/")
     } finally { page.close() }
-    const { ignorePathRegex, conflictPolicy, s3HistoryDays, vault } = a.plugin.settings
-    assert.deepEqual([ignorePathRegex, conflictPolicy, s3HistoryDays, vault], ["^Private/", "merge", 60, "host"])
+    const { ignorePathRegex, conflictPolicy, s3HistoryDays, syncBookmarks, vault } = a.plugin.settings
+    assert.deepEqual([ignorePathRegex, conflictPolicy, s3HistoryDays, syncBookmarks, vault], ["^Private/", "merge", 60, true, "host"])
     assert.equal(a.data.settings["ignorePathRegex"], "^Private/")
 
     // Damaged values are not taken over, and a damaged file is kept as a copy.
